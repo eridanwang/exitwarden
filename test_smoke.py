@@ -1364,6 +1364,15 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md"),
     _top = _re.search(r"^### (\d+(?:\.\d+)+)$", _f.read(), _re.M)
 check("the version matches the newest changelog entry",
       bool(_top) and _top.group(1) == _pkg.__version__, f"{_pkg.__version__} vs {_top.group(1) if _top else None}")
+_here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(_here, "LICENSE"), encoding="utf-8") as _f:
+    _license = _f.read()
+with open(os.path.join(_here, "install.sh"), encoding="utf-8") as _f:
+    _installer = _f.read()
+check("the license is MIT and names both copyright holders",
+      _license.startswith("MIT License\n") and "1439616687" in _license and "eridanwang" in _license)
+check("the installer copies the license next to the code",
+      bool(_re.search(r"^\s*for item in .*\bLICENSE\b.*; do$", _installer, _re.M)))
 check("the shared temporary directory kept its mode through the whole run",
       stat.S_IMODE(os.stat(_TMP).st_mode) == 0o1777)
 

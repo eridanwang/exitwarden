@@ -44,7 +44,7 @@ else
   # 升级/重装：先删旧的包与 web/docs 子树再复制，避免上个版本里已删除/改名的文件残留被导入或读到
   # （cp -r 是“合并”进已存在目录，不会替换；docs/ 也要一并清，否则旧文档累积，INSTALL-2）
   rm -rf "$INSTALL_DIR/exitwarden" "$INSTALL_DIR/web" "$INSTALL_DIR/docs"
-  for item in exitwarden web README.md docs; do
+  for item in exitwarden web README.md LICENSE docs; do
     [ -e "$SRC_DIR/$item" ] && cp -r "$SRC_DIR/$item" "$INSTALL_DIR/"
   done
 fi

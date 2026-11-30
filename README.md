@@ -2,7 +2,8 @@
 
 exitwarden deploys and manages a [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta)
 transparent proxy gateway on a Raspberry Pi or another Linux host: the traffic of the host, and
-optionally of the devices behind it, leaves through a proxy node.
+optionally of the devices behind it, leaves through a proxy node. It is derived from pi-hy2; see
+[Origin and license](#origin-and-license).
 
 > 把树莓派整机流量透明走代理节点（hysteria2 / vless / vmess / trojan / ss / tuic）。**不用手敲命令、不用手写配置**——
 > 跟着向导填几项、把节点链接粘进去，就能一键装好；之后用中文 **WebUI** 可视化管理节点和分流。
@@ -182,6 +183,7 @@ Things to know:
 ## 📂 项目结构
 
 ```
+LICENSE               MIT License
 install.sh            一键引导脚本（复制到 /opt/exitwarden 并启动向导）
 exitwarden/
   parser.py           节点链接解析（hysteria2/hy2/base64 订阅）
@@ -247,6 +249,13 @@ CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 
 
 ---
 
+## Origin and license
+
+exitwarden is derived from [pi-hy2](https://github.com/1439616687/pi-hy2) by 1439616687, with the
+author's permission, and is released under the [MIT License](LICENSE).
+
+---
+
 ## 📋 更新日志
 
 ### 0.1.0
@@ -261,6 +270,7 @@ it. For the history before that, see pi-hy2.
   `exitwarden-sub-update`, `exitwarden-guard`, `exitwarden-killswitch`), the directories
   (`/opt/exitwarden`, `/etc/exitwarden`, `/var/log/exitwarden`) and the environment variables
   (`EXITWARDEN_DIR`, `EXITWARDEN_LOG_DIR`, `EXITWARDEN_LOG_LEVEL`) carry the name exitwarden.
+- **License.** exitwarden is released under the MIT License.
 
 **New**
 
