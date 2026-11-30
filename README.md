@@ -348,7 +348,8 @@ and a router, and an internet with sites, resolvers and proxy nodes that writes 
 request came from. exitwarden is installed there with `install.sh` and the wizard; the scenarios
 then check routing, a node of every protocol and transport, the kill switch (a node that stops
 answering; mihomo stopped, restarting, crashed; boot), gateway mode, IPv6, Cloudflare Tunnel
-coexistence, chained exits, subscriptions, uninstalling and the takeover from pi-hy2.
+coexistence, chained exits, subscriptions, the panel in a headless Chromium, uninstalling and the
+takeover from pi-hy2.
 
 ```bash
 python3 tests/netlab/run.py            # every scenario, about five minutes
@@ -357,10 +358,11 @@ python3 tests/netlab/run.py NAME ...   # only these
 ```
 
 Run it as an unprivileged user on Linux. It needs user namespaces and the commands `unshare`,
-`nsenter`, `ip` and `nft`, and it downloads mihomo once into `.netlab/`. Everything it sets up lives
-in namespaces of its own and is gone when it ends; the host's network, firewall and files are not
-touched. A weakness that the lab demonstrates and the code does not close yet is printed as a
-`gap` line.
+`nsenter`, `ip`, `nft` and `openssl`, and it downloads mihomo once into `.netlab/`. The panel
+scenario uses Chromium or Chrome when one is installed and is skipped otherwise. Everything the
+lab sets up lives in namespaces of its own and is gone when it ends; the host's network, firewall
+and files are not touched. A weakness that the lab demonstrates and the code does not close yet
+is printed as a `gap` line.
 
 CI is defined in [`.github/workflows/test.yml`](.github/workflows/test.yml): it runs the
 regression suite on Python 3.8 and 3.12, and the network lab.
