@@ -1,0 +1,19 @@
+#!/usr/bin/python3 -IB
+"""A stand-in for journalctl on the lab's machines: prints the end of the log that the lab's
+systemctl keeps for a unit. Understands `-u UNIT` and `-n LINES`; other options are accepted."""
+
+import sys
+
+unit, count, args = "", 30, sys.argv[1:]
+for i, arg in enumerate(args):
+    if arg == "-u" and i + 1 < len(args):
+        unit = args[i + 1]
+    elif arg == "-n" and i + 1 < len(args) and args[i + 1].isdigit():
+        count = int(args[i + 1])
+if unit:
+    name = unit if "." in unit else unit + ".service"
+    try:
+        with open(f"/var/log/fakeinit/{name}.log", encoding="utf-8", errors="replace") as f:
+            sys.stdout.write("".join(f.readlines()[-count:]))
+    except OSError:
+        print("-- No entries --")

@@ -200,6 +200,8 @@ exitwarden/
   webui.py            WebUI 服务 + REST API
   __main__.py         命令行入口（python3 -m exitwarden）
 web/                  WebUI 前端（原生 HTML/CSS/JS，无框架）
+test_smoke.py         offline regression suite
+tests/netlab/         network lab: exitwarden against a real mihomo in network namespaces
 docs/手动配置指南.md   原始逐步手动配置指南（原理参考）
 ```
 
@@ -246,7 +248,27 @@ pip install pyyaml           # 可选：开启与 PyYAML 的交叉校验（仅�
 
 > `test_smoke.py` 是**离线开发期**回归（不碰系统）；`exitwarden selftest` 是**运行期**体检（查这台机器此刻装好没、跑起来没、配置合不合法），两者互补。
 
-CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 3.12 上跑上面的自检）。
+`tests/netlab/run.py` is the network lab: it runs exitwarden against the pinned mihomo release
+inside network namespaces. The lab is a home network with the machine under test, a second device
+and a router, and an internet with sites, resolvers and proxy nodes that writes down where every
+request came from. exitwarden is installed there with `install.sh` and the wizard; the scenarios
+then check routing, the kill switch (a node that stops answering; mihomo stopped, restarting,
+crashed; boot), gateway mode, IPv6, Cloudflare Tunnel coexistence, chained exits, subscriptions,
+uninstalling and the takeover from pi-hy2.
+
+```bash
+python3 tests/netlab/run.py            # every scenario, about five minutes
+python3 tests/netlab/run.py --list     # the scenario names
+python3 tests/netlab/run.py NAME ...   # only these
+```
+
+Run it as an unprivileged user on Linux. It needs user namespaces and the commands `unshare`,
+`nsenter`, `ip` and `nft`, and it downloads mihomo once into `.netlab/`. Everything it sets up lives
+in namespaces of its own and is gone when it ends; the host's network, firewall and files are not
+touched. A weakness that the lab demonstrates and the code does not close yet is printed as a
+`gap` line.
+
+CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 3.12 上跑上面的自检；并运行网络实验环境）。
 
 代码注释里形如 `SEC-*/BUG-*/CONFLICT-*/DC-*/ROBUST-*/FRONT-*/FEAT-*` 的编号，是历次代码审查
 发现项的稳定标签：每条注释自带完整说明、用作回归记忆，改动相关逻辑时勿无意回退（对应的逐轮

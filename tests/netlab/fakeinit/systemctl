@@ -1,0 +1,256 @@
+#!/usr/bin/python3 -IB
+"""A stand-in for systemctl on the lab's machines, which have no systemd.
+
+It reads the unit files that exitwarden writes to /etc/systemd/system and does what the calls
+exitwarden makes need: start, stop, restart, enable, disable, is-active, is-enabled and
+daemon-reload. A simple service runs as a detached process with its output in
+/var/log/fakeinit/<unit>.log; a oneshot runs to its end. Stopping or restarting a unit carries
+over to the units that name it in PartOf=, as systemd does it.
+
+Not imitated: ordering (After=, Before=), Restart=, timers firing, resource limits and sandboxing
+options. A scenario that depends on one of these arranges it itself.
+"""
+
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+UNITS = "/etc/systemd/system"
+STATE = "/run/fakeinit"
+LOGS = "/var/log/fakeinit"
+
+
+def full_name(name: str) -> str:
+    return name if "." in name else name + ".service"
+
+
+def read_unit(name: str):
+    """The unit file as {section: [(key, value), ...]}, or None when there is no such unit."""
+    try:
+        with open(os.path.join(UNITS, name), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    unit, section = {}, None
+    for line in lines:
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = unit.setdefault(line[1:-1], [])
+        elif section is not None and "=" in line:
+            key, value = line.split("=", 1)
+            section.append((key.strip(), value.strip()))
+    return unit
+
+
+def values(unit, section: str, key: str) -> list:
+    return [v for k, v in (unit or {}).get(section, []) if k == key]
+
+
+def value(unit, section: str, key: str, default: str = "") -> str:
+    found = values(unit, section, key)
+    return found[-1] if found else default
+
+
+def marker(kind: str, name: str) -> str:
+    return os.path.join(STATE, kind, name)
+
+
+def touch(path: str, text: str = "") -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def forget(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def running_pid(name: str):
+    """PID of the unit's process if it is alive, else None."""
+    try:
+        with open(marker("pid", name)) as f:
+            pid = int(f.read())
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, ValueError, IndexError):
+        return None
+    return None if state == "Z" else pid
+
+
+def is_active(name: str) -> bool:
+    return os.path.exists(marker("done", name)) or running_pid(name) is not None
+
+
+def command(text: str):
+    """An Exec line as (argument list, whether a failure is ignored)."""
+    ignore = False
+    while text[:1] in "-@+!:":
+        ignore = ignore or text[0] == "-"
+        text = text[1:]
+    return shlex.split(text), ignore
+
+
+def environment(unit) -> dict:
+    env = dict(os.environ)
+    for line in values(unit, "Service", "Environment"):
+        for item in shlex.split(line):
+            key, _, val = item.partition("=")
+            env[key] = val
+    return env
+
+
+def run_all(unit, key: str, log) -> bool:
+    for text in values(unit, "Service", key):
+        argv, ignore = command(text)
+        try:
+            code = subprocess.run(argv, env=environment(unit), cwd=value(unit, "Service", "WorkingDirectory", "/"),
+                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
+        except OSError as e:
+            log.write(f"{argv[0]}: {e}\n".encode())
+            code = 203
+        if code and not ignore:
+            return False
+    return True
+
+
+def dependants(name: str) -> list:
+    """Units whose PartOf= names this unit."""
+    found = []
+    try:
+        candidates = sorted(os.listdir(UNITS))
+    except OSError:
+        return found
+    for other in candidates:
+        if other != name and name in " ".join(values(read_unit(other), "Unit", "PartOf")).split():
+            found.append(other)
+    return found
+
+
+def start(name: str) -> int:
+    unit = read_unit(name)
+    if unit is None:
+        print(f"Failed to start {name}: Unit {name} not found.", file=sys.stderr)
+        return 5
+    if is_active(name):
+        return 0
+    forget(marker("failed", name))
+    if name.endswith(".timer"):
+        touch(marker("done", name))
+        return 0
+    os.makedirs(LOGS, exist_ok=True)
+    with open(os.path.join(LOGS, name + ".log"), "ab") as log:
+        if not run_all(unit, "ExecStartPre", log):
+            touch(marker("failed", name))
+            return 1
+        if value(unit, "Service", "Type", "simple") == "oneshot":
+            if not run_all(unit, "ExecStart", log):
+                touch(marker("failed", name))
+                print(f"Job for {name} failed.", file=sys.stderr)
+                return 1
+            if value(unit, "Service", "RemainAfterExit").lower() in ("yes", "true", "1", "on"):
+                touch(marker("done", name))
+            return 0
+        argv, _ = command(value(unit, "Service", "ExecStart"))
+        try:
+            process = subprocess.Popen(argv, env=environment(unit),
+                                       cwd=value(unit, "Service", "WorkingDirectory", "/"),
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        except OSError as e:
+            log.write(f"{argv[0]}: {e}\n".encode())
+            touch(marker("failed", name))
+            print(f"Job for {name} failed.", file=sys.stderr)
+            return 1
+        touch(marker("pid", name), str(process.pid))
+    return 0
+
+
+def stop(name: str) -> int:
+    for other in dependants(name):
+        stop(other)
+    unit = read_unit(name)
+    pid = running_pid(name)
+    was_active = is_active(name)
+    if pid is not None:
+        for sig, patience in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+            try:
+                os.killpg(pid, sig)
+            except OSError:
+                break
+            deadline = time.time() + patience
+            while running_pid(name) is not None and time.time() < deadline:
+                time.sleep(0.05)
+            if running_pid(name) is None:
+                break
+    if was_active and unit is not None and not name.endswith(".timer"):
+        os.makedirs(LOGS, exist_ok=True)
+        with open(os.path.join(LOGS, name + ".log"), "ab") as log:
+            run_all(unit, "ExecStop", log)
+            run_all(unit, "ExecStopPost", log)
+    for kind in ("pid", "done", "failed"):
+        forget(marker(kind, name))
+    return 0
+
+
+def restart(name: str) -> int:
+    followers = [other for other in dependants(name) if is_active(other)]
+    stop(name)
+    code = start(name)
+    for other in followers:
+        start(other)
+    return code
+
+
+def main(argv: list) -> int:
+    args = [a for a in argv if not a.startswith("-")]
+    if not args:
+        return 1
+    verb, names = args[0], [full_name(n) for n in args[1:]]
+    if verb == "daemon-reload":
+        return 0
+    if not names:
+        return 1
+    code = 0
+    for name in names:
+        if verb == "start":
+            code = start(name) or code
+        elif verb == "stop":
+            code = stop(name) or code
+        elif verb in ("restart", "try-restart", "reload-or-restart"):
+            code = restart(name) or code
+        elif verb == "enable":
+            if read_unit(name) is None:
+                print(f"Failed to enable unit: Unit file {name} does not exist.", file=sys.stderr)
+                code = 1
+            else:
+                touch(marker("enabled", name))
+        elif verb == "disable":
+            forget(marker("enabled", name))
+        elif verb == "is-active":
+            if is_active(name):
+                print("active")
+            else:
+                print("failed" if os.path.exists(marker("failed", name)) else "inactive")
+                code = 3
+        elif verb == "is-enabled":
+            if os.path.exists(marker("enabled", name)):
+                print("enabled")
+            else:
+                print("disabled" if read_unit(name) is not None else "not-found")
+                code = 1
+        else:
+            print(f"Unknown command verb '{verb}'.", file=sys.stderr)
+            return 1
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

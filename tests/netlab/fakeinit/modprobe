@@ -1,0 +1,4 @@
+#!/bin/sh
+# A stand-in for modprobe on the lab's machines: a sandbox cannot load kernel modules, and the
+# lab relies only on what the host's kernel already provides.
+exit 0
