@@ -10,6 +10,7 @@
   selftest           运行期健康自检（安装/服务/配置/出口是否正常）
   restore-defaults   把设置恢复出厂默认（不动节点/订阅/规则/面板密码）
   uninstall          卸载（--purge 同时删除二进制与配置）
+  guard              kill switch watchdog (run as a service; --once checks a single time)
   version            版本
 """
 
@@ -48,8 +49,12 @@ def cmd_status(args):
     print(f"mihomo   : {st['active']} / 开机自启 {st['enabled']}")
     print(f"pihy2-web: {web['active']} / 开机自启 {web['enabled']}")
     store = Store()
-    print(f"节点数   : {len(store.data['nodes'])}  当前: "
-          f"{(store.active_node() or {}).get('name', '无')}")
+    current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "无")
+    print(f"节点数   : {len(store.data['nodes'])}  当前: {current}")
+    ks = manager.kill_switch_status(store.data["settings"])
+    if ks["enabled"]:
+        print(f"kill switch: gate {ks['gate']}, watchdog {ks['watchdog']}"
+              + (f", firewall {ks['firewall']}" if "firewall" in ks else ""))
     if args.ip:
         print(f"出口 IP  : {manager.current_ip(timeout=6, retries=2)}")  # 限定重试/超时，避免出口失败时阻塞太久
     print("\n最近日志：")
@@ -237,6 +242,20 @@ def cmd_restore(args):
     if args.apply:
         ok2, msg2 = manager.apply_config(Store())
         print(msg2)
+        if not ok2:
+            sys.exit(1)
+
+
+def cmd_guard(args):
+    from . import guard
+    if not args.once:
+        guard.run()
+        return
+    seen = guard.Watchdog().step(Store().data["settings"])
+    gate = {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(seen["gate"], "not available")
+    health = {True: "answers", False: "does not answer", None: "not probed"}[seen["healthy"]]
+    print(f"gate: {gate}   exit: {seen['exit'] or '-'} ({health})"
+          + (f"   -> moved to {'open' if seen['action'] == guard.OPEN else 'blocked'}" if seen["action"] else ""))
 
 
 def cmd_update(args):
@@ -324,6 +343,11 @@ def build_parser():
     up.add_argument("--code", action="store_true", help="同时更新 pihy2 代码（仅 /opt/pihy2 为 git 仓库时）")
     up.add_argument("--code-only", action="store_true", help="只更新代码，不刷新 mihomo")
     up.set_defaults(func=cmd_update)
+
+    gd = sub.add_parser("guard", help="kill switch watchdog (run by the pihy2-guard service)")
+    gd.add_argument("--once", action="store_true",
+                    help="check the exit node once, move the gate if needed, and print the result")
+    gd.set_defaults(func=cmd_guard)
     return p
 
 

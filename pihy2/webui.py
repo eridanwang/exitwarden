@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import manager, parser, config_gen
 from .log import setup_logging, bind_request_id, get_request_id, get_logger, read_logs
-from .store import Store, state_lock
+from .store import Store, state_lock, hash_password, password_is_hashed, verify_password
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 
@@ -211,14 +211,19 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin") or self.headers.get("Referer")
         if origin:
             # urlparse 把 Origin 主机名小写化，而 Host 原样；统一小写比较，避免误伤 MyPi.local 这类大小写
-            pu = urllib.parse.urlparse(origin)
-            oh = pu.hostname or ""
-            if oh and oh.lower() != host.lower():
+            # An Origin that names no host ("null" from a sandboxed frame, or a value that does not
+            # parse) is a cross-site request like any other foreign origin.
+            try:
+                pu = urllib.parse.urlparse(origin)
+                oh, oport = pu.hostname or "", pu.port
+            except ValueError:
+                oh, oport = "", None
+            if not oh or oh.lower() != host.lower():
                 self._err("拒绝：跨站请求", 403)
                 return False
             # SEC-3：同主机不同端口也是不同源；两边都显式给出端口时比较端口（默认端口歧义不强求）
             hp = self._host_port()
-            if oh and pu.port is not None and hp is not None and pu.port != hp:
+            if oport is not None and hp is not None and oport != hp:
                 self._err("拒绝：跨站请求（端口不同源）", 403)
                 return False
         else:
@@ -287,8 +292,9 @@ class Handler(BaseHTTPRequestHandler):
             path = "/index.html"
         # 防目录穿越
         rel = os.path.normpath(path).lstrip("/\\")
-        full = os.path.join(WEB_DIR, rel)
-        if not os.path.abspath(full).startswith(os.path.abspath(WEB_DIR)) or not os.path.isfile(full):
+        root = os.path.abspath(WEB_DIR)
+        full = os.path.abspath(os.path.join(root, rel))
+        if os.path.commonpath([root, full]) != root or not os.path.isfile(full):
             return self._send(404, b"not found", "text/plain; charset=utf-8")
         ext = os.path.splitext(full)[1].lower()
         with open(full, "rb") as f:
@@ -321,6 +327,7 @@ class Handler(BaseHTTPRequestHandler):
                           "bind": store.data["webui"]["bind"],
                           "has_password": bool(store.data["webui"].get("password"))},
                 "active": store.data["active"],
+                "auto_select": bool(store.data.get("auto_select")),
             })
         if not self._authed(store):
             return self._err("未登录", 401)
@@ -339,6 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                 "installed": installed,
                 # 把 DNS/VPN 冲突告警带回面板：定时器静默 apply 时检测到的冲突也能被看到（CONFLICT-5）
                 "warnings": manager.host_conflict_warnings(store.data["settings"]),
+                "kill_switch": manager.kill_switch_status(store.data["settings"]),
             })
         if path == "/api/delays":
             s = store.data["settings"]
@@ -416,8 +424,7 @@ class Handler(BaseHTTPRequestHandler):
                 fails = _login_fails.get(ip, [0, 0.0])
                 if fails[0] >= LOGIN_MAX_FAILS and time.monotonic() - fails[1] < LOGIN_LOCK_SECS:
                     locked = True
-                elif pw and secrets.compare_digest(
-                        str(body.get("password", "")).encode("utf-8"), str(pw).encode("utf-8")):
+                elif pw and verify_password(pw, body.get("password", "")):
                     token = secrets.token_urlsafe(24)
                     _tokens[token] = time.monotonic() + TOKEN_TTL
                     _login_fails.pop(ip, None)
@@ -426,6 +433,13 @@ class Handler(BaseHTTPRequestHandler):
             if locked:
                 return self._err("尝试过于频繁，请稍后再试", 429)
             if token:
+                if not password_is_hashed(pw):
+                    # A plain-text password in the state file is replaced by its hash on first use.
+                    with _lock, state_lock():
+                        fresh = self._store()
+                        if fresh.data["webui"].get("password") == pw:
+                            fresh.data["webui"]["password"] = hash_password(pw)
+                            fresh.save()
                 return self._json({"ok": True, "token": token})
             time.sleep(0.5)             # 失败固定延时放锁外：抬高爆破成本，又不拖慢其它 IP 登录
             return self._err("密码错误", 401)
@@ -468,13 +482,20 @@ class Handler(BaseHTTPRequestHandler):
             nid = body.get("id", "")
             with _lock, state_lock():
                 store = self._store()
-                node = store.get_node(nid)
-                if not node:
-                    return self._err("节点不存在")
-                store.set_active(nid)
+                if nid == "AUTO":
+                    # The AUTO group exists only with two or more nodes in the rendered config.
+                    if len(config_gen.display_names(store.data["nodes"])) < 2:
+                        return self._err("automatic selection needs at least two nodes")
+                    store.set_auto_select(True)
+                    disp = "AUTO"
+                else:
+                    node = store.get_node(nid)
+                    if not node:
+                        return self._err("节点不存在")
+                    store.set_active(nid)
+                    # clash API 用的是配置里去重/规避保留词后的名字，与 state 原始 name 可能不同
+                    disp = config_gen.display_names(store.nodes_active_first()).get(nid, node["name"])
                 store.save()
-                # clash API 用的是配置里去重/规避保留词后的名字，与 state 原始 name 可能不同
-                disp = config_gen.display_names(store.nodes_active_first()).get(nid, node["name"])
                 settings = dict(store.data["settings"])
             ok, info = manager.clash_select("PROXY", disp, settings)   # 网络 IO，锁外
             return self._json({"ok": True, "live": ok, "info": info})
@@ -564,12 +585,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "message": "已恢复默认设置，点“应用配置并重启”后生效"})
 
         if path == "/api/restore":   # 从完整备份恢复状态（经 _migrate 清洗后原子覆盖）
-            data = body.get("state")
             # 与其它写端点一样经 webui 进程锁串行；restore_state 内部自取 state_lock（与 _lock 是不同锁，
             # 故不会 fcntl 重入死锁）。避免与 /api/subs 等并发时静默丢数据（M1）。
             with _lock:
-                ok, msg = manager.restore_state(data if isinstance(data, dict) else {})
-            return self._json({"ok": ok, "message": msg})
+                ok, msg = manager.restore_state(body.get("state"))
+            if not ok:
+                return self._err(msg)
+            return self._json({"ok": True, "message": msg})
 
         if path == "/api/uninstall":         # FEAT-2 一键卸载：用脱离本服务 cgroup 的独立进程执行
             # 二次确认门槛：除登录态 + CSRF 守卫外，强制要求显式 confirm，防误触/重放触发毁灭性操作
@@ -592,13 +614,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             _bs = body.get("settings")
             _mir = str((_bs.get("github_mirror") if isinstance(_bs, dict) else "") or "").strip()
-            if _mir:
+            # The panel sends every setting on each save; the mirror is checked only when it is
+            # being changed, so a mirror host that does not resolve right now cannot block saving
+            # unrelated settings.
+            if _mir and _mir != str(store.data["settings"].get("github_mirror") or "").strip():
                 if not _mir.lower().startswith("https://"):
                     return self._err("下载镜像必须以 https:// 开头")
                 try:
                     manager._resolve_public(urllib.parse.urlparse(_mir).hostname or "")
-                except Exception:
-                    return self._err("下载镜像主机不能指向内网/本机地址")
+                except Exception as e:
+                    return self._err(f"下载镜像主机不能指向内网/本机地址（{e}）")
         timer_hours = None
         settings_saved = False
         with _lock, state_lock():
@@ -611,6 +636,14 @@ class Handler(BaseHTTPRequestHandler):
                 store.save()
                 return self._json({"ok": True, "node": node})
             if path == "/api/rules":
+                # A value the generator cannot turn into a rule line is refused here, with the
+                # reason, instead of being saved and then left out of the config.
+                for r in body.get("rules") or []:
+                    if isinstance(r, dict) and str(r.get("value") or "").strip():
+                        try:
+                            config_gen.classify_rule(r.get("value"), r.get("type") or "auto")
+                        except ValueError as e:
+                            return self._err(f"rule '{str(r.get('value')).strip()}': {e}")
                 store.set_rules(body.get("rules", []))
                 store.save()
                 return self._json({"ok": True})
@@ -663,11 +696,16 @@ class Handler(BaseHTTPRequestHandler):
                     settings["tun_auto_redirect"] = bool(settings["tun_auto_redirect"])
                 # gateway_mode/allow_lan/ipv6 等布尔设置规整：Python 里非空字符串恒真，
                 # 不转的话 "false"/"0"/"no" 会误开网关与系统 IP 转发。
-                for _bk in ("gateway_mode", "allow_lan", "ipv6"):
+                for _bk in ("gateway_mode", "allow_lan", "ipv6", "kill_switch", "kill_switch_firewall",
+                            "cloudflared_coexist", "tcp_concurrent", "mux_enabled", "disable_proxy_udp",
+                            "dns_respect_rules"):
                     if _bk in settings:
                         _v = settings[_bk]
                         settings[_bk] = (str(_v).strip().lower() not in ("", "0", "false", "no", "off")
                                          if isinstance(_v, str) else bool(_v))
+                if "kill_switch_interval" in settings:
+                    settings["kill_switch_interval"] = max(
+                        5, min(3600, config_gen._safe_int(settings["kill_switch_interval"], 30)))
                 store.set_settings(settings)
                 if "sub_interval_hours" in body:     # 订阅自动更新间隔
                     h = int(body["sub_interval_hours"]) if str(body["sub_interval_hours"]).isdigit() else 12
@@ -699,7 +737,7 @@ class Handler(BaseHTTPRequestHandler):
                     w["port"] = p
                 w["bind"] = new_bind
                 if "password" in body:
-                    w["password"] = body["password"]
+                    w["password"] = hash_password(body["password"]) if body["password"] else ""
                     _tokens.clear()
                 store.save()
                 return self._json({"ok": True})

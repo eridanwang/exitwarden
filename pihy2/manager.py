@@ -6,16 +6,20 @@
     /etc/pihy2/state.json          pihy2 状态（节点/规则/设置）
     /etc/systemd/system/mihomo.service
     /etc/systemd/system/pihy2-web.service
+    /etc/systemd/system/pihy2-guard.service        kill switch watchdog (only while the kill switch is on)
+    /etc/systemd/system/pihy2-killswitch.service   loads /etc/pihy2/killswitch.nft at boot (firewall layer)
 """
 
 from __future__ import annotations
 
+import copy
 import gzip
 import http.client
 import ipaddress
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import socket
@@ -135,8 +139,8 @@ def _apply_mirror(url: str, mirror: str) -> str:
     mhost = urllib.parse.urlparse(mirror).hostname or ""
     try:
         _resolve_public(mhost)                 # 解析并校验所有返回地址，命中内网即拒绝
-    except ValueError:
-        raise ValueError("下载镜像主机不能指向内网/本机地址")
+    except ValueError as e:
+        raise ValueError(f"下载镜像主机不能指向内网/本机地址（{e}）")
     return mirror.rstrip("/") + "/" + url
 
 
@@ -167,7 +171,8 @@ def _download_to_file(url: str, dest: str, timeout: int = 600, _max_redirects: i
         else:
             conn = _PinnedHTTPConnection(host, ips, port=port, timeout=timeout)
         try:
-            conn.request("GET", path, headers={"User-Agent": "pihy2/1.0", "Host": host})
+            conn.request("GET", path, headers={"User-Agent": "pihy2/1.0",
+                                               "Host": _host_header(host, port, scheme)})
             resp = conn.getresponse()
             if resp.status in (301, 302, 303, 307, 308):
                 loc = resp.getheader("Location")
@@ -350,15 +355,19 @@ def test_config(text: str | None = None) -> tuple[bool, str]:
         return False, "mihomo 尚未安装"
     tmp = None
     try:
+        # mihomo's home directory is always MIHOMO_DIR, so the geodata already downloaded there is
+        # used instead of being fetched again for every check. A candidate text is passed with -f
+        # from a private temporary directory that is removed afterwards, which leaves no copy of
+        # the node passwords and the controller secret behind.
+        os.makedirs(MIHOMO_DIR, exist_ok=True)
+        cmd = [MIHOMO_BIN, "-d", MIHOMO_DIR, "-t"]
         if text is not None:
-            # 临时目录用完即删：否则每次 apply/订阅更新都会在 /tmp 堆积含密码与 clash 密钥的配置副本
             tmp = tempfile.mkdtemp(prefix="pihy2-")
-            with open(os.path.join(tmp, "config.yaml"), "w", encoding="utf-8") as f:
+            candidate = os.path.join(tmp, "config.yaml")
+            with open(candidate, "w", encoding="utf-8") as f:
                 f.write(text)
-            folder = tmp
-        else:
-            folder = MIHOMO_DIR
-        r = run([MIHOMO_BIN, "-d", folder, "-t"])
+            cmd += ["-f", candidate]
+        r = run(cmd, timeout=120)
         out = (r.stdout + r.stderr).strip()
         return (r.returncode == 0 and "test is successful" in out), out
     finally:
@@ -492,13 +501,17 @@ def set_ip_forward(on: bool, log=print) -> None:
         run(["sysctl", "-w", "net.ipv4.conf.all.rp_filter=2"])
 
 
-def wait_active(name: str, timeout: float = 6.0) -> bool:
-    """轮询 systemctl is-active，等待服务进入 active（重启后绑定端口需要一点时间）。"""
+def wait_active(name: str, timeout: float = 6.0, settle: float = 1.5) -> bool:
+    """轮询 systemctl is-active，等待服务进入 active（重启后绑定端口需要一点时间）。
+    A unit of Type=simple reports active as soon as its process exists, also when that process is
+    about to exit (a port already in use, for instance). The unit therefore counts as started only
+    if it is still active `settle` seconds after it first was."""
     import time
     deadline = time.time() + timeout
     while True:
         if run(["systemctl", "is-active", name]).stdout.strip() == "active":
-            return True
+            time.sleep(settle)
+            return run(["systemctl", "is-active", name]).stdout.strip() == "active"
         if time.time() >= deadline:
             return False
         time.sleep(0.4)
@@ -507,7 +520,9 @@ def wait_active(name: str, timeout: float = 6.0) -> bool:
 def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
     """渲染 -> 校验 -> 落盘 -> 重启并确认 mihomo 真起来了 -> 仅在确认运行后才动系统转发。
     校验失败则不落盘、也不改系统转发。与现有配置完全一致时跳过落盘与重启。
-    多线程/多进程并发 apply 用 _APPLY_LOCK 串行化，避免两次 render/写盘/重启互相打架。"""
+    多线程/多进程并发 apply 用 _APPLY_LOCK 串行化，避免两次 render/写盘/重启互相打架。
+    A node or user rule that mihomo rejects is left out and named in the returned message (see
+    validated_render). The kill switch's watchdog and firewall are brought in line last."""
     with _APPLY_LOCK:
         text = store.render_config()
         current = ""
@@ -532,14 +547,25 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
             else:
                 log("注意：mihomo 未在运行，暂不开启网关 IP 转发（待其启动后再 apply 即生效）。")
 
+        settings = store.data["settings"]
         if text == current:
             _commit_forward()                # 无配置变化也把网关内核参数对齐到期望（幂等），但不重启
+            sync_kill_switch(settings, log)
             return True, "配置无变化，未重启"
-        ok, out = test_config(text)
+        ok, text, skipped, out = validated_render(store)
         if not ok:
             # 校验失败：不写配置、也不动系统转发，保持原状——避免开了转发却没应用网关配置导致流量裸奔
             _log.warning("配置校验失败，未落盘：\n%s", (out or "")[-500:])
             return False, f"配置校验失败，已保留原配置：\n{out}"
+        note = skipped_note(skipped)
+        if skipped:
+            _log.warning("mihomo rejected %d item(s), applied without them%s", len(skipped), note)
+        if text == current:                  # the same items were left out last time: nothing new to apply
+            _commit_forward()
+            sync_kill_switch(settings, log)
+            return True, "配置无变化，未重启" + note
+        if not firewall_wanted(settings):
+            remove_firewall(log)             # before the restart: mihomo comes back without its firewall mark
         write_config(text)
         if restart and os.path.exists(MIHOMO_SERVICE):
             r = service_action("mihomo", "restart", log)
@@ -550,7 +576,63 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
                 return False, ("配置已写入，但 mihomo 未能启动（常见原因：控制器/代理/DNS 端口被占用，"
                                "如 9090/7890/1053）。最近日志：\n" + journal("mihomo", 12))
         _commit_forward()                    # 内含 mihomo 运行自检，restart=False 时也不会盲目开转发
-        return True, "配置已应用" + ("（mihomo 已重启）" if restart else "")
+        # Without a restart the running mihomo still has the previous config, which may lack the
+        # mark the firewall rules look for; they are then loaded by a later apply.
+        sync_kill_switch(settings, log, load_firewall_now=bool(restart and os.path.exists(MIHOMO_SERVICE)))
+        return True, "配置已应用" + ("（mihomo 已重启）" if restart else "") + note
+
+
+_MAX_REJECTED = 25
+_PROXY_ERROR_RE = re.compile(r"\bproxy (\d+):\s*(.*)")
+_RULE_ERROR_RE = re.compile(r"\brules\[(\d+)\]\s*(.*)")
+
+
+def validated_render(store) -> tuple[bool, str, list, str]:
+    """Render the config and check it with mihomo. mihomo names the proxy ("proxy 3: ...") or rule
+    ("rules[7] ...") it cannot accept; when that is a node or a user rule, the item is left out
+    and the rest is checked again. One unusable entry, such as a subscription node with a cipher
+    mihomo does not know, then costs only that entry instead of every later apply.
+    Returns (ok, config text, skipped, mihomo output). `skipped` holds one
+    {"kind": "node" | "rule", "name", "reason"} per item left out."""
+    from . import config_gen
+    settings = store.data["settings"]
+    nodes = store.nodes_active_first()
+    rules = list(store.data["rules"])
+    drop_nodes, drop_rules, skipped = set(), set(), []
+    while True:
+        use_nodes = [n for n in nodes if n.get("id") not in drop_nodes]
+        rule_index = [i for i in range(len(rules)) if i not in drop_rules]
+        cfg, origin = config_gen.build_config_with_origin(
+            use_nodes, [rules[i] for i in rule_index], settings, store.auto_first())
+        text = config_gen.dump(cfg)
+        ok, out = test_config(text)
+        if ok or len(skipped) >= _MAX_REJECTED:
+            return ok, text, skipped, out
+        m = _PROXY_ERROR_RE.search(out or "")
+        if m and int(m.group(1)) < len(origin["proxies"]):
+            node_id = origin["proxies"][int(m.group(1))]
+            node = next((n for n in use_nodes if node_id and n.get("id") == node_id), None)
+            if node is not None:
+                drop_nodes.add(node_id)
+                skipped.append({"kind": "node", "name": str(node.get("name") or node_id),
+                                "reason": m.group(2).strip()[:160]})
+                continue
+        m = _RULE_ERROR_RE.search(out or "")
+        if m and int(m.group(1)) < len(origin["rules"]) and origin["rules"][int(m.group(1))] is not None:
+            i = rule_index[origin["rules"][int(m.group(1))]]
+            drop_rules.add(i)
+            skipped.append({"kind": "rule", "name": str(rules[i].get("value")),
+                            "reason": m.group(2).strip()[:160]})
+            continue
+        return False, text, skipped, out
+
+
+def skipped_note(skipped: list) -> str:
+    """One line for the apply result that names what validated_render left out; "" if nothing."""
+    if not skipped:
+        return ""
+    items = "; ".join(f"{s['kind']} '{s['name']}' ({s['reason']})" for s in skipped)
+    return f" — skipped {len(skipped)} item(s) that mihomo rejected: {items}"
 
 
 # ---------------------------------------------------------------- 订阅
@@ -574,7 +656,59 @@ def _validate_ip(ipstr: str) -> str:
     return str(ip)
 
 
-def _resolve_public(host: str) -> list[str]:
+def _host_header(host: str, port: int, scheme: str) -> str:
+    """Value of the Host header: it carries the port unless that is the scheme's default, and an
+    IPv6 literal goes in brackets."""
+    name = f"[{host}]" if ":" in host else host
+    return name if port == (443 if scheme == "https" else 80) else f"{name}:{port}"
+
+
+def _load_settings(settings: dict | None) -> dict:
+    if settings is not None:
+        return settings
+    from .store import Store
+    return Store().data["settings"]
+
+
+def _is_fake_ip(addr: str, settings: dict) -> bool:
+    """Whether `addr` is a placeholder mihomo hands out in fake-ip mode: inside the configured
+    range, or inside 198.18.0.0/15, the benchmark range that holds the default one."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    nets = [ipaddress.ip_network("198.18.0.0/15")]
+    try:
+        nets.append(ipaddress.ip_network(str(settings.get("fake_ip_range") or ""), strict=False))
+    except ValueError:
+        pass
+    return any(ip.version == n.version and ip in n for n in nets)
+
+
+def _real_addresses(host: str, settings: dict) -> list:
+    """The real A records of `host` (and AAAA ones when IPv6 is on) as (family, address) pairs,
+    asked from mihomo's resolver through its controller. Raises ValueError if mihomo cannot be
+    asked; a name without records gives an empty list."""
+    wanted = [("A", 1, socket.AF_INET)]
+    if settings.get("ipv6"):
+        wanted.append(("AAAA", 28, socket.AF_INET6))
+    found, errors = [], []
+    for qtype, code, family in wanted:
+        try:
+            reply = _clash_request(
+                "GET", f"/dns/query?name={urllib.parse.quote(host, safe='')}&type={qtype}", settings, timeout=8)
+        except Exception as e:
+            errors.append(str(e))
+            continue
+        for answer in (reply.get("Answer") or []) if isinstance(reply, dict) else []:
+            if isinstance(answer, dict) and answer.get("type") == code and answer.get("data"):
+                found.append((family, str(answer["data"]).strip()))
+    if not found and len(errors) == len(wanted):
+        raise ValueError(f"cannot look up the real address of {host} through mihomo: {errors[0]}")
+    return found
+
+
+def _resolve_public(host: str, settings: dict | None = None) -> list[str]:
     """解析域名并校验所有返回地址；返回钉死用的公网 IP 列表（IPv4 优先，去重保序）。
     **过滤**掉内网/保留地址、只钉死到通过校验的公网地址（反 DNS-rebinding 防御不变——绝不连内网）；
     仅当一个公网地址都不剩时才整体拒绝。这样双栈主机（公网 A + 占位/ULA 的 AAAA，常见于分屏 CDN）
@@ -583,11 +717,18 @@ def _resolve_public(host: str) -> list[str]:
         infos = socket.getaddrinfo(host, None)
     except OSError:
         raise ValueError("无法解析订阅域名")
+    addrs = [(fam, sa[0]) for fam, _, _, _, sa in infos]
+    settings = _load_settings(settings)
+    if any(_is_fake_ip(addr, settings) for _, addr in addrs):
+        # The system resolver is mihomo in fake-ip mode, so these are placeholders, not the host's
+        # addresses. The real records are validated and pinned instead; the pinned connection
+        # still enters the tunnel and is routed by mihomo, by address.
+        addrs = _real_addresses(host, settings)
     v4, v6 = [], []
     rejected = 0
-    for fam, _, _, _, sa in infos:
+    for fam, addr in addrs:
         try:
-            ok = _validate_ip(sa[0])          # 内网/保留地址在此抛错 -> 跳过该地址（不连），但不否决整个主机
+            ok = _validate_ip(addr)           # 内网/保留地址在此抛错 -> 跳过该地址（不连），但不否决整个主机
         except ValueError:
             rejected += 1
             continue
@@ -670,7 +811,8 @@ def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
         else:
             conn = _PinnedHTTPConnection(host, ips, port=port, timeout=timeout)
         try:
-            conn.request("GET", path, headers={"User-Agent": "pihy2/1.0", "Host": host})
+            conn.request("GET", path, headers={"User-Agent": "pihy2/1.0",
+                                               "Host": _host_header(host, port, scheme)})
             resp = conn.getresponse()
             if resp.status in (301, 302, 303, 307, 308):
                 loc = resp.getheader("Location")
@@ -874,11 +1016,14 @@ def clash_select(group: str, name: str, settings: dict) -> tuple[bool, str]:
         return False, str(e)
 
 
-def clash_delay(name: str, settings: dict, timeout: int = 5000) -> int | None:
+DELAY_TEST_URL = "http://www.gstatic.com/generate_204"
+
+
+def clash_delay(name: str, settings: dict, timeout: int = 5000, url: str = DELAY_TEST_URL) -> int | None:
     """测某个节点的延迟（毫秒）。失败返回 None。"""
     try:
         path = (f"/proxies/{urllib.parse.quote(name, safe='')}/delay"
-                f"?timeout={timeout}&url=http://www.gstatic.com/generate_204")
+                f"?timeout={timeout}&url={urllib.parse.quote(url, safe='')}")
         r = _clash_request("GET", path, settings, timeout=timeout / 1000 + 3)
         return r.get("delay")
     except Exception:
@@ -901,8 +1046,192 @@ def clash_close_all(settings: dict) -> bool:
         return False
 
 
+# ---------------------------------------------------------------- kill switch
+# The kill switch has two parts outside the mihomo config (see config_gen for the part inside it):
+#   * the watchdog service, which checks the exit node and steers the KILL-SWITCH selector;
+#   * a firewall table, which keeps traffic from leaving directly while mihomo is not running.
+GUARD_SERVICE = "/etc/systemd/system/pihy2-guard.service"
+KILLSWITCH_SERVICE = "/etc/systemd/system/pihy2-killswitch.service"
+NFT_TABLE = "pihy2_guard"
+
+
+def killswitch_rules_file() -> str:
+    from .store import STATE_DIR
+    return os.path.join(STATE_DIR, "killswitch.nft")
+
+
+def firewall_wanted(settings: dict) -> bool:
+    return bool(settings.get("kill_switch")) and bool(settings.get("kill_switch_firewall", True))
+
+
+def killswitch_ruleset() -> str:
+    """nftables rules of the firewall layer. Packets this host sends or forwards to anything but
+    local networks are accepted only if they enter the mihomo tunnel device, carry the mark of
+    mihomo's own connections (`routing-mark` in the rendered config), answer a connection that
+    was opened from outside, or are NTP. Everything else is rejected, so nothing else leaves
+    directly while mihomo is stopped, restarting or has crashed.
+    NTP is let through because a Raspberry Pi has no battery-backed clock: with a clock that is
+    far off, the TLS handshake to the node fails, and the clock could never be corrected.
+    The first two lines make loading the file repeatable."""
+    from .config_gen import GUARD_MARK, TUN_DEVICE
+    return f"""#!/usr/sbin/nft -f
+# Generated by pihy2 (kill switch). Change it through the pihy2 settings, not by hand.
+table inet {NFT_TABLE}
+delete table inet {NFT_TABLE}
+table inet {NFT_TABLE} {{
+    chain wan {{
+        oifname "{TUN_DEVICE}" accept
+        meta mark {GUARD_MARK:#010x} accept
+        ct direction reply accept
+        udp dport 123 accept
+        reject with icmpx type admin-prohibited
+    }}
+    chain egress {{
+        oifname "lo" accept
+        ip daddr {{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
+        ip6 daddr {{ ::1, fc00::/7, fe80::/10, ff00::/8 }} accept
+        jump wan
+    }}
+    chain output {{
+        type filter hook output priority 0; policy accept;
+        jump egress
+    }}
+    chain forward {{
+        type filter hook forward priority 0; policy accept;
+        jump egress
+    }}
+}}
+"""
+
+
+def _write_if_changed(path: str, content: str) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == content:
+                return False
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return True
+
+
+def load_firewall(log=print) -> bool:
+    """Load the firewall table now and have it loaded at every boot before the network is up."""
+    nft = shutil.which("nft")
+    if not nft:
+        log("kill switch: the nft command is not installed, so direct traffic is not blocked "
+            "while mihomo is stopped (install nftables, then apply again)")
+        return False
+    rules = killswitch_rules_file()
+    os.makedirs(os.path.dirname(rules), mode=0o700, exist_ok=True)
+    _write_if_changed(rules, killswitch_ruleset())
+    r = run([nft, "-f", rules])
+    if r.returncode != 0:
+        log(f"kill switch: loading the firewall rules failed: {(r.stderr or r.stdout).strip()}")
+        return False
+    # Not stopped at shutdown (no Conflicts=shutdown.target): the table stays until the kernel halts.
+    unit = f"""[Unit]
+Description=pihy2 kill switch firewall (no direct internet traffic outside the proxy)
+DefaultDependencies=no
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target mihomo.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={nft} -f {rules}
+ExecStop={nft} delete table inet {NFT_TABLE}
+
+[Install]
+WantedBy=sysinit.target
+"""
+    if _write_if_changed(KILLSWITCH_SERVICE, unit):
+        run(["systemctl", "daemon-reload"])
+    service_action("pihy2-killswitch", "enable", log)
+    service_action("pihy2-killswitch", "start", log)
+    return True
+
+
+def remove_firewall(log=print) -> None:
+    """Remove the firewall table, its rules file and the unit that loads it. Does nothing, and
+    runs no command, when the firewall layer was never set up."""
+    rules = killswitch_rules_file()
+    if not (os.path.exists(KILLSWITCH_SERVICE) or os.path.exists(rules)):
+        return
+    if os.path.exists(KILLSWITCH_SERVICE):
+        service_action("pihy2-killswitch", "disable", log)
+        service_action("pihy2-killswitch", "stop", log)
+        os.remove(KILLSWITCH_SERVICE)
+        run(["systemctl", "daemon-reload"])
+    nft = shutil.which("nft")
+    if nft:
+        run([nft, "delete", "table", "inet", NFT_TABLE])
+    if os.path.exists(rules):
+        os.remove(rules)
+
+
+def sync_kill_switch(settings: dict, log=print, load_firewall_now: bool = True) -> None:
+    """Bring the watchdog service and the firewall layer in line with the settings. Repeatable;
+    with the kill switch off and never set up it runs no command.
+    The firewall rules accept mihomo's own traffic by its mark, which mihomo carries only once it
+    runs the config rendered with the kill switch on. A caller that has not restarted mihomo with
+    that config passes load_firewall_now=False; rules loaded earlier stay loaded either way."""
+    if settings.get("kill_switch"):
+        py = sys.executable or "/usr/bin/python3"
+        pkg = package_dir()
+        unit = f"""[Unit]
+Description=pihy2 exit-node watchdog (kill switch)
+After=mihomo.service
+PartOf=mihomo.service
+
+[Service]
+Type=simple
+WorkingDirectory={pkg}
+Environment=PYTHONPATH={pkg}
+ExecStart={py} -m pihy2 guard
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+        if _write_if_changed(GUARD_SERVICE, unit):
+            run(["systemctl", "daemon-reload"])
+        service_action("pihy2-guard", "enable", log)
+        service_action("pihy2-guard", "restart", log)
+    elif os.path.exists(GUARD_SERVICE):
+        service_action("pihy2-guard", "disable", log)
+        service_action("pihy2-guard", "stop", log)
+        os.remove(GUARD_SERVICE)
+        run(["systemctl", "daemon-reload"])
+    if not firewall_wanted(settings):
+        remove_firewall(log)
+    elif load_firewall_now:
+        load_firewall(log)
+    else:
+        log("kill switch: the firewall rules are loaded by the next apply after mihomo has been "
+            "restarted with this config")
+
+
+def kill_switch_status(settings: dict) -> dict:
+    """What the panel, `pihy2 status` and the self-test report about the kill switch."""
+    if not settings.get("kill_switch"):
+        return {"enabled": False}
+    from . import guard
+    info = {"enabled": True,
+            "gate": {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(guard.gate(settings), "unknown"),
+            "watchdog": service_status("pihy2-guard")["active"] or "unknown"}
+    if firewall_wanted(settings):
+        info["firewall"] = run(["systemctl", "is-active", "pihy2-killswitch"]).stdout.strip() or "unknown"
+    return info
+
+
 # ---------------------------------------------------------------- 卸载
 def uninstall(purge: bool = False, log=print) -> None:
+    # The kill switch goes first: a host must not stay blocked by a firewall table whose proxy is gone.
+    sync_kill_switch({"kill_switch": False}, log)
     for svc in ("pihy2-sub-update.timer", "pihy2-web", "mihomo"):
         service_action(svc, "disable", log)
         service_action(svc, "stop", log)
@@ -1018,25 +1347,36 @@ def backup_state(path: str | None = None) -> dict:
 
 
 def restore_state(data, path: str | None = None) -> tuple[bool, str]:
-    """从备份对象恢复状态：先经 Store._migrate 清洗/补全（与正常加载同口径，杜绝脏备份写坏），
-    再在 state_lock 内原子覆盖。返回 (ok, 提示)。path 仅用于测试隔离，默认写正式 state.json。"""
-    import tempfile
-    import json
-    from .store import Store, state_lock
+    """Replace the state with a backup. Returns (ok, message); `path` selects another state file
+    (used by the tests), the default is the live state.json.
+
+    The backup is the state object, or the `/api/backup` response that carries it under "state".
+    It is accepted only if it has a node list and settings and passes the same clean-up as a
+    normal load; anything else is refused and the state stays as it is.
+    Two things are kept from the current state: panel access (port, address, password) whenever a
+    password is set, so a restore can neither lock the panel nor open it; and the controller
+    secret, which the running mihomo was started with. The state file as it was before is copied
+    to `<state file>.pre-restore`."""
+    from .store import Store, state_lock, migrate_state
+    if isinstance(data, dict) and isinstance(data.get("state"), dict) and "nodes" not in data:
+        data = data["state"]
     if not isinstance(data, dict):
         return False, "备份内容不是 JSON 对象"
-    # mkstemp（O_EXCL）而非已废弃的 mktemp：避免“生成名字→创建文件”窗口里的符号链接竞争，
-    # 该竞争可被本地攻击者利用让 root 覆盖任意文件（写入内容是 /api/restore body 控制的 JSON）。
-    fd, tmp = tempfile.mkstemp(prefix="pihy2-restore-", suffix=".json")
+    if not isinstance(data.get("nodes"), list) or not isinstance(data.get("settings"), dict):
+        return False, "not a pihy2 backup: it has no node list and settings"
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        migrated = Store(tmp).data      # _migrate 清洗：补默认/去重 id/规整类型（与正常启动一致）
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        migrated = migrate_state(copy.deepcopy(data))
+    except (ValueError, TypeError, AttributeError) as e:
+        return False, f"the backup cannot be read: {e}"
     with state_lock():
         store = Store(path) if path else Store()
+        if store.data["webui"].get("password"):
+            migrated["webui"] = dict(store.data["webui"])
+        secret = store.data["settings"].get("secret")
+        if secret:
+            migrated["settings"]["secret"] = secret
+        if os.path.exists(store.path):
+            shutil.copy2(store.path, store.path + ".pre-restore")
         store.data = migrated
         store.save()
     return True, (f"已恢复：{len(migrated.get('nodes', []))} 个节点 / "
@@ -1089,15 +1429,17 @@ def notify(settings: dict, title: str, msg: str) -> None:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
             return
-        ips = _resolve_public(parts.hostname)            # SSRF：拒绝内网/本机/保留地址
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-        path = parts.path or "/"
+        scheme = parts.scheme.lower()
+        ips = _resolve_public(parts.hostname, settings)  # SSRF：拒绝内网/本机/保留地址
+        port = parts.port or (443 if scheme == "https" else 80)
+        path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
         body = json.dumps({"title": title, "message": msg}).encode()
-        cls = _PinnedHTTPSConnection if parts.scheme == "https" else _PinnedHTTPConnection
+        cls = _PinnedHTTPSConnection if scheme == "https" else _PinnedHTTPConnection
         conn = cls(parts.hostname, ips, port=port, timeout=8)
         try:
             conn.request("POST", path, body=body,
-                         headers={"Content-Type": "application/json", "Host": parts.hostname})
+                         headers={"Content-Type": "application/json",
+                                  "Host": _host_header(parts.hostname, port, scheme)})
             conn.getresponse().read()
         finally:
             conn.close()
@@ -1144,12 +1486,16 @@ def self_test(store, probe_ip: bool = True) -> dict:
         "/dev/net/tun" if tun else "未发现 /dev/net/tun（容器/精简内核可能不支持透明代理）")
 
     if installed and bin_ok:
+        skipped = []
         try:
-            ok_cfg, out = test_config(store.render_config())
+            ok_cfg, _text, skipped, out = validated_render(store)
         except Exception as e:
             ok_cfg, out = False, f"渲染/校验异常：{e}"
-        add("config", "配置可通过校验", "ok" if ok_cfg else "fail",
-            "mihomo -t 通过" if ok_cfg else (out or "mihomo -t 未通过")[-400:])
+        if ok_cfg and skipped:
+            add("config", "配置可通过校验", "warn", "mihomo -t 通过" + skipped_note(skipped))
+        else:
+            add("config", "配置可通过校验", "ok" if ok_cfg else "fail",
+                "mihomo -t 通过" if ok_cfg else (out or "mihomo -t 未通过")[-400:])
     else:
         add("config", "配置可通过校验", "skip", "mihomo 不可用，跳过")
 
@@ -1204,6 +1550,7 @@ def self_test(store, probe_ip: bool = True) -> dict:
     # （mihomo #2426/#1573）。现改为渲染配置、核对兜底不变量：有不可用出口必须有 NETWORK,udp。
     if running:
         from . import config_gen
+        _uerr = ""
         try:
             _ucfg = config_gen.build_config(
                 store.nodes_active_first(), store.data.get("rules", []), settings)
@@ -1228,6 +1575,23 @@ def self_test(store, probe_ip: bool = True) -> dict:
                 "（请点“应用配置并重启”以生成兜底规则）")
     else:
         add("udp_guard", "UDP 防泄漏", "skip", "mihomo 未运行")
+
+    # Kill switch: the selector position, the watchdog that steers it, and the firewall layer.
+    try:
+        ks = kill_switch_status(settings)
+    except Exception as e:
+        ks = {"enabled": True, "gate": "unknown", "watchdog": f"error: {e}"}
+    if not ks["enabled"]:
+        add("kill_switch", "Kill switch", "skip", "off")
+    else:
+        parts = [f"gate {ks['gate']}", f"watchdog {ks['watchdog']}"]
+        if "firewall" in ks:
+            parts.append(f"firewall {ks['firewall']}")
+        healthy = (ks["gate"] == "open" and ks["watchdog"] == "active"
+                   and ks.get("firewall", "active") == "active")
+        add("kill_switch", "Kill switch", "ok" if healthy else "warn",
+            ", ".join(parts) + ("" if ks["gate"] != "blocked"
+                                else " — the exit node does not answer, non-LAN traffic is blocked"))
 
     # 地理库：用了 GEOIP/GEOSITE 规则才需要；mihomo 运行时会自动下载（走代理），首次部署前可能缺失
     try:

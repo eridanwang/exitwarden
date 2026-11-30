@@ -26,6 +26,7 @@
     <div class="status">
       <span id="st-mihomo" class="pill">mihomo: …</span>
       <span id="st-ip" class="pill">出口IP: …</span>
+      <span id="st-guard" class="pill hidden"></span>
       <button class="btn ghost" onclick="refreshStatus()">刷新</button>
       <button class="btn ghost" onclick="logout()">退出</button>
       <button class="btn primary" onclick="applyConfig()">应用配置并重启</button>
@@ -137,6 +138,7 @@
           <label>AUTO 测速间隔 (秒) <input id="set-autointerval" type="number" min="30"></label>
           <label>AUTO 容差 (ms) <input id="set-autotol" type="number" min="0"></label>
           <label>TCP keep-alive 间隔 (秒，0=默认) <input id="set-keepalive" type="number" min="0"></label>
+          <label>TCP keep-alive idle time (seconds, 0 = mihomo's default) <input id="set-keepidle" type="number" min="0"></label>
           <label class="row"><input id="set-tcpconc" type="checkbox"> tcp-concurrent（并发建连）</label>
           <label class="row"><input id="set-mux" type="checkbox"> mux 多路复用（vmess/vless/trojan 复用连接，减少握手；部分站点兼容性差）</label>
           <label class="row"><input id="set-noudp" type="checkbox"> 强制 TCP（禁用代理 UDP，浏览器不走 QUIC；hy2/tuic 不受影响）</label>
@@ -162,10 +164,21 @@
         <fieldset>
           <legend>全屋网关</legend>
           <label class="row"><input id="set-gateway" type="checkbox"> 开启全屋网关模式</label>
+          <label class="row"><input id="set-allowlan" type="checkbox"> Open only the proxy port to the local network (devices set this host as their HTTP/SOCKS proxy; no gateway routing)</label>
           <p class="muted small">开启后两种用法：<br>
             <b>① 最稳（推荐）</b>：在设备上把 HTTP/SOCKS 代理填成 <code><span id="gw-ip">树莓派IP</span>:<span id="gw-port">7890</span></code>，即开即用。<br>
             <b>② 进阶</b>：把设备的<b>网关指向树莓派</b>做透明代理（已自动配置 IP 转发与宽松反向路径过滤；依赖 TUN 转发能力，设好后请用该设备打开测 IP 网站确认走了代理）。<br>
             改完点“应用配置并重启”。</p>
+        </fieldset>
+        <fieldset>
+          <legend>Kill switch</legend>
+          <label class="row"><input id="set-killswitch" type="checkbox"> Block internet traffic while the exit node is unreachable</label>
+          <label>Check interval (seconds) <input id="set-ksinterval" type="number" min="5" max="3600"></label>
+          <label class="row"><input id="set-ksfirewall" type="checkbox"> Also block direct traffic while mihomo itself is not running (needs nftables)</label>
+          <p class="muted small">The exit node is tested at this interval. After two failed tests in a row, every connection
+            that is not local-network traffic is rejected, including traffic your rules send direct; the first successful test
+            lifts the block. This panel, SSH and other devices on the local network stay reachable throughout.
+            Save, then use “应用配置并重启”.</p>
         </fieldset>
         <fieldset>
           <legend>DNS</legend>
@@ -185,6 +198,7 @@
             <input id="set-mirror" type="text" placeholder="如 https://ghproxy.com/"></label>
           <label>clash 外部控制器 <input id="set-ctrl" type="text"></label>
           <label>告警 Webhook（可空，公网 http(s)）<input id="set-webhook" type="text" placeholder="https://example.com/hook"></label>
+          <label class="row"><input id="set-cloudflared" type="checkbox"> Cloudflare Tunnel on this host: keep cloudflared connected next to the TUN (its edge addresses go direct)</label>
           <p class="muted small">镜像用于 mihomo 二进制下载加速；外部控制器供面板做免重启切换与测速；Webhook 在订阅更新失败等事件触发（POST JSON）。</p>
         </fieldset>
       </div>
@@ -227,7 +241,8 @@
           <button class="btn" onclick="backupDownload()">下载备份</button>
           <label class="btn">从文件恢复<input id="restore-file" type="file" accept="application/json,.json" style="display:none" onchange="restoreUpload(event)"></label>
         </div>
-        <p class="muted small">备份含全部节点/订阅/规则/设置（含明文密码，妥善保管）。恢复会覆盖当前状态（经清洗后写入），恢复后需点右上角“应用配置并重启”。</p>
+        <p class="muted small">备份含全部节点/订阅/规则/设置（含明文密码，妥善保管）。恢复会覆盖当前状态（经清洗后写入），恢复后需点右上角“应用配置并重启”。
+          Restoring leaves this panel's own port, address and password as they are; a file that is not a pihy2 backup is refused.</p>
         <div id="selftest-out" class="selftest hidden"></div>
         <p class="muted small">“运行自检”体检当前<b>安装 / 服务 / 配置 / 节点 / 出口</b>是否正常，逐项给出通过/警告/失败。
           “恢复默认设置”把<b>设置页各项与分流预设、兜底策略</b>恢复出厂值（<b>不影响</b>节点、订阅、路由规则、面板密码与 clash 密钥），恢复后需点右上角“应用配置并重启”才生效。</p>

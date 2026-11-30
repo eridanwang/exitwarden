@@ -13,7 +13,7 @@ import urllib.parse
 
 from . import manager, parser
 from .log import setup_logging
-from .store import Store, state_lock
+from .store import Store, hash_password, state_lock
 
 C_TITLE = "\033[1;36m"
 C_OK = "\033[32m"
@@ -135,8 +135,8 @@ def _print_status(store):
     web = manager.service_status("pihy2-web")
     _p(f"\n  mihomo   ：{st['active']} / 开机自启 {st['enabled']}")
     _p(f"  pihy2-web：{web['active']} / 开机自启 {web['enabled']}")
-    act = store.active_node()
-    _p(f"  节点数   ：{len(store.data['nodes'])}  当前出口：{(act or {}).get('name', '无')}")
+    current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "无")
+    _p(f"  节点数   ：{len(store.data['nodes'])}  当前出口：{current}")
     w = store.data["webui"]
     tail = "（已设密码）" if w.get("password") else "（未设密码，仅本机可访问）"
     _p(f"  面板     ：http://<树莓派IP>:{w['port']}  {tail}")
@@ -273,7 +273,8 @@ def _run_wizard():
 
     # ---- 3. 路由偏好 ----
     title("第 3 步 / 路由分流")
-    _p("默认：中国大陆 IP 与 .cn 域名直连，其余走代理（已内置安全规则保证 SSH 不断）。")
+    _p("Default: .cn domains go direct, everything else goes through the proxy. "
+       "Local networks are always direct, so SSH keeps working.")
     if ask_yn("现在添加自定义直连/代理规则吗？（之后也能在 WebUI 里改）", False):
         _p(f"{C_DIM}输入域名/IP，支持通配符，如  *.cn  github.com  1.2.3.0/24 。空行结束。{C_END}")
         while True:
@@ -316,14 +317,16 @@ def _run_wizard():
         # 无法隐藏输入的环境（如某些管道/无 tty）：不退回明文 input 回显密码
         _p(f"{C_WARN}  当前环境无法隐藏输入，{'保持原密码' if existing_pw else '将自动生成随机密码'}以避免明文回显。{C_END}")
         pw = ""
+    generated_pw = ""          # shown once more in the summary; a password the user typed is not
     if pw:
-        store.data["webui"]["password"] = pw
+        store.data["webui"]["password"] = hash_password(pw)
     elif existing_pw:
         store.data["webui"]["password"] = existing_pw         # 保持不变
         _p(f"  {C_DIM}保持原访问密码不变。{C_END}")
     else:
-        store.data["webui"]["password"] = secrets.token_urlsafe(9)
-        _p(f"  已生成随机密码：{C_OK}{store.data['webui']['password']}{C_END}")
+        generated_pw = secrets.token_urlsafe(9)
+        store.data["webui"]["password"] = hash_password(generated_pw)
+        _p(f"  已生成随机密码：{C_OK}{generated_pw}{C_END}")
     with state_lock():        # 与订阅定时器/面板的并发写互斥，避免它们的更新被本次保存覆盖丢失
         store.save()
 
@@ -413,6 +416,6 @@ def _run_wizard():
     title("完成 🎉")
     webui = store.data["webui"]
     _p(f"WebUI 管理面板：{C_OK}http://<树莓派IP>:{webui['port']}{C_END}")
-    if webui["password"]:
-        _p(f"访问密码：{C_OK}{webui['password']}{C_END}")
+    if generated_pw:
+        _p(f"访问密码：{C_OK}{generated_pw}{C_END}")
     _p(f"{C_DIM}常用：python3 -m pihy2 status | apply | restart | uninstall{C_END}")

@@ -92,8 +92,9 @@ def _port_or_default(port_s: str, default: int = 443) -> int:
 
 
 def _split_hostport(hostport: str) -> tuple[str, int]:
-    """拆分 host:port，兼容 IPv6 字面量（[::1]:443 与裸 2001:db8::1）与缺省端口。"""
-    hostport = hostport.strip()
+    """拆分 host:port，兼容 IPv6 字面量（[::1]:443 与裸 2001:db8::1）与缺省端口。
+    Anything from the first "/" on is not part of the address (SIP002 puts "/" after the port)."""
+    hostport = hostport.strip().split("/", 1)[0]
     if hostport.startswith("["):  # 带方括号的 IPv6（可带端口）
         m = re.match(r"^\[(?P<host>[^\]]+)\](?::(?P<port>\d+))?$", hostport)
         if not m:
@@ -106,6 +107,20 @@ def _split_hostport(hostport: str) -> tuple[str, int]:
         host, _, port_s = hostport.rpartition(":")
         return host, _port_or_default(port_s)
     return hostport, 443
+
+
+_PORT_LIST_RE = re.compile(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*")
+
+
+def _split_hostports(hostport: str) -> tuple[str, int, str]:
+    """_split_hostport for a Hysteria 2 authority, whose port part may be a port-hopping list
+    ("example.com:123,5000-6000"). Returns (host, first port of the list, the list or "")."""
+    m = re.fullmatch(r"(\[[^\]]+\]|[^:\[\]]*):([0-9,\-]+)", hostport.strip().split("/", 1)[0])
+    if m and not m.group(2).isdigit() and _PORT_LIST_RE.fullmatch(m.group(2)):
+        first = re.match(r"\d+", m.group(2)).group()
+        return m.group(1).strip("[]"), _port_or_default(first), m.group(2)
+    host, port = _split_hostport(hostport)
+    return host, port, ""
 
 
 def _alpn(raw: str) -> list[str]:
@@ -154,11 +169,19 @@ def _net_fields(node: dict, network: str, *,
         raise ParseError(f"暂不支持 {network} 传输（仅支持 tcp/ws/grpc/httpupgrade）")
 
 
+def _reject_tcp_header(network: str, header) -> None:
+    """A TCP transport with an HTTP header disguise needs options this project does not emit;
+    connecting as plain TCP would fail, so such a link is refused."""
+    header = str(header or "").strip().lower()
+    if (network or "tcp").lower() == "tcp" and header not in ("", "none"):
+        raise ParseError(f"TCP with a '{header}' header disguise is not supported")
+
+
 # ---------------------------------------------------------------- hysteria2
 def _parse_hysteria2(link: str) -> dict:
     sr = urlsplit(link)
     userinfo, hostport = _userinfo_hostport(sr.netloc)
-    host, port = _split_hostport(hostport)
+    host, port, hop_ports = _split_hostports(hostport)
     qs = parse_qs(sr.query, keep_blank_values=True)
 
     password = unquote(userinfo) if userinfo else _raw_query(sr.query, "auth", "password")
@@ -180,7 +203,7 @@ def _parse_hysteria2(link: str) -> dict:
         "obfs_password": _raw_query(sr.query, "obfs-password", "obfs_password", "obfsParam"),
         "up": _first(qs, "up", "upmbps").strip(),
         "down": _first(qs, "down", "downmbps").strip(),
-        "ports": _first(qs, "mport", "ports").strip(),
+        "ports": _first(qs, "mport", "ports").strip() or hop_ports,
         "fingerprint": fingerprint,
         "pin_sha256": "" if fingerprint else pin_raw,
         "fast_open": _truthy(_first(qs, "fastopen", default="0")),
@@ -199,7 +222,8 @@ def _parse_vless(link: str) -> dict:
     qs = parse_qs(sr.query, keep_blank_values=True)
 
     security = _first(qs, "security").lower()
-    network = _first(qs, "type", "headerType", default="tcp").lower() or "tcp"
+    network = _first(qs, "type", default="tcp").lower() or "tcp"
+    _reject_tcp_header(network, _first(qs, "headerType"))
     pbk = _first(qs, "pbk")
     is_reality = security == "reality" or bool(pbk)   # 有公钥即按 reality 处理
 
@@ -235,6 +259,7 @@ def _parse_vmess(link: str) -> dict:
     if not host:
         raise ParseError("VMess 缺少服务器地址")
     network = str(j.get("net", "tcp")).lower()
+    _reject_tcp_header(network, j.get("type"))
     alpn_raw = j.get("alpn")
     alpn_str = alpn_raw if isinstance(alpn_raw, str) else (
         ",".join(str(x) for x in alpn_raw) if isinstance(alpn_raw, (list, tuple)) else "")
@@ -349,6 +374,8 @@ def _parse_ss(link: str) -> dict:
                 node["plugin_opts"] = {"mode": opts.get("mode", "websocket"),
                                        "host": opts.get("host", ""),
                                        "path": opts.get("path", "/")}
+                if opts.get("tls"):
+                    node["plugin_opts"]["tls"] = True
             else:
                 node["plugin"] = pname
     return node
@@ -560,6 +587,9 @@ def normalize_node(node: dict) -> dict:
     for f in _STR_FIELDS:
         if f in node and node[f] is not None and not isinstance(node[f], str):
             node[f] = str(node[f])
+        if isinstance(node.get(f), str):
+            # A lone surrogate (from a "\ud83d"-style JSON escape) cannot be written as UTF-8.
+            node[f] = node[f].encode("utf-8", "replace").decode("utf-8")
     if "port" in node:
         node["port"] = _int(node.get("port"), 443)
     if "alter_id" in node:
@@ -694,6 +724,8 @@ def node_to_link(node: dict) -> str:
                     ps += f";obfs-host={opts['host']}"
             elif node["plugin"] == "v2ray-plugin":
                 ps = f"v2ray-plugin;mode={opts.get('mode', 'websocket')}"
+                if opts.get("tls"):
+                    ps += ";tls"
                 if opts.get("host"):
                     ps += f";host={opts['host']}"
                 if opts.get("path"):

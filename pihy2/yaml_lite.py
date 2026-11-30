@@ -45,15 +45,74 @@ def _strip_comment(line: str) -> str:
     return "".join(out).rstrip()
 
 
+_SIMPLE_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f",
+                   "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+                   "N": "\x85", "_": "\xa0", "L": " ", "P": " "}
+_HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
+
+
+def _unescape(s: str) -> str:
+    """Decode the escape sequences of a YAML double-quoted scalar. A UTF-16 surrogate pair written
+    as two \\u escapes becomes one character; an escape that is not valid is kept as written."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = s[i + 1]
+        width = _HEX_ESCAPES.get(e)
+        digits = s[i + 2:i + 2 + width] if width else ""
+        if e in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[e])
+            i += 2
+        elif width and len(digits) == width and all(d in "0123456789abcdefABCDEF" for d in digits):
+            code = int(digits, 16)
+            i += 2 + width
+            if 0xD800 <= code <= 0xDBFF and s[i:i + 2] == "\\u":
+                low = s[i + 2:i + 6]
+                if len(low) == 4 and all(d in "0123456789abcdefABCDEF" for d in low) \
+                        and 0xDC00 <= int(low, 16) <= 0xDFFF:
+                    code = 0x10000 + ((code - 0xD800) << 10) + (int(low, 16) - 0xDC00)
+                    i += 6
+            out.append(chr(code) if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "�")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _unquote(v: str) -> str:
     if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
         s = v[1:-1]
-        if v[0] == '"':
-            s = s.replace('\\"', '"').replace("\\\\", "\\")
-        else:
-            s = s.replace("''", "'")
-        return s
+        return _unescape(s) if v[0] == '"' else s.replace("''", "'")
     return v
+
+
+class _Int(int):
+    """An integer scalar that remembers how it was written, so that a value meant as text
+    (`password: 0123456`) converts back to exactly that text with str()."""
+
+    def __new__(cls, text: str):
+        obj = super().__new__(cls, int(text))
+        obj.raw = text
+        return obj
+
+    def __str__(self) -> str:
+        return self.raw
+
+
+class _Float(float):
+    """A float scalar that remembers how it was written (`short-id: 12e4`); see _Int."""
+
+    def __new__(cls, text: str):
+        obj = super().__new__(cls, float(text))
+        obj.raw = text
+        return obj
+
+    def __str__(self) -> str:
+        return self.raw
 
 
 def _scalar(v: str):
@@ -78,11 +137,11 @@ def _scalar(v: str):
     if low in ("false", "no"):
         return False
     try:
-        return int(v)
+        return _Int(v)
     except ValueError:
         pass
     try:
-        return float(v)
+        return _Float(v)
     except ValueError:
         pass
     return v

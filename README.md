@@ -28,6 +28,9 @@
 - **WebUI 面板**：部署后自带中文管理面板（强制访问密码、登录限速、token 时效），手机/电脑浏览器即可打开。
 - **稳与安全**：首次部署不依赖联网下载地理库（开箱即用）；二进制校验 SHA-256 后原子安装；密钥/密码文件 `600`。
 - **零依赖**：纯 Python 标准库 + 单个 mihomo 二进制，不用 pip、不用 docker。
+- **Kill switch** (optional): blocks all traffic except local-network traffic while the exit node
+  does not answer or mihomo is not running, and lifts the block by itself when the node is back.
+  See the "Kill switch" section below.
 
 ---
 
@@ -89,6 +92,7 @@ pihy2 backup > bak.json  # 导出完整状态（节点/订阅/规则/设置，�
 pihy2 restore bak.json --apply   # 从备份恢复（经清洗后覆盖），--apply 立即生效
 pihy2 update             # 刷新 mihomo 二进制（--code 同时更新 pihy2 代码，需 /opt/pihy2 为 git 仓库）
 pihy2 uninstall          # 卸载（--purge 同时删二进制、配置与 /etc/pihy2 状态）
+pihy2 guard --once       # kill switch: check the exit node once and print the gate's position
 ```
 
 ---
@@ -99,7 +103,7 @@ pihy2 uninstall          # 卸载（--purge 同时删二进制、配置与 /etc/
 
 | 你填的值 | 自动识别为 | 含义 |
 |----------|-----------|------|
-| `*.cn` 或 `cn` | `DOMAIN-SUFFIX,cn` | 所有 `.cn` 域名 |
+| `*.cn` 或 `.cn` | `DOMAIN-SUFFIX,cn` | 所有 `.cn` 域名 |
 | `github.com` | `DOMAIN-SUFFIX,github.com` | github.com 及其子域 |
 | `netflix` | `DOMAIN-KEYWORD,netflix` | 含该关键词的域名 |
 | `ex*ple.com` | `DOMAIN-WILDCARD,ex*ple.com` | 通配符匹配 |
@@ -129,6 +133,49 @@ pihy2 uninstall          # 卸载（--purge 同时删二进制、配置与 /etc/
 
 ---
 
+## 🛡️ Kill switch
+
+Off by default. Switch it on under 设置 → Kill switch, save, then use “应用配置并重启”.
+
+It covers three situations in which traffic could otherwise leave with the host's own address:
+
+- **The exit node does not answer.** A watchdog (the `pihy2-guard` service) has mihomo fetch a test
+  URL through the current exit node every 30 seconds (configurable). After two failed checks in a
+  row, every connection that is not local-network traffic is rejected, including traffic your rules
+  send direct. The first check that succeeds lifts the block. The panel, SSH and the other devices
+  on the local network stay reachable throughout.
+- **mihomo is not running** (stopped, restarting during an apply, crashed, or not started yet
+  during boot). An nftables table accepts packets to non-local addresses only when they enter the
+  tunnel device or come from mihomo itself, and rejects the rest. The one exception is NTP, so
+  that a Pi without a battery-backed clock can set its time before the proxy connects. This part
+  needs the `nft` command; where it is missing, applying says so and the other two parts still
+  work. It has its own switch.
+- **There is no usable node.** The config then ends in `MATCH,REJECT` instead of `MATCH,DIRECT`,
+  and the node selector has no `DIRECT` entry.
+
+How the first part works: the rendered config puts the rule `MATCH,KILL-SWITCH` directly after the
+always-direct rules for local networks. `KILL-SWITCH` is a selector with the members `REJECT` and
+`PASS`. mihomo skips a rule whose policy resolves to `PASS`, so the rule does nothing while `PASS`
+is selected and ends every connection while `REJECT` is selected. The watchdog moves the selector
+through mihomo's controller; its probes go straight through the node, not through the rules, so
+the node is still tested while traffic is blocked. mihomo starts with `REJECT` selected the first
+time and remembers the selection afterwards.
+
+Things to know:
+
+- "Local network" means the private, link-local and CGNAT ranges that are always direct. With
+  Cloudflare Tunnel coexistence switched on, the cloudflared edge ranges stay direct as well.
+- While traffic is blocked nothing leaves the host, a webhook call included. The webhook is called
+  when the outage ends and says how long it lasted.
+- With the firewall part on, the host has no internet access of its own while mihomo is stopped.
+  `pihy2 update` cannot download in that state; switch the kill switch off first.
+- Remote access that needs the internet itself (Tailscale, WireGuard to a public peer, a Cloudflare
+  Tunnel without coexistence) is cut while mihomo is not running.
+- `pihy2 status` shows the gate, the watchdog and the firewall unit; `pihy2 guard --once` runs one
+  check by hand; the self-test has a "Kill switch" line.
+
+---
+
 ## 📂 项目结构
 
 ```
@@ -138,6 +185,7 @@ pihy2/
   config_gen.py       生成 mihomo config.yaml（自带零依赖 YAML 序列化）
   store.py            状态持久化（/etc/pihy2/state.json）
   manager.py          TUN/下载/systemd/应用/状态/clash API
+  guard.py            kill switch watchdog (checks the exit node, opens and closes the gate)
   wizard.py           交互式命令行向导
   webui.py            WebUI 服务 + REST API
   __main__.py         命令行入口（python3 -m pihy2）
@@ -198,6 +246,57 @@ CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 
 
 ## 📋 更新日志
 
+### v1.4.0 —— kill switch, AUTO as the exit, and fixes
+
+**New**
+
+- **Kill switch** (off by default): blocks non-local traffic while the exit node does not answer,
+  while mihomo is not running, and when no node is usable. See the section above.
+- **AUTO as the exit**: the node list has an AUTO entry that selects the url-test group, so the
+  fastest node is used and changes by itself.
+- The panel has controls for opening only the proxy port to the LAN (`allow_lan`), the TCP
+  keep-alive idle time, and Cloudflare Tunnel coexistence. The `hosts` entries and direct ranges
+  for the cloudflared edge are rendered only with that last switch on.
+
+**Fixed**
+
+- **Backup and restore.** The panel's backup file is the state itself and restores to what was
+  saved. A file that is not a backup is refused and the state stays untouched. A restore keeps the
+  panel's port, address and password when a password is set, keeps the controller secret, and
+  leaves the previous state in `state.json.pre-restore`.
+- **Subscription refresh.** Nodes that are still offered keep their id, so chained exits, rules
+  that name a node and the selected exit survive a refresh.
+- **Fetching behind fake-ip.** Subscription, mirror and webhook requests look up the real address
+  through mihomo when the system resolver returns a fake-ip placeholder, then validate and pin it.
+  Saving settings checks the mirror only when it is being changed.
+- **Applying with an entry mihomo rejects.** That node or rule is left out and named in the
+  result; the rest is applied. Validation uses mihomo's home directory, so geodata is not
+  downloaded again for each check.
+- **Rule lines.** A comma in a node name is replaced, numbered names cannot collide, a rule value
+  with a comma or whitespace is refused when saving, control characters are escaped in the YAML,
+  `PASS-RULE` is a reserved name, and an IPv4-mapped IPv6 address gets `/128`.
+- **Share links.** SIP002 links with `/` after the port, the Hysteria 2 port list in the
+  authority, VLESS links without `type`, and the `tls` flag of v2ray-plugin are read correctly; a
+  TCP transport with an HTTP header disguise is refused.
+- **Clash YAML subscriptions.** Escape sequences in double quotes are decoded, and unquoted values
+  that look like numbers (`0123456`, `12e4`) keep their text where a string is expected.
+- **Panel security.** A request whose `Origin` names no host is treated as cross-site. The panel
+  password is stored as a salted PBKDF2 hash. State loaded from disk or a restore has its value
+  types cleaned, which also closes a script injection through the subscription count. Static files
+  are served from the `web` directory only.
+- **UDP with a chained exit.** A chained SOCKS5 exit is rendered with `udp: false`, so its UDP
+  takes the `NETWORK,udp` rule like that of an HTTP exit.
+- **DNS and LAN.** Names that leave through `DIRECT` are resolved by the domestic resolvers
+  (`direct-nameserver`). With the proxy port open to the LAN, only private client addresses are
+  accepted (`lan-allowed-ips`).
+- **Webhook.** The query string of the URL is sent, and the `Host` header carries a non-default
+  port.
+- **Smaller things.** A restarted mihomo counts as started only if it is still running 1.5 s
+  later; `pihy2 restore --apply` exits non-zero when applying fails; the wizard no longer prints a
+  password you typed; the rule preview follows the policy you select.
+- **Tests.** `test_smoke.py` runs entirely in a private temporary directory and answers host
+  commands itself, so it can be run as any user without touching the machine.
+
 ### v1.3.4 —— 高级分流：按域名指定出口节点（住宅 / 前置）
 
 - **FEAT-ROUTING-1 按域名选出口**：链式代理下，在「路由分流」里给每条规则可选「指定节点」——让某些域名走**住宅 IP**（更干净、防风控），某些走**前置节点**（更快/更省），其余走默认（当前选中节点）。底层是 mihomo 的"规则点名 proxy"；链式节点被点名时仍自动经前置出网。
@@ -210,7 +309,7 @@ CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 
 
 ### v1.3.3 —— 链式代理 UDP 泄露修复
 
-- **UDPLEAK-1 链式/UDP-incapable 出口泄露真实 IP**：用链式代理（住宅 HTTP/SOCKS5 出口）时，WebRTC/QUIC 等 UDP 仍暴露树莓派真实公网 IP——根因是 mihomo 对“UDP 路由到不支持 UDP 的出站”不丢弃、而是“继续往下匹配”，在 pihy2 的配置里 `MATCH` 下面没有规则，UDP 漏到无匹配→走 DIRECT（mihomo issue [#2426](https://github.com/MetaCubeX/mihomo/issues/2426)/[#1573](https://github.com/MetaCubeX/mihomo/issues/1573)）。纯 hy2/tuic 不受影响（UDP 原生）。
+- **UDPLEAK-1 链式/UDP-incapable 出口泄露真实 IP**：用链式代理（住宅 HTTP/SOCKS5 出口）时，WebRTC/QUIC 等 UDP 仍暴露树莓派真实公网 IP——根因是 mihomo 对“UDP 路由到不支持 UDP 的出站”不丢弃、而是“继续往下匹配”，在 pihy2 的配置里 `MATCH` 下面没有规则，UDP 漏到无匹配→走 DIRECT（mihomo issue [#2426](https://github.com/MetaCubeX/mihomo/issues/2426)）。纯 hy2/tuic 不受影响（UDP 原生）。
   修复：渲染配置时若存在 UDP-incapable 出口（链式 http/socks5、`disable_proxy_udp`、节点级 `udp:false`），在 `MATCH` 前插一条 `NETWORK,udp,<UDP 原生/可用节点>`，把 UDP 钉到必然支持 UDP 的出口（优先链式前置的 hy2/tuic，其次任意原生，再次任意 UDP 可用节点，都没有则 `REJECT` 丢弃也不泄露）。TCP 仍走链式住宅出口拿干净 IP，UDP 走前置节点不泄漏。纯 hy2/tuic 配置零回归（不触发）。
 - **顺带修复 `disable_proxy_udp`（强制 TCP）的直连泄露**：原实现把非原生出站设 `udp:false`，反而触发同一 fallthrough→DIRECT，是个隐藏泄露向量。现由上面的 `NETWORK,udp` 兜底一并覆盖（有原生节点则引到原生，否则 `REJECT`）。
 - **`selftest` 的 UDP 防泄漏项不再报假绿灯**：原逻辑对 HTTP 链式出口误判为“UDP 可用”并报 ok（实际在泄露）。改为渲染配置、核对“有 UDP-incapable 出口则必有 `NETWORK,udp` 兜底”这一不变量。

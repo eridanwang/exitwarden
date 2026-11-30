@@ -45,7 +45,17 @@ DEFAULT_SETTINGS = {
     "webhook_url": "",               # 可选告警 webhook（订阅更新失败等事件 POST JSON；须公网 http(s)，留空=不告警）
     "external_controller": "127.0.0.1:9090",  # clash API，供面板做实时切换/测速
     "secret": "",                    # clash API 密钥（首次安装随机生成）
+    "cloudflared_coexist": False,    # keep a Cloudflare Tunnel (cloudflared) on this host working next to the TUN
+    "kill_switch": False,            # block all non-LAN traffic while the exit node is unreachable
+    "kill_switch_interval": 30,      # seconds between exit-node health checks
+    "kill_switch_firewall": True,    # also block direct traffic while mihomo itself is not running (nftables)
 }
+
+# Kill switch: the selector that gates all non-LAN traffic, the firewall mark carried by mihomo's
+# own connections, and the TUN device name the firewall rules refer to (mihomo's default on Linux).
+KILL_SWITCH_GROUP = "KILL-SWITCH"
+GUARD_MARK = 0x7068
+TUN_DEVICE = "Meta"
 
 # 始终直连的安全规则（保证 SSH 不断）。放在所有用户规则之前。
 _SAFE_DIRECT_CIDRS = [
@@ -107,20 +117,35 @@ def _yaml_scalar(v) -> str:
         return "null"
     if isinstance(v, (int, float)):
         return str(v)
-    # 字符串：用 json.dumps（ensure_ascii=False 保留中文），结果是合法 YAML 双引号标量
-    return json.dumps(str(v), ensure_ascii=False)
+    return _yaml_quote(str(v))
 
 
-_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# Characters json.dumps leaves as they are but a YAML reader rejects (DEL, C1 controls, U+FFFE,
+# U+FFFF), reads as a line break (NEL, LS, PS) or as a byte-order mark. They are written as escapes.
+_YAML_UNSAFE_RE = re.compile("[\x7f-\x9f  ﻿￾￿]")
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _yaml_quote(s: str) -> str:
+    """A string as a YAML double-quoted scalar. A JSON string is one, once the characters above
+    are escaped; a lone surrogate cannot be encoded as UTF-8 and becomes U+FFFD."""
+    out = json.dumps(_SURROGATE_RE.sub("�", s), ensure_ascii=False)
+    return _YAML_UNSAFE_RE.sub(lambda m: "\\u%04x" % ord(m.group()), out)
+
+
+_SAFE_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-]*")
+_YAML_WORDS = {"true", "false", "yes", "no", "on", "off", "null", "y", "n"}
 
 
 def _yaml_key(k) -> str:
     """安全输出 dict 的 key：普通键原样，含 ':'/'#'/空白/空串等不安全键用引号包裹转义。
-    来自不可信订阅的 plugin-opts 等键可能含特殊字符，不处理会生成非法/被注入的 YAML。"""
+    来自不可信订阅的 plugin-opts 等键可能含特殊字符，不处理会生成非法/被注入的 YAML。
+    A key is written bare only when a YAML reader takes it as a plain string: it starts with a
+    letter and is not a boolean or null word."""
     k = str(k)
-    if k and _SAFE_KEY_RE.match(k):
+    if _SAFE_KEY_RE.fullmatch(k) and k.lower() not in _YAML_WORDS:
         return k
-    return json.dumps(k, ensure_ascii=False)
+    return _yaml_quote(k)
 
 
 def to_yaml(data, indent: int = 0) -> str:
@@ -175,6 +200,12 @@ def classify_rule(value: str, rtype: str = "auto") -> tuple[str, str]:
     """
     value = str(value).strip()
     rtype = str(rtype or "auto").strip().lower()
+    # mihomo splits a rule line on commas, so a comma in the value would shift the policy field.
+    # Only a process name may contain spaces.
+    if "," in value:
+        raise ValueError("a rule value cannot contain a comma")
+    if rtype != "process-name" and re.search(r"\s", value):
+        raise ValueError("a rule value cannot contain whitespace")
     # 带方括号的 IPv6 字面量（[2001:db8::1] 或 [2001:db8::1]/64）先剥括号，便于判别
     mb = re.match(r"^\[([0-9A-Fa-f:]+)\](/\d+)?$", value)
     if mb:
@@ -209,7 +240,7 @@ def classify_rule(value: str, rtype: str = "auto") -> tuple[str, str]:
                 # 避免把任意字符串当 IP-CIDR 下发导致 mihomo 校验失败。
                 raise ValueError(f"非法 IP/CIDR：{value}")
             if "/" not in value:
-                value = f"{value}/32" if "." in value else f"{value}/128"
+                value = f"{value}/{32 if net.version == 4 else 128}"
         elif kind in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD") and not value:
             # 显式域名类却为空：抛错由 build_config 跳过，避免下发 DOMAIN-SUFFIX,, 这类被 mihomo -t 拒绝、
             # 进而卡住此后每一次 apply 的坏规则（含订阅定时器）。
@@ -221,7 +252,7 @@ def classify_rule(value: str, rtype: str = "auto") -> tuple[str, str]:
     if net is not None:
         if "/" in value:
             return "IP-CIDR", value
-        return "IP-CIDR", (f"{value}/32" if "." in value else f"{value}/128")
+        return "IP-CIDR", f"{value}/{32 if net.version == 4 else 128}"
 
     if value.startswith("*."):
         sub = value[2:]
@@ -253,7 +284,8 @@ def rule_to_mihomo(rule: dict, id2name: dict | None = None,
     rule.node 给定且 id2name 可用时，规则点名该节点（解析成去重后的显示名，与 dialer-proxy
     同源），用于"高级分流：某域名走住宅、某域名走前置"。目标节点不在 valid_names（被删/被
     构建跳过）则返回 None，避免下发悬空引用让 mihomo -t 卡死（与 A3 dialer-proxy 同类兜底）。
-    无 node 或无 id2name（如旧调用方）时回落 policy。"""
+    无 node 或无 id2name（如旧调用方）时回落 policy。
+    Policy NODE without a usable node also returns None: there is nothing to send the traffic to."""
     kind, value = classify_rule(rule.get("value", ""), rule.get("type", "auto"))
     node_id = str(rule.get("node") or "").strip()
     if node_id and id2name is not None:
@@ -263,6 +295,8 @@ def rule_to_mihomo(rule: dict, id2name: dict | None = None,
         suffix = ",no-resolve" if kind == "IP-CIDR" else ""
         return f"{kind},{value},{target}{suffix}"
     policy = str(rule.get("policy", "PROXY")).strip().upper()
+    if policy == "NODE":
+        return None
     if policy not in ("DIRECT", "PROXY", "REJECT"):
         policy = "PROXY"
     # 仅 IP-CIDR 加 no-resolve：纯 IP 规则无需触发 DNS。
@@ -462,8 +496,9 @@ def _proxy_http(node: dict, settings: dict) -> dict:
 
 
 def _proxy_socks5(node: dict, settings: dict) -> dict:
-    """SOCKS5 出站代理，语义同 _proxy_http（链式出口）。udp 默认开，与其它 builder 一致；
-    住宅 SOCKS5 即便不支持 UDP，TCP 流量仍正常，mihomo 会自行降级。"""
+    """SOCKS5 outbound, used like `_proxy_http` as a chained exit. `udp` follows the node-level
+    switch here; build_config renders every chained exit with `udp: false`, so UDP routed to one
+    falls through to the `NETWORK,udp` rule."""
     p = {
         "name": node["name"], "type": "socks5",
         "server": node["server"], "port": _port(node),
@@ -502,7 +537,7 @@ def proxy_udp_incapable(p: dict) -> bool:
 
     判定：
       * 带 dialer-proxy 的出站（链式 http/socks5 出口）一律算不可用——http 协议层本就无 UDP；
-        socks5 即便 udp:true，dialer-proxy 路径的 UDP 中继也不可靠（#2426 实测泄露本机真实 IP）。
+        a chained socks5 exit is rendered with `udp: false` (see build_config).
       * 其余类型显式 udp:false（disable_proxy_udp 或节点级关闭）算不可用。
       * hysteria2/tuic 是 UDP 原生协议，mihomo 始终当其支持 UDP（无 udp 字段），算可用。"""
     if p.get("dialer-proxy"):
@@ -513,8 +548,8 @@ def proxy_udp_incapable(p: dict) -> bool:
 
 
 # mihomo 保留策略/策略组名：节点若同名会与策略组/内建策略冲突，导致 config 校验失败
-_RESERVED_NAMES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE",
-                   "GLOBAL", "PROXY", "AUTO"}
+_RESERVED_NAMES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE",
+                   "GLOBAL", "PROXY", "AUTO", KILL_SWITCH_GROUP}
 
 
 def display_names(nodes: list[dict]) -> dict:
@@ -538,29 +573,43 @@ def _dedup_names(nodes: list[dict]) -> list[dict]:
     去重编号按**稳定键（节点 id，缺失退回原始下标）**确定，与传入顺序无关：否则
     build_config（apply 时顺序）与 display_names（点选时 active-first 顺序）会对同一批节点
     算出不同的 name->node 映射，导致面板「切换/测速」命中错误节点（DC-1）。
-    输出仍保持传入顺序（供 PROXY 选择器把当前节点放最前作默认项）。"""
+    输出仍保持传入顺序（供 PROXY 选择器把当前节点放最前作默认项）。
+    A comma in a name becomes a space, because rule lines are comma-separated and reference
+    nodes by name. A numbered name that is already taken gets the next free number."""
     out = [dict(n) for n in nodes]
     order = sorted(range(len(out)), key=lambda i: (str(out[i].get("id") or ""), i))
-    seen: dict[str, int] = {}
+    used: set = set()
     for i in order:
         n = out[i]
         # str(...)：外部编辑/表单可能把 name 存成 int/list，.strip() 会崩，先统一转字符串
-        base = (str(n.get("name") or n.get("server") or "节点")).strip() or "节点"
+        base = re.sub(r"\s*,\s*", " ", str(n.get("name") or n.get("server") or "节点")).strip() or "节点"
         if base.upper() in _RESERVED_NAMES:
             base = base + "·"          # 避免与策略组名 PROXY/AUTO、内建 DIRECT 等冲突
-        if base in seen:
-            seen[base] += 1
-            n["name"] = f"{base} #{seen[base]}"
-        else:
-            seen[base] = 1
-            n["name"] = base
+        name, k = base, 1
+        while name in used:
+            k += 1
+            name = f"{base} #{k}"
+        used.add(name)
+        n["name"] = name
     return out
 
 
 # ---------------------------------------------------------------- 总装
-def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
+def build_config(nodes: list[dict], rules: list[dict], settings: dict, auto_first: bool = False) -> dict:
     """生成完整的 mihomo 配置（dict 形式）。"""
+    return build_config_with_origin(nodes, rules, settings, auto_first)[0]
+
+
+def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dict,
+                             auto_first: bool = False) -> tuple[dict, dict]:
+    """The config plus where its proxies and rule lines came from, so that an entry mihomo
+    rejects can be traced back: origin["proxies"][i] is the id of the node behind
+    cfg["proxies"][i]; origin["rules"][i] is the index into `rules` of the user rule behind
+    cfg["rules"][i], or None for a generated line.
+    `auto_first` lists the AUTO group first in the PROXY selector, which makes it the exit."""
     s = {**DEFAULT_SETTINGS, **(settings or {})}
+    guard = bool(s.get("kill_switch"))
+    edge = bool(s.get("cloudflared_coexist"))
     nodes = _dedup_names([n for n in (nodes or []) if n.get("server")])
 
     mixed_port = _safe_int(s.get("mixed_port"), 7890)   # 脏值（字符串/越界）回落，避免 YAML 里出现非法端口
@@ -580,6 +629,12 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
         "log-level": log_level,
         "ipv6": bool(s.get("ipv6")),
     }
+    if cfg["allow-lan"]:
+        # The mixed proxy port has no authentication: accept clients from private networks only,
+        # also when the host has a public address.
+        cfg["lan-allowed-ips"] = list(_SAFE_DIRECT_CIDRS) + ["fc00::/7", "fe80::/10", "::1/128"]
+    if guard and s.get("kill_switch_firewall", True):
+        cfg["routing-mark"] = GUARD_MARK     # how the firewall recognises mihomo's own connections
     # 性能：并发建连 + TCP keep-alive（复用保活，减少重连）；值为 0/非法则不下发，用 mihomo 默认
     if s.get("tcp_concurrent"):
         cfg["tcp-concurrent"] = True
@@ -630,6 +685,9 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
         "default-nameserver": bootstrap,
         "nameserver": nameservers,
         "proxy-server-nameserver": china_dns,
+        # Names that leave through DIRECT are resolved by the same servers that resolve the node
+        # addresses; `nameserver` is dialled directly too and may not answer from every network.
+        "direct-nameserver": china_dns,
     }
     # respect-rules：让 DNS 解析本身走路由规则，DoH 等可经代理出网（连 DNS 服务器地址都不暴露给 ISP）。
     # 默认关：对节点域名解析有更高要求（依赖 proxy-server-nameserver 自举），小白开了可能因引导问题解析变慢。
@@ -648,9 +706,12 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
         "auto-redirect": bool(s.get("tun_auto_redirect", True)),
         "auto-detect-interface": True,
     }
+    if "routing-mark" in cfg:
+        cfg["tun"]["device"] = TUN_DEVICE    # the firewall rules name this device
     # cloudflared 共存：静态 hosts 让 argotunnel 边缘发现返回真实 IP（高于 fake-ip），
     # 与 _EDGE_DIRECT_CIDRS 直连规则配套，见该常量注释。
-    cfg["hosts"] = dict(_EDGE_HOSTS)
+    if edge:
+        cfg["hosts"] = dict(_EDGE_HOSTS)
 
     # proxies —— 单个坏节点（字段类型异常等）跳过而非拖垮整份配置；
     # 全部失败时按“零节点”处理（兜底 DIRECT），与下方规则/final 逻辑保持一致
@@ -672,6 +733,8 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
                 if not front:
                     continue              # 缺前置/前置已删/无效：跳过该链式节点
                 p["dialer-proxy"] = front
+                if "udp" in p:
+                    p["udp"] = False      # a chained exit carries TCP only; see proxy_udp_incapable
             built_proxies.append(p)
             kept_nodes.append(n)
         except Exception:
@@ -687,8 +750,13 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
     if nodes:
         cfg["proxies"] = built_proxies
         names = [n["name"] for n in nodes]  # 已按“当前节点优先”排序
-        # 当前选中的节点放在选择器最前 -> 重启后默认就是它；AUTO 仅作为可选项跟在后面
-        select_list = names + (["AUTO"] if len(names) > 1 else []) + ["DIRECT"]
+        # The first entry is the selector's default after a restart: the current node, or AUTO when
+        # automatic selection is on. With the kill switch on the selector offers no DIRECT entry,
+        # so nothing can route around the proxy through it.
+        has_auto = len(names) > 1
+        select_list = (["AUTO"] if has_auto and auto_first else []) + names + (["AUTO"] if has_auto else [])
+        if not guard:
+            select_list.append("DIRECT")
         select_list = list(dict.fromkeys(select_list))  # 去重保序，防节点名与 AUTO/DIRECT 撞
         groups = [{
             "name": "PROXY",
@@ -704,18 +772,28 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
                 "tolerance": max(0, _safe_int(s.get("auto_tolerance"), 50)),
                 "proxies": names,
             })
+        if guard:
+            # REJECT comes first: until the watchdog has seen the exit node answer and selected
+            # PASS, non-LAN traffic stays blocked.
+            groups.append({"name": KILL_SWITCH_GROUP, "type": "select", "proxies": ["REJECT", "PASS"]})
         cfg["proxy-groups"] = groups
 
     # rules：安全直连 -> 用户规则 -> 预设 -> 兜底
-    # 没有任何节点时，引用 PROXY 组的规则都无效，直接跳过用户规则/预设，整体走 DIRECT
+    # 没有任何节点时，引用 PROXY 组的规则都无效，直接跳过用户规则/预设
     rule_lines = [f"IP-CIDR,{c},DIRECT,no-resolve"
-                for c in _SAFE_DIRECT_CIDRS + _EDGE_DIRECT_CIDRS]
+                for c in _SAFE_DIRECT_CIDRS + (_EDGE_DIRECT_CIDRS if edge else [])]
     if bool(s.get("ipv6")):
         # 开 IPv6 时，IPv6 私有/链路本地/回环网段也固定直连，避免 LAN IPv6（SSH/局域网）被代理切断
         rule_lines += [f"IP-CIDR6,{c},DIRECT,no-resolve"
                        for c in ("fc00::/7", "fe80::/10", "::1/128")]
+    rule_origin: dict = {}                # position in rule_lines -> index of the user rule behind it
     if nodes:
-        for r in (rules or []):
+        if guard:
+            # Everything that is not covered by the direct rules above reaches this rule first.
+            # mihomo skips a rule whose policy resolves to PASS, so the rule does nothing while the
+            # group selects PASS and ends every connection while it selects REJECT.
+            rule_lines.append(f"MATCH,{KILL_SWITCH_GROUP}")
+        for idx, r in enumerate(rules or []):
             if not isinstance(r, dict):   # 防御：外部手编/历史毒丸 state 里的非 dict 规则项不该让整份渲染崩
                 continue
             rv = r.get("value")
@@ -726,18 +804,23 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
             except Exception:
                 continue
             if line is not None:
+                rule_origin[len(rule_lines)] = idx
                 rule_lines.append(line)
         rule_lines.extend(expand_presets(s.get("presets", [])))
     final = str(s.get("final", "PROXY")).upper()
     if final not in ("PROXY", "DIRECT"):
         final = "PROXY"
     if not nodes:
-        final = "DIRECT"
+        # Without a usable node nothing can be proxied: go direct, or block when the kill switch is on.
+        final = "REJECT" if guard else "DIRECT"
     # UDP 防泄漏兜底（UDPLEAK-1）：存在不支持 UDP 的出口时，在 MATCH 前插一条 NETWORK,udp，
     # 把 UDP 钉到一个必然支持 UDP 的节点上，绝不让它落到 MATCH 后的“无匹配 → DIRECT”而泄露
     # 真实公网 IP。target 选取：优先 UDP 原生(hy2/tuic)且正好是某链式前置的节点；其次任意原生；
     # 再次任意 UDP 可用节点（含 udp:true 的 vless/vmess/…）；都没有则 REJECT（丢弃也不泄露）。
     # 纯 hy2/tuic 且无 UDP-incapable 出口的配置不触发，行为零回归。
+    # The rule is needed with final=DIRECT as well: UDP matched by a proxy rule whose exit cannot
+    # carry it would otherwise continue down to MATCH,DIRECT. Its cost there is that UDP no other
+    # rule matches goes to the chosen node instead of direct.
     if built_proxies and any(proxy_udp_incapable(p) for p in built_proxies):
         fronts = {p["dialer-proxy"] for p in built_proxies if p.get("dialer-proxy")}
         native = [p["name"] for p in built_proxies if p.get("type") in ("hysteria2", "tuic")]
@@ -753,16 +836,25 @@ def build_config(nodes: list[dict], rules: list[dict], settings: dict) -> dict:
     rule_lines.append(f"MATCH,{final}")
     cfg["rules"] = rule_lines
 
-    return cfg
+    origin = {"proxies": [n.get("id") for n in nodes],
+              "rules": [rule_origin.get(i) for i in range(len(rule_lines))]}
+    return cfg, origin
 
 
-def render(nodes: list[dict], rules: list[dict], settings: dict) -> str:
+_HEADER = (
+    "# 本文件由 pihy2 自动生成，请通过命令行向导或 WebUI 修改，不要手改。\n"
+    "# Generated by pihy2 — edit via the wizard or WebUI, not by hand.\n"
+)
+
+
+def dump(cfg: dict) -> str:
+    """config.yaml text for a config dict built by build_config."""
+    return _HEADER + to_yaml(cfg) + "\n"
+
+
+def render(nodes: list[dict], rules: list[dict], settings: dict, auto_first: bool = False) -> str:
     """生成 config.yaml 文本。"""
-    header = (
-        "# 本文件由 pihy2 自动生成，请通过命令行向导或 WebUI 修改，不要手改。\n"
-        "# Generated by pihy2 — edit via the wizard or WebUI, not by hand.\n"
-    )
-    return header + to_yaml(build_config(nodes, rules, settings)) + "\n"
+    return dump(build_config(nodes, rules, settings, auto_first))
 
 
 # 渲染后用于「预览/打印」场景的敏感字段（节点密码/UUID/混淆密码/链式出口用户名 + clash 密钥）

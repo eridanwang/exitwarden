@@ -80,7 +80,7 @@ function renderSubs() {
     <div class="node" style="padding:8px 12px">
       <div class="info"><div class="name">${esc(s.name)}</div>
         <div class="addr">${esc(s.url)}</div>
-        <div class="muted small">节点 ${s.count || 0} · 更新于 ${esc(s.updated || '从未')}</div>
+        <div class="muted small">节点 ${Number(s.count) || 0} · 更新于 ${esc(s.updated || '从未')}</div>
         ${s.last_error ? `<div class="muted small" style="color:var(--err-text)">上次失败：${esc(s.last_error)}</div>` : ''}</div>
       <button class="btn small" onclick="updateSub('${s.id}')">更新</button>
       <button class="btn small danger" onclick="delSub('${s.id}')">删除</button>
@@ -150,6 +150,13 @@ async function refreshStatus() {
   m.textContent = 'mihomo: ' + (running ? '运行中' : active);
   m.className = 'pill ' + (running ? 'ok' : 'bad');
   el('st-ip').textContent = '出口IP: ' + (s.ip || '—');
+  const ks = s.kill_switch || {};                  // shown only while the kill switch is on
+  const g = el('st-guard');
+  if (g) {
+    g.textContent = 'Kill switch: ' + (ks.gate === 'open' ? 'open' : ks.gate === 'blocked' ? 'BLOCKED' : 'unknown');
+    g.className = 'pill ' + (ks.enabled ? (ks.gate === 'open' ? 'ok' : 'bad') : 'hidden');
+    g.title = ks.enabled ? `watchdog ${ks.watchdog}` + (ks.firewall ? `, firewall ${ks.firewall}` : '') : '';
+  }
   const wb = el('warn-banner');                    // CONFLICT-5：把 DNS/VPN 冲突告警显示出来（含定时器 apply 检测到的）
   if (wb) {
     const ws = s.warnings || [];
@@ -179,8 +186,14 @@ function renderNodes() {
   el('node-count').textContent = `（${STATE.nodes.length}）`;
   const list = el('node-list');
   if (!STATE.nodes.length) { list.innerHTML = '<p class="muted">还没有节点，点击右上角“添加节点”，把 hy2 链接粘贴进去即可。</p>'; return; }
-  list.innerHTML = STATE.nodes.map(n => {
-    const active = n.id === STATE.active;
+  // AUTO is the url-test group of the rendered config; it exists once there are two nodes.
+  const autoRow = STATE.nodes.length > 1 ? `<div class="node ${STATE.auto_select ? 'active' : ''}">
+      <div class="dot" title="Use the fastest node" onclick="setActive('AUTO')"></div>
+      <div class="info"><div class="name">AUTO</div>
+        <div class="addr">The fastest node by periodic test; it changes by itself when another node becomes faster.</div></div>
+    </div>` : '';
+  list.innerHTML = autoRow + STATE.nodes.map(n => {
+    const active = !STATE.auto_select && n.id === STATE.active;
     const tags = [esc((n.type || 'hysteria2').toUpperCase())];
     if (n.dialer_proxy) {
       const f = (STATE.nodes || []).find(x => x.id === n.dialer_proxy);
@@ -225,7 +238,9 @@ async function moveNode(id, dir) {
 async function setActive(id) {
   const r = await api('POST', '/api/active', { id });
   if (!r.ok) { toast('切换失败：' + (r.error || ''), 'err'); return; }
-  STATE.active = id; renderNodes();
+  if (id === 'AUTO') STATE.auto_select = true;
+  else { STATE.active = id; STATE.auto_select = false; }
+  renderNodes();
   if (r.live) toast('已切换当前节点（已生效）', 'ok');
   else toast('已选为当前节点，点“应用配置并重启”后生效', 'ok');
 }
@@ -361,7 +376,8 @@ const FIELDS_BY_TYPE = {
 };
 const TLS_TYPES = ['vless', 'vmess', 'trojan', 'http', 'socks5'];
 const CHAIN_TYPES = ['http', 'socks5'];
-const UDP_TYPES = ['vless', 'vmess', 'trojan', 'ss', 'socks5'];   // hy2/tuic 是 UDP 原生协议，无此开关
+// hy2/tuic 是 UDP 原生协议，无此开关. A chained exit (http/socks5) never carries UDP, so it has none either.
+const UDP_TYPES = ['vless', 'vmess', 'trojan', 'ss'];
 function editNode(id) {
   const n = STATE.nodes.find(x => x.id === id); if (!n) return;
   const type = n.type || 'hysteria2';
@@ -473,6 +489,9 @@ function isIPv6(v) {
 }
 function classifyRule(value, rtype) {
   value = (value || '').trim(); rtype = (rtype || 'auto').toLowerCase();
+  // The server refuses a comma anywhere, and whitespace outside a process name: mihomo splits a
+  // rule line on commas.
+  if (value.includes(',') || (rtype !== 'process-name' && /\s/.test(value))) return ['(invalid value · not accepted)', value];
   const mb = value.match(/^\[([0-9a-fA-F:]+)\](\/\d+)?$/);   // 先剥 [..] IPv6 字面量（与服务端一致）
   if (mb) value = mb[1] + (mb[2] || '');
   if (value.includes('%')) {                                 // 去 IPv6 zone-id（%eth0）——仅当剥后确为 IP 才剥，
@@ -574,7 +593,9 @@ function ruleEdited(i, key, val) {
   rulesDirty = true;
   if (key === 'policy') {
     // 切到/离开“指定节点”要增删节点下拉，整行重渲染（下拉切换不涉及文本输入焦点）
-    if ((val || '').toUpperCase() === 'NODE' && !STATE.rules[i].node) STATE.rules[i].node = '';
+    // A node target belongs to policy NODE only; any other policy drops it.
+    if ((val || '').toUpperCase() !== 'NODE') delete STATE.rules[i].node;
+    else if (!STATE.rules[i].node) STATE.rules[i].node = '';
     renderRules();
     return;
   }
@@ -607,6 +628,12 @@ function renderSettings() {
   el('set-autointerval').value = s.auto_interval || 300;
   el('set-autotol').value = s.auto_tolerance || 50;
   el('set-keepalive').value = (s.keep_alive_interval ?? 30);
+  el('set-keepidle').value = (s.keep_alive_idle ?? 600);
+  el('set-allowlan').checked = !!s.allow_lan;
+  el('set-cloudflared').checked = !!s.cloudflared_coexist;
+  el('set-killswitch').checked = !!s.kill_switch;
+  el('set-ksinterval').value = s.kill_switch_interval || 30;
+  el('set-ksfirewall').checked = s.kill_switch_firewall !== false;
   el('set-tcpconc').checked = s.tcp_concurrent !== false;
   el('set-mux').checked = !!s.mux_enabled;
   el('set-noudp').checked = !!s.disable_proxy_udp;
@@ -641,6 +668,12 @@ async function saveSettings() {
     auto_interval: parseInt(el('set-autointerval').value) || 300,
     auto_tolerance: parseInt(el('set-autotol').value) || 50,
     keep_alive_interval: parseInt(el('set-keepalive').value) || 0,
+    keep_alive_idle: parseInt(el('set-keepidle').value) || 0,
+    allow_lan: el('set-allowlan').checked,
+    cloudflared_coexist: el('set-cloudflared').checked,
+    kill_switch: el('set-killswitch').checked,
+    kill_switch_interval: parseInt(el('set-ksinterval').value) || 30,
+    kill_switch_firewall: el('set-ksfirewall').checked,
     tcp_concurrent: el('set-tcpconc').checked,
     mux_enabled: el('set-mux').checked,
     disable_proxy_udp: el('set-noudp').checked,
@@ -719,9 +752,10 @@ async function restoreDefaults() {
 }
 // 完整状态备份/恢复（含节点凭据，妥善保管）
 async function backupDownload() {
-  const r = await fetch('/api/backup', {headers: {'X-Requested-With': 'pihy2', ...(TOKEN ? {Authorization: 'Bearer ' + TOKEN} : {})}});
-  if (r.status === 401) { TOKEN = ''; localStorage.removeItem('pihy2_token'); showLogin(); return; }
-  const blob = await r.blob();
+  const r = await api('GET', '/api/backup');
+  if (!r.ok || !r.state) { if (!r._unauth) toast('失败：' + (r.error || '请重试'), 'err'); return; }
+  // The file holds the state object itself: what "从文件恢复" and `pihy2 restore` read.
+  const blob = new Blob([JSON.stringify(r.state, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = 'pihy2-backup.json'; a.click();
   URL.revokeObjectURL(a.href);

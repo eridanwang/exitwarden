@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
@@ -67,7 +70,117 @@ def _id_num(id_str) -> int:
 # id 安全模式：仅字母/数字/_/-。恶意备份/外部编辑可能塞入含引号括号的 id（如
 # x');evil//），进前端 inline onclick 即存储型 XSS（A5）。在 _migrate 这个唯一 chokepoint 拦截：
 # 不符模式一律重发为 n{seq}/s{seq}，比前端 N 处转义更稳。
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")     # used with fullmatch
+
+# The panel password is stored as a salted PBKDF2 hash,
+# "pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>". A value without that prefix is a plain-text
+# password, as typed into state.json by hand: login accepts it and replaces it with its hash.
+_PW_SCHEME = "pbkdf2_sha256"
+_PW_ITERATIONS = 120000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt, _PW_ITERATIONS)
+    return f"{_PW_SCHEME}${_PW_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def password_is_hashed(stored) -> bool:
+    return isinstance(stored, str) and stored.startswith(_PW_SCHEME + "$")
+
+
+def verify_password(stored, candidate) -> bool:
+    if not stored:
+        return False
+    stored, candidate = str(stored), str(candidate)
+    if not password_is_hashed(stored):
+        return hmac.compare_digest(stored.encode("utf-8"), candidate.encode("utf-8"))
+    try:
+        _, iterations, salt, digest = stored.split("$")
+        rounds = int(iterations)
+        if not 1 <= rounds <= 10000000:
+            return False
+        got = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), bytes.fromhex(salt), rounds)
+    except ValueError:
+        return False
+    return hmac.compare_digest(got.hex(), digest)
+
+
+def _as_str(v, default: str = "") -> str:
+    return default if v is None else str(v)
+
+
+def _issue_id(state: dict, counter: str, prefix: str) -> str:
+    """The next id from one of the state's counters: "n<N>" for nodes, "s<N>" for subscriptions."""
+    state[counter] = state.get(counter, 0) + 1
+    return f"{prefix}{state[counter]}"
+
+
+def _clean_rules(rules) -> list:
+    """Rules as a list of dicts with string fields. `node` (the target of policy NODE) is kept
+    only when it is a non-empty string id; anything that is not a dict is dropped."""
+    out = []
+    for r in rules if isinstance(rules, list) else []:
+        if not isinstance(r, dict):
+            continue
+        clean = {"value": _as_str(r.get("value")),
+                 "type": _as_str(r.get("type")) or "auto",
+                 "policy": _as_str(r.get("policy")) or "PROXY"}
+        node = r.get("node")
+        if isinstance(node, str) and node.strip():
+            clean["node"] = node.strip()
+        out.append(clean)
+    return out
+
+
+def _clean_webui(w: dict) -> dict:
+    """Panel access settings with a port the server can bind and an address it can listen on."""
+    port = w.get("port")
+    try:
+        port = 0 if isinstance(port, bool) else int(port)
+    except (TypeError, ValueError):
+        port = 0
+    if not 1 <= port <= 65535:
+        port = 8088
+    bind = _as_str(w.get("bind")).strip()
+    if bind != "localhost":
+        try:
+            ipaddress.ip_address(bind)
+        except ValueError:
+            bind = "0.0.0.0"
+    return {"port": port, "bind": bind, "password": _as_str(w.get("password"))}
+
+
+_LIST_SETTINGS = ("dns_nameservers", "dns_china", "tun_dns_hijack", "presets")
+
+
+def _clean_state(base: dict) -> None:
+    """Bring the value types of a structurally valid state to what the panel, the generator and
+    the services expect (in place). State reaches this from a hand-edited file or a restore."""
+    base["nodes"] = [parser.normalize_node(n) for n in base["nodes"]]
+    base["rules"] = _clean_rules(base.get("rules"))
+    for s in base["subscriptions"]:
+        s["name"] = _as_str(s.get("name")) or "订阅"
+        for k in ("url", "updated", "last_error"):
+            s[k] = _as_str(s.get(k))
+        try:
+            s["count"] = max(0, int(s.get("count") or 0))
+        except (TypeError, ValueError, OverflowError):
+            s["count"] = 0
+    for k in _LIST_SETTINGS:
+        v = base["settings"].get(k)
+        if isinstance(v, list):
+            base["settings"][k] = [str(x) for x in v if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
+        else:
+            base["settings"][k] = copy.deepcopy(config_gen.DEFAULT_SETTINGS[k])
+    base["webui"] = _clean_webui(base["webui"])
+    try:
+        hours = int(base.get("sub_interval_hours"))
+    except (TypeError, ValueError, OverflowError):
+        hours = 12
+    base["sub_interval_hours"] = max(1, hours)
+    base["active"] = _as_str(base.get("active"))
+    base["auto_select"] = bool(base.get("auto_select"))
 
 # 内置的常用直连规则（首次初始化时写入，用户可在面板里增删）。
 # 刻意只用“不依赖 geodata”的规则：GEOIP/GEOSITE 需要 geoip.metadb/GeoSite.dat，
@@ -88,6 +201,7 @@ def _new_state() -> dict:
         "subscriptions": [],  # [{id,name,url,updated,count}]
         "settings": settings,
         "active": "",         # 当前选中的节点 id（空=未选/用第一个）
+        "auto_select": False,  # True: the AUTO group (fastest node by periodic test) is the exit
         "sub_interval_hours": 12,   # 订阅自动更新间隔
         "webui": {
             "port": 8088,
@@ -137,11 +251,15 @@ class Store:
     def save(self) -> None:
         # state.json 含明文密码/密钥，目录与文件都收紧权限到仅 root 可读
         d = os.path.dirname(self.path) or "."
+        # Only the tool's own state directory (or one created here) is tightened to 0700. A state
+        # file placed in any other existing directory leaves that directory's mode alone.
+        own_dir = not os.path.isdir(d) or os.path.abspath(d) == os.path.abspath(STATE_DIR)
         os.makedirs(d, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(d, 0o700)
-        except OSError:
-            pass
+        if own_dir:
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
         tmp = self.path + ".tmp"
         # 用 O_CREAT|0o600 创建，文件从诞生即为仅 root 可读，不存在可读窗口
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -151,7 +269,8 @@ class Store:
             os.fsync(f.fileno())          # 防掉电写一半
         os.replace(tmp, self.path)        # 原子替换，避免写一半损坏
 
-    def _migrate(self, data: dict) -> dict:
+    @staticmethod
+    def _migrate(data: dict) -> dict:
         if not isinstance(data, dict):     # 顶层不是对象（list/str/number）：交给 load 的兜底备份+重置
             raise ValueError("state.json 顶层不是对象")
         base = _new_state()
@@ -177,8 +296,8 @@ class Store:
         seen_ids: set = set()
         for n in base["nodes"]:
             nid = n.get("id")
-            if not nid or nid in seen_ids or not _SAFE_ID_RE.match(str(nid)):
-                n["id"] = self._next_id_on(base)
+            if not nid or not isinstance(nid, str) or nid in seen_ids or not _SAFE_ID_RE.fullmatch(nid):
+                n["id"] = _issue_id(base, "_seq", "n")
             seen_ids.add(n["id"])
         # 订阅：补全缺失字段（旧版/手工编辑的 state 缺 name/url/count/updated 会让 `pihy2 sub list` KeyError）、
         # 并对缺/重复 id 重发，确保 get/delete 按 id 唯一匹配
@@ -190,24 +309,15 @@ class Store:
             s.setdefault("updated", "")
             s.setdefault("last_error", "")
             sid = s.get("id")
-            if not sid or sid in seen_sids or not _SAFE_ID_RE.match(str(sid)):
-                s["id"] = self._next_sub_id_on(base)
+            if not sid or not isinstance(sid, str) or sid in seen_sids or not _SAFE_ID_RE.fullmatch(sid):
+                s["id"] = _issue_id(base, "_subseq", "s")
             seen_sids.add(s["id"])
+        _clean_state(base)
         # active 指向已不存在的节点时（外部编辑/导入）回落到第一个有效 id，避免悬空 active
         ids = {n["id"] for n in base["nodes"]}
         if base.get("active") not in ids:
             base["active"] = next((n["id"] for n in base["nodes"]), "")
         return base
-
-    @staticmethod
-    def _next_id_on(state: dict) -> str:
-        state["_seq"] = state.get("_seq", 0) + 1
-        return f"n{state['_seq']}"
-
-    @staticmethod
-    def _next_sub_id_on(state: dict) -> str:
-        state["_subseq"] = state.get("_subseq", 0) + 1
-        return f"s{state['_subseq']}"
 
     # ---------------------------------------------------------------- 节点
     def _next_id(self) -> str:
@@ -292,15 +402,48 @@ class Store:
         active_key = None
         if active_node and active_node.get("sub") == sid:
             active_key = (active_node.get("name"), active_node.get("server"), active_node.get("port"))
-        # 删掉该订阅旧节点，追加新节点（标记 sub）
-        self.data["nodes"] = [n for n in self.data["nodes"] if n.get("sub") != sid]
+        # The subscription's nodes are replaced as a block, at the list position the block has.
+        # A node that is still offered keeps its id, because chained exits, per-node rules and the
+        # current-exit marker refer to nodes by id. Matching goes from exact to loose: same name,
+        # server, port and type; then same server, port and type (the node was renamed); then same
+        # name and type (it moved to another server). The loose passes match only when exactly one
+        # old and one new node share the key.
+        current = self.data["nodes"]
+        first = next((i for i, n in enumerate(current) if n.get("sub") == sid), None)
+        free = [n for n in current if n.get("sub") == sid]
+        kept = [n for n in current if n.get("sub") != sid]
         added = []
         for nd in nodes:
-            nd = dict(nd)
+            nd = parser.normalize_node(nd)
+            nd.pop("id", None)
             nd["sub"] = sid
-            added.append(self.add_node(nd))
+            added.append(nd)
+
+        def reuse_ids(key, unique: bool) -> None:
+            for nd in added:
+                if "id" in nd:
+                    continue
+                k = key(nd)
+                old = [o for o in free if key(o) == k]
+                if not old:
+                    continue
+                if unique and (len(old) > 1 or sum(1 for x in added if "id" not in x and key(x) == k) > 1):
+                    continue
+                nd["id"] = old[0]["id"]
+                free[:] = [o for o in free if o is not old[0]]
+
+        reuse_ids(lambda n: (n.get("name"), n.get("server"), n.get("port"), n.get("type")), False)
+        reuse_ids(lambda n: (n.get("server"), n.get("port"), n.get("type")), True)
+        reuse_ids(lambda n: (n.get("name"), n.get("type")), True)
+        for nd in added:
+            if "id" not in nd:
+                nd["id"] = self._next_id()
+        at = len(kept) if first is None else first
+        self.data["nodes"] = kept[:at] + added + kept[at:]
+        if not self.data.get("active") and added:
+            self.data["active"] = added[0]["id"]
         # 恢复 active：优先 名+服务器+端口 完全一致，其次同名，最后该订阅第一个
-        if active_key:
+        if active_key and not any(n["id"] == self.data.get("active") for n in added):
             match = next((n for n in added if (n.get("name"), n.get("server"), n.get("port")) == active_key), None) \
                 or next((n for n in added if n.get("name") == active_key[0]), None)
             self.data["active"] = (match or (added[0] if added else {})).get("id", self.data.get("active", ""))
@@ -326,18 +469,7 @@ class Store:
         # 只收 dict 规则项：非 dict（如外部传入 ["foo"]）会让 build_config 渲染时 r.get(...) 崩，
         # 且被持久化后变成毒丸——此后每次 config 预览/apply（含定时器）都 500，直到手改 state.json。
         # node（高级分流"指定节点"）只接受非空字符串 id；脏值剥掉，渲染时回落 policy（安全）。
-        out = []
-        for r in (rules or []):
-            if not isinstance(r, dict):
-                continue
-            r = dict(r)
-            n = r.get("node")
-            if isinstance(n, str) and n.strip():
-                r["node"] = n.strip()
-            else:
-                r.pop("node", None)
-            out.append(r)
-        self.data["rules"] = out
+        self.data["rules"] = _clean_rules(rules)
 
     # 已知可写设置键（DEFAULT_SETTINGS 全集，github_mirror 现已并入），永不让外部覆盖 secret。
     # 把这道硬保证放在 store 层，使 CLI/向导/未来任何写入方都继承；webui 仍各自保留用户友好的校验消息。
@@ -364,6 +496,12 @@ class Store:
 
     def set_active(self, node_id: str) -> None:
         self.data["active"] = node_id
+        self.data["auto_select"] = False
+
+    def set_auto_select(self, on: bool = True) -> None:
+        """Make the AUTO group (the fastest node by periodic test) the exit instead of one fixed
+        node. `active` keeps the last fixed node, which becomes the exit again when this is off."""
+        self.data["auto_select"] = bool(on)
 
     # ---------------------------------------------------------------- 渲染
     def active_node(self) -> dict | None:
@@ -381,6 +519,17 @@ class Store:
             nodes.sort(key=lambda n: 0 if n["id"] == act else 1)
         return nodes
 
+    def auto_first(self) -> bool:
+        """Whether the rendered PROXY selector defaults to the AUTO group."""
+        return bool(self.data.get("auto_select"))
+
     def render_config(self) -> str:
         return config_gen.render(
-            self.nodes_active_first(), self.data["rules"], self.data["settings"])
+            self.nodes_active_first(), self.data["rules"], self.data["settings"],
+            auto_first=self.auto_first())
+
+
+# A state dict brought to the current shape and value types; raises ValueError, TypeError or
+# AttributeError when the argument is not usable as a state. This is the function Store.load runs,
+# for callers that hold a state dict instead of a file.
+migrate_state = Store._migrate

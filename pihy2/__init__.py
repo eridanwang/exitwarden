@@ -7,6 +7,7 @@
     manager     系统操作（安装/卸载 mihomo、systemd、下载、应用配置、状态）
     wizard      交互式命令行向导（首次一键部署）
     webui       可视化管理面板（HTTP 服务 + REST API + clash API 代理）
+    guard       kill switch watchdog (checks the exit node, opens and closes the gate)
 """
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"

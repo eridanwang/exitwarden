@@ -4,15 +4,75 @@
 零运行时依赖；装有 PyYAML 时额外与其交叉校验生成与解析结果（没有则自动跳过那部分）。
 直接运行： python3 test_smoke.py  —— 任一断言失败即以非零退出码结束，便于 CI 捕获。
 """
+import atexit
 import base64
+import itertools
 import json
 import os
+import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# The whole run stays inside one private scratch directory, removed at exit. State, logs and
+# temporary files live there; every fixed system path of the manager module points into it; and
+# commands that manage the host are answered with "not available". Running the suite, as any
+# user including root, leaves the machine exactly as it was.
+_ROOT = tempfile.mkdtemp(prefix="pihy2-test-")
+atexit.register(shutil.rmtree, _ROOT, True)
+for _d in ("state", "log", "tmp", "mihomo", "systemd", "opt", "misc"):
+    os.mkdir(os.path.join(_ROOT, _d))
+_TMP = os.path.join(_ROOT, "tmp")
+os.chmod(_TMP, 0o1777)                  # like /tmp, so a mode change by the code under test shows
+os.environ["PIHY2_DIR"] = os.path.join(_ROOT, "state")
+os.environ["PIHY2_LOG_DIR"] = os.path.join(_ROOT, "log")
+tempfile.tempdir = _TMP
+_serial = itertools.count()
+
+
+def _tmp(suffix=""):
+    """A fresh file path in the scratch directory; nothing is created."""
+    return os.path.join(_TMP, f"f{next(_serial)}{suffix}")
+
+
 from pihy2 import parser, config_gen, yaml_lite, store  # noqa: E402
+from pihy2 import manager as _host  # noqa: E402
+
+_host.MIHOMO_BIN = os.path.join(_ROOT, "misc", "mihomo")           # stays absent: mihomo "not installed"
+_host.MIHOMO_DIR = os.path.join(_ROOT, "mihomo")
+_host.MIHOMO_CONFIG = os.path.join(_host.MIHOMO_DIR, "config.yaml")
+_host.MIHOMO_SERVICE = os.path.join(_ROOT, "systemd", "mihomo.service")
+_host.WEBUI_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-web.service")
+_host.SUB_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-sub-update.service")
+_host.SUB_TIMER = os.path.join(_ROOT, "systemd", "pihy2-sub-update.timer")
+_host.GUARD_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-guard.service")
+_host.KILLSWITCH_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-killswitch.service")
+_host.INSTALL_DIR = os.path.join(_ROOT, "opt", "pihy2")
+_host.TUN_MODULE_CONF = os.path.join(_ROOT, "misc", "pihy2-tun.conf")
+_host.SYSCTL_FILE = os.path.join(_ROOT, "misc", "99-pihy2.conf")
+_HOST_COMMANDS = {"systemctl", "journalctl", "ip", "sysctl", "modprobe", "git", "nft", "systemd-run"}
+_HOST_CALLS = []                         # every host command the code under test asked for
+_real_run = _host.run
+
+
+def _run(cmd, check=False, timeout=60):
+    if cmd and os.path.basename(str(cmd[0])) in _HOST_COMMANDS:
+        _HOST_CALLS.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, "", "not available in the test run")
+    return _real_run(cmd, check=check, timeout=timeout)
+
+
+_host.run = _run
+
+
+def _no_controller(*args, **kwargs):
+    raise OSError("no mihomo controller in the test run")
+
+
+_host._clash_request = _no_controller    # a test that needs the controller API installs a fake one
 
 try:
     import yaml as PYYAML
@@ -182,7 +242,7 @@ bad = {"nodes": ["x",
                  {"type": "ss", "server": "b", "id": "n1"}],
        "settings": "pwned", "webui": ["x"],
        "rules": ["bad", {"value": "a", "policy": "DIRECT"}], "active": "ghost"}
-p = tempfile.mktemp()
+p = _tmp()
 with open(p, "w") as f:
     f.write(json.dumps(bad))
 st = store.Store(p)
@@ -232,7 +292,7 @@ try:
     check("mirror http rejected then accepts https",
           _mirror(["http://gh.test", "https://gh.test/"]) == "https://gh.test/")
     check("mirror LAN rejected then direct",
-          _mirror(["https://192.168.5.2:2088/", "-"]) == "")
+          _mirror(["https://192.168.1.2:8080/", "-"]) == "")
     check("arch gate: arm64 supported, armv7 not",
           "arm64" in _mgr.PINNED_SHA256 and "armv7" not in _mgr.PINNED_SHA256)
     # 重新部署死循环修复：带进来的旧默认镜像失效时，连按回车不再卡死——首次失败即清默认，二次回车=直连
@@ -249,7 +309,7 @@ section("maintenance features")
 from pihy2 import manager as _mgr2  # noqa: E402
 
 # restore_default_settings：重置设置但保留 secret 与节点/规则；结果与 DEFAULT_SETTINGS 一致（除 secret）
-_sp = tempfile.mktemp()
+_sp = _tmp()
 _sst = store.Store(_sp)
 _sst.add_node({"type": "ss", "name": "x", "server": "a.com", "port": 8388,
                "cipher": "aes-256-gcm", "password": "pw"})
@@ -279,7 +339,7 @@ check("uninstall argv no purge by default", "--purge" not in _argv)
 check("uninstall argv purge appends flag", _mgr2._uninstall_argv(True)[-1] == "--purge")
 
 # self_test：结构完整、状态合法、单项兜底不抛异常（本机通常无 mihomo -> binary 判 fail）
-_tp = tempfile.mktemp()
+_tp = _tmp()
 _tst = store.Store(_tp)
 _res = _mgr2.self_test(_tst, probe_ip=False)   # probe_ip=False：不打网络，CI 可跑
 if os.path.exists(_tp):
@@ -329,7 +389,7 @@ _dn_a, _dn_b = config_gen.display_names(_or_a), config_gen.display_names(list(re
 check("dedup name order-independent (f2)", _dn_a.get("f2") == _dn_b.get("f2") == "relay #2")
 
 # 订阅 last_error：失败记录、成功清空、迁移补默认
-_sp2 = tempfile.mktemp()
+_sp2 = _tmp()
 _st2 = store.Store(_sp2)
 _sub = _st2.add_subscription("s", "https://x.invalid/y")
 _st2.mark_subscription_error(_sub["id"], "拉取超时")
@@ -340,14 +400,14 @@ _st3.set_subscription_nodes(_sub["id"], [{"type": "ss", "name": "z", "server": "
                                           "cipher": "aes-256-gcm", "password": "p"}])
 check("sub last_error cleared on success", _st3.get_subscription(_sub["id"])["last_error"] == "")
 os.remove(_sp2)
-_sp3 = tempfile.mktemp()
+_sp3 = _tmp()
 with open(_sp3, "w") as _f:
     json.dump({"nodes": [], "subscriptions": [{"id": "s1", "name": "old", "url": "u", "count": 0, "updated": ""}]}, _f)
 check("migrate backfills last_error", "last_error" in store.Store(_sp3).data["subscriptions"][0])
 os.remove(_sp3)
 
 # 日志：scrub 已知密钥；read_logs 读取/过滤；setup 不可写时不崩（写到可写临时文件）
-_tmplog = tempfile.mktemp(suffix=".log")
+_tmplog = _tmp(".log")
 _logmod.setup_logging("DEBUG", _tmplog)
 _lg = _logmod.get_logger("test")
 _lg.warning("probe password=hunter2 uuid=abc")
@@ -401,7 +461,7 @@ check("normalize coerces udp string 1", parser.normalize_node({"type": "vless", 
 # 10. v1.3 可运维性：备份/恢复、更新、告警、地理库自检
 section("v1.3 operability")
 # 备份/恢复往返（隔离临时路径）；恢复经 _migrate 清洗，脏备份（非对象）被拒
-_sp4 = tempfile.mktemp()
+_sp4 = _tmp()
 _st4 = store.Store(_sp4)
 _st4.add_node({"type": "ss", "name": "bk", "server": "bk.com", "port": 8388,
                "cipher": "aes-256-gcm", "password": "p"})
@@ -432,9 +492,10 @@ check("scrub redacts Authorization bearer", "eyJabc" not in _logmod._scrub("Auth
 check("scrub still redacts KV", "sekret" not in _logmod._scrub("password=sekret"))
 
 import threading
+import urllib.parse
 import urllib.request
 import urllib.error
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pihy2.store as _sm
 import pihy2.webui as _w
 _RealStore = _sm.Store
@@ -465,7 +526,7 @@ def _serve(sp):
 
 
 # A. 设了密码：新端点须鉴权
-_spA = tempfile.mktemp()
+_spA = _tmp()
 _stA = _RealStore(_spA)
 _stA.data["webui"]["password"] = "testpw"
 _stA.save()
@@ -491,7 +552,7 @@ finally:
         os.remove(_spA)
 
 # B. 未设密码 + 域名 Host：rebinding 守卫拒绝；本机 IP 放行
-_spB = tempfile.mktemp()
+_spB = _tmp()
 _RealStore(_spB).save()   # password 空
 srvB = _serve(_spB)
 portB = srvB.server_address[1]
@@ -529,7 +590,7 @@ finally:
     config_gen._PROXY_BUILDERS["hysteria2"] = _orig_h2
 
 # A5：恶意备份 id（含引号/括号）经 _migrate 重发为安全模式，挡住 inline onclick XSS
-_sp5 = tempfile.mktemp()
+_sp5 = _tmp()
 with open(_sp5, "w") as _f:
     json.dump({"nodes": [{"id": "x');evil//", "type": "ss", "name": "bad", "server": "b.com", "port": 8388,
                           "cipher": "aes-256-gcm", "password": "p"}],
@@ -537,9 +598,9 @@ with open(_sp5, "w") as _f:
 _mig = store.Store(_sp5).data
 os.remove(_sp5)
 check("malicious node id reissued (A5)",
-      all(store._SAFE_ID_RE.match(str(n["id"])) for n in _mig["nodes"]) and _mig["nodes"][0]["id"] != "x');evil//")
+      all(store._SAFE_ID_RE.fullmatch(str(n["id"])) for n in _mig["nodes"]) and _mig["nodes"][0]["id"] != "x');evil//")
 check("malicious sub id reissued (A5)",
-      all(store._SAFE_ID_RE.match(str(s["id"])) for s in _mig["subscriptions"]))
+      all(store._SAFE_ID_RE.fullmatch(str(s["id"])) for s in _mig["subscriptions"]))
 
 # 13. UDP 防泄漏兜底（UDPLEAK-1）：存在 UDP-incapable 出口（链式 http/socks5、disable_proxy_udp、
 #     节点级 udp:false）时，必须在 MATCH 前生成 NETWORK,udp 兜底，否则 UDP 漏到 DIRECT 泄露真实 IP
@@ -640,7 +701,7 @@ check("rule_to_mihomo resolves node target",
 
 # store.set_rules：node 仅接受非空字符串 id，脏值剥掉（渲染时回落 policy，安全）
 from pihy2 import store as _stm2  # noqa: E402
-_spR = tempfile.mktemp()
+_spR = _tmp()
 _stR = _stm2.Store(_spR)
 _stR.set_rules([
     {"value": "a.com", "policy": "NODE", "node": "n5"},
@@ -652,6 +713,658 @@ check("set_rules keeps valid node id", _rr2["a.com"].get("node") == "n5", str(_r
 check("set_rules strips non-string node", "node" not in _rr2["b.com"], str(_rr2["b.com"]))
 check("set_rules leaves no-node rule alone", "node" not in _rr2["c.com"], str(_rr2["c.com"]))
 os.path.exists(_spR) and os.remove(_spR)
+
+# 15. Share links written the way their specifications write them
+section("share-link formats")
+
+
+def _refused(link):
+    try:
+        parser.parse_link(link)
+    except parser.ParseError:
+        return True
+    return False
+
+
+_n = parser.parse_link("ss://YWVzLTEyOC1nY206dGVzdA@192.168.100.1:8888/?plugin=obfs-local%3Bobfs%3Dhttp#Example2")
+check("SIP002 '/' after the port keeps the port", _n["port"] == 8888 and _n.get("plugin") == "obfs", str(_n))
+check("SIP002 trailing '/' without a query",
+      parser.parse_link("ss://YWVzLTEyOC1nY206dGVzdA@192.168.100.1:8888/#x")["port"] == 8888)
+_vp = parser.parse_link("ss://YWVzLTEyOC1nY206dGVzdA@h.example.com:8443/?plugin=v2ray-plugin"
+                        "%3Btls%3Bhost%3Dh.example.com%3Bpath%3D%2Fws#vp")
+check("v2ray-plugin tls flag kept", _vp["plugin_opts"].get("tls") is True, str(_vp))
+check("v2ray-plugin tls flag survives export",
+      parser.parse_link(parser.node_to_link(_vp))["plugin_opts"].get("tls") is True)
+_h = parser.parse_link("hysteria2://letmein@example.com:123,5000-6000/?insecure=1&obfs=salamander"
+                       "&obfs-password=gawrgura&pinSHA256=deadbeef&sni=real.example.com#cool-server")
+check("hysteria2 port list in the authority",
+      _h["port"] == 123 and _h["ports"] == "123,5000-6000" and _h["server"] == "example.com", str(_h))
+check("hysteria2 single port unchanged", parser.parse_link("hysteria2://p@example.com:8443/#s")["port"] == 8443)
+_v = parser.parse_link("vless://11111111-2222-3333-4444-555555555555@v.example.com:443"
+                       "?security=reality&pbk=PB&sid=ab&headerType=none#v")
+check("vless without type is tcp", _v.get("network") is None and _v["reality_pbk"] == "PB", str(_v))
+check("vless tcp with an http header refused", _refused("vless://u@v.example.com:443?type=tcp&headerType=http#h"))
+_bn = parser.normalize_node(parser.parse_link("vmess://" + base64.b64encode(
+    b'{"v":"2","ps":"bad\\ud83d","add":"v.example.com","port":"443","id":"u","net":"tcp"}').decode()))
+check("lone surrogate in a name becomes encodable", "\ud83d" not in _bn["name"] and bool(_bn["name"].encode("utf-8")),
+      repr(_bn["name"]))
+
+# 16. yaml_lite: escapes, and scalars that are text
+section("yaml_lite escapes and text scalars")
+_DOC = r'''proxies:
+  - name: "\U0001F1ED\U0001F1F0 \u9999\u6E2F 01"
+    type: trojan
+    server: a.example.com
+    port: 443
+    password: "tab\there\x21"
+  - name: zero
+    type: trojan
+    server: b.example.com
+    port: 443
+    password: 0123456
+  - name: reality
+    type: vless
+    server: c.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    reality-opts: {public-key: PUBKEY, short-id: 12e4}
+  - {name: r2, type: vless, server: d.example.com, port: 443, uuid: u, reality-opts: {public-key: K, short-id: 00000000}}
+'''
+_yn, _ye = parser.parse_clash_yaml(_DOC)
+check("all four proxies read", len(_yn) == 4, str(_ye))
+check("escapes in double quotes decoded",
+      _yn[0]["name"] == "\U0001F1ED\U0001F1F0 香港 01" and _yn[0]["password"] == "tab\there!",
+      repr((_yn[0]["name"], _yn[0]["password"])))
+check("unquoted password keeps leading zeros", _yn[1]["password"] == "0123456", repr(_yn[1]["password"]))
+check("short-id that looks like a float stays text", _yn[2]["reality_sid"] == "12e4", repr(_yn[2]["reality_sid"]))
+check("all-zero short-id stays text", _yn[3]["reality_sid"] == "00000000", repr(_yn[3]["reality_sid"]))
+check("port is still a number", _yn[0]["port"] == 443 and type(_yn[0]["port"]) is int)
+check("nodes from YAML are JSON-serialisable", bool(json.dumps(_yn)))
+check("surrogate pair written as two escapes", yaml_lite.load(r'a: "\ud83c\udded"')["a"] == "\U0001F1ED")
+
+# 17. Names and values that end up in comma-separated rule lines and YAML scalars
+section("names and values in rule lines")
+_S4 = dict(config_gen.DEFAULT_SETTINGS, secret="x")
+_F = {"id": "f1", "type": "hysteria2", "name": "US, Los Angeles 01", "server": "f.example.com", "port": 443, "password": "p"}
+_E = {"id": "c1", "type": "socks5", "name": "home", "server": "203.0.113.9", "port": 1080, "dialer_proxy": "f1"}
+_c = config_gen.build_config([_F, _E], [{"value": "netflix.com", "type": "domain-suffix", "policy": "NODE", "node": "f1"}], _S4)
+_names = {p["name"] for p in _c["proxies"]}
+check("comma removed from the node name", _names == {"US Los Angeles 01", "home"}, str(_names))
+check("every rule line names an existing policy",
+      all(r.split(",")[1 if r.startswith("MATCH") else 2] in _names | {"DIRECT", "PROXY", "REJECT"} for r in _c["rules"]),
+      str(_c["rules"]))
+check("the panel uses the same name", config_gen.display_names([_F, _E])["f1"] == "US Los Angeles 01")
+check("chained socks5 exit rendered without UDP",
+      next(p for p in _c["proxies"] if p["type"] == "socks5").get("udp") is False)
+_dn3 = [p["name"] for p in config_gen.build_config([
+    {"id": "n1", "type": "hysteria2", "name": "relay", "server": "a.example.com", "port": 443, "password": "p"},
+    {"id": "n2", "type": "hysteria2", "name": "relay #2", "server": "b.example.com", "port": 443, "password": "p"},
+    {"id": "n3", "type": "hysteria2", "name": "relay", "server": "c.example.com", "port": 443, "password": "p"}],
+    [], _S4)["proxies"]]
+check("numbered names never collide", len(set(_dn3)) == 3, str(_dn3))
+
+
+def _rule_lines(value, rtype="auto", policy="PROXY"):
+    return [r for r in config_gen.build_config([_F], [{"value": value, "type": rtype, "policy": policy}], _S4)["rules"]
+            if not r.startswith(("IP-CIDR,1", "MATCH")) or value in r]
+
+
+check("rule value with a comma is left out", not any("a.example" in r for r in _rule_lines("a.example,b.example")))
+check("rule value with a space is left out", not any("y.example" in r for r in _rule_lines("x y.example")))
+check("a process name may contain a space",
+      "PROCESS-NAME,Google Chrome,PROXY" in _rule_lines("Google Chrome", "process-name"))
+check("IPv4-mapped IPv6 address gets /128", config_gen.classify_rule("::ffff:1.2.3.4") == ("IP-CIDR", "::ffff:1.2.3.4/128"))
+check("policy NODE without a node is left out",
+      not any("nonode.example" in r for r in _rule_lines("nonode.example", "domain-suffix", "NODE")))
+for _label, _ch in (("DEL", "\x7f"), ("a C1 control", "\x90"), ("NEL", "\x85"), ("a line separator", "\u2028"),
+                    ("a byte-order mark", "\ufeff"), ("U+FFFE", "\ufffe")):
+    _txt = config_gen.render([dict(_F, name="a%sb" % _ch)], [], _S4)
+    check(f"{_label} in a name is written as an escape", _ch not in _txt)
+    if PYYAML:
+        check(f"{_label} in a name reads back unchanged", PYYAML.safe_load(_txt)["proxies"][0]["name"] == "a%sb" % _ch)
+check("a lone surrogate does not break rendering",
+      bool(config_gen.render([dict(_F, name="a\ud800b")], [], _S4).encode("utf-8")))
+check("key ending in a newline is quoted", config_gen.to_yaml({"o": {"mode\n": "x"}}) == 'o:\n  "mode\\n": "x"',
+      repr(config_gen.to_yaml({"o": {"mode\n": "x"}})))
+check("keys a YAML reader would retype are quoted",
+      config_gen.to_yaml({"o": {"7": 1, "true": 2, "Host": 3}}) == 'o:\n  "7": 1\n  "true": 2\n  Host: 3')
+
+# 18. Defaults that depend on the host, and behaviour the README states
+section("host-dependent defaults and documented behaviour")
+_b = config_gen.build_config([_F], [], _S4)
+check("no cloudflared entries by default", "hosts" not in _b and not any("198.41." in r for r in _b["rules"]))
+_bc = config_gen.build_config([_F], [], dict(_S4, cloudflared_coexist=True))
+check("cloudflared coexistence adds hosts and direct ranges",
+      "region1.v2.argotunnel.com" in _bc.get("hosts", {}) and "IP-CIDR,198.41.192.0/24,DIRECT,no-resolve" in _bc["rules"])
+check("names leaving DIRECT use the node-address resolvers",
+      _b["dns"].get("direct-nameserver") == _b["dns"]["proxy-server-nameserver"])
+check("proxy port closed to the LAN by default", _b["allow-lan"] is False and "lan-allowed-ips" not in _b)
+_bg = config_gen.build_config([_F], [], dict(_S4, gateway_mode=True))
+check("gateway mode admits private clients only",
+      _bg["allow-lan"] is True and "192.168.0.0/16" in _bg["lan-allowed-ips"] and "0.0.0.0/0" not in _bg["lan-allowed-ips"]
+      and _bg["dns"]["listen"] == "0.0.0.0:1053")
+_two = [dict(_F, id="a1", name="one"), dict(_F, id="a2", name="two", server="g.example.com")]
+check("a fixed node is the default exit", config_gen.build_config(_two, [], _S4)["proxy-groups"][0]["proxies"][0] == "one")
+check("AUTO is the default exit when selected",
+      config_gen.build_config(_two, [], _S4, auto_first=True)["proxy-groups"][0]["proxies"][0] == "AUTO")
+for _val, _typ, _want in (("*.cn", "auto", ("DOMAIN-SUFFIX", "cn")), (".cn", "auto", ("DOMAIN-SUFFIX", "cn")),
+                          ("github.com", "auto", ("DOMAIN-SUFFIX", "github.com")),
+                          ("netflix", "auto", ("DOMAIN-KEYWORD", "netflix")),
+                          ("ex*ple.com", "auto", ("DOMAIN-WILDCARD", "ex*ple.com")),
+                          ("1.2.3.0/24", "auto", ("IP-CIDR", "1.2.3.0/24")), ("1.2.3.4", "auto", ("IP-CIDR", "1.2.3.4/32")),
+                          ("CN", "geoip", ("GEOIP", "CN"))):
+    check(f"rule value {_val!r} as {_typ}", config_gen.classify_rule(_val, _typ) == _want,
+          str(config_gen.classify_rule(_val, _typ)))
+check("presets expand in priority order", config_gen.expand_presets(["cn_direct", "ads"]) == [
+    "GEOSITE,category-ads-all,REJECT", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT"])
+check("final policy DIRECT honoured", config_gen.build_config([_F], [], dict(_S4, final="DIRECT"))["rules"][-1] == "MATCH,DIRECT")
+
+# 19. State: a refresh keeps references, shared directories keep their mode, values are cleaned
+section("state keeps references and value types")
+_sp6 = _tmp()
+_st6 = store.Store(_sp6)
+_sub6 = _st6.add_subscription("airport", "https://sub.example.net/x")
+_SUBN = [{"type": "hysteria2", "name": "HK-01", "server": "hk1.example.net", "port": 443, "password": "p1"},
+         {"type": "hysteria2", "name": "JP-01", "server": "jp1.example.net", "port": 443, "password": "p2"}]
+_st6.set_subscription_nodes(_sub6["id"], _SUBN)
+_front = next(n for n in _st6.data["nodes"] if n["name"] == "HK-01")["id"]
+_exit = _st6.add_node({"type": "socks5", "name": "US-res", "server": "203.0.113.9", "port": 1080,
+                       "dialer_proxy": _front})["id"]
+_st6.set_rules([{"value": "netflix.com", "type": "domain-suffix", "policy": "NODE", "node": _exit},
+                {"value": "github.com", "type": "domain-suffix", "policy": "NODE", "node": _front}])
+_st6.set_active(_exit)
+_st6.set_subscription_nodes(_sub6["id"], _SUBN)
+check("refresh with the same nodes keeps their ids",
+      next(n for n in _st6.data["nodes"] if n["name"] == "HK-01")["id"] == _front)
+check("the subscription's block keeps its place", [n["name"] for n in _st6.data["nodes"]] == ["HK-01", "JP-01", "US-res"])
+_cfg6 = config_gen.build_config(_st6.nodes_active_first(), _st6.data["rules"], _st6.data["settings"])
+check("chained exit survives a refresh",
+      any(p["name"] == "US-res" and p.get("dialer-proxy") == "HK-01" for p in _cfg6["proxies"]))
+check("per-node rules survive a refresh",
+      "DOMAIN-SUFFIX,netflix.com,US-res" in _cfg6["rules"] and "DOMAIN-SUFFIX,github.com,HK-01" in _cfg6["rules"])
+check("the exit stays selected after a refresh",
+      _st6.data["active"] == _exit and _cfg6["proxy-groups"][0]["proxies"][0] == "US-res")
+_st6.set_subscription_nodes(_sub6["id"], [dict(_SUBN[0], name="HK-01 [x2]"), _SUBN[1]])
+check("a renamed node keeps its id",
+      next(n for n in _st6.data["nodes"] if n["server"] == "hk1.example.net")["id"] == _front)
+_st6.set_subscription_nodes(_sub6["id"], [_SUBN[1]])
+check("a node no longer offered is gone", all(n["server"] != "hk1.example.net" for n in _st6.data["nodes"]))
+check("its chained exit is left out of the config",
+      all(p["name"] != "US-res" for p in config_gen.build_config(
+          _st6.nodes_active_first(), _st6.data["rules"], _st6.data["settings"]).get("proxies", [])))
+_st6.save()
+check("saving a state file leaves a shared directory's mode alone",
+      stat.S_IMODE(os.stat(_TMP).st_mode) == 0o1777, oct(stat.S_IMODE(os.stat(_TMP).st_mode)))
+_own = os.path.join(_ROOT, "created-for-state", "state.json")
+store.Store(_own).save()
+check("a directory created for the state is private", stat.S_IMODE(os.stat(os.path.dirname(_own)).st_mode) == 0o700)
+_hp = store.hash_password("correct horse")
+check("password stored as a salted hash",
+      store.password_is_hashed(_hp) and "correct horse" not in _hp and _hp != store.hash_password("correct horse"))
+check("the hash verifies the right password only",
+      store.verify_password(_hp, "correct horse") and not store.verify_password(_hp, "wrong"))
+check("a plain stored password still verifies",
+      store.verify_password("legacy", "legacy") and not store.verify_password("legacy", "x"))
+check("an empty stored password never verifies", not store.verify_password("", ""))
+_sp7 = _tmp()
+with open(_sp7, "w") as _f:
+    json.dump({"nodes": [{"id": "n1\n", "type": "ss", "name": "a", "server": "a.example.com", "port": 8388,
+                          "cipher": "aes-256-gcm", "password": "p"}],
+               "subscriptions": [{"id": "s1", "name": "x", "url": "u", "count": "<img src=x onerror=alert(1)>"}],
+               "rules": [{"value": 123, "policy": 5}], "webui": {"port": "eighty", "bind": "not-an-ip"},
+               "settings": {"dns_nameservers": "1.1.1.1"}, "sub_interval_hours": "soon"}, _f)
+_m7 = store.Store(_sp7).data
+check("id with a trailing newline reissued", bool(store._SAFE_ID_RE.fullmatch(_m7["nodes"][0]["id"])), repr(_m7["nodes"][0]["id"]))
+check("subscription count is a number", _m7["subscriptions"][0]["count"] == 0)
+check("rule fields are text", _m7["rules"][0] == {"value": "123", "type": "auto", "policy": "5"}, str(_m7["rules"]))
+check("panel port and address are usable", _m7["webui"]["port"] == 8088 and _m7["webui"]["bind"] == "0.0.0.0", str(_m7["webui"]))
+check("list settings are lists", _m7["settings"]["dns_nameservers"] == config_gen.DEFAULT_SETTINGS["dns_nameservers"]
+      and _m7["sub_interval_hours"] == 12)
+
+# 20. Backup and restore
+section("backup and restore")
+_sp8 = _tmp()
+_st8 = store.Store(_sp8)
+_st8.add_node(dict(_F))
+_st8.data["webui"]["password"] = store.hash_password("panel-pass")
+_st8.data["webui"]["port"] = 9000
+_st8.save()
+_secret8 = _st8.data["settings"]["secret"]
+_good = json.loads(json.dumps(_st8.data))
+for _label, _payload in (("an empty object", {}), ("unrelated JSON", {"foo": 1}), ("a list", [1, 2]),
+                         ("a node list that is no list", {"nodes": 5, "settings": {}}),
+                         ("a wrapper around something else", {"ok": True, "state": {"foo": 1}}), ("nothing", None)):
+    _okx, _msgx = _host.restore_state(_payload, _sp8)
+    check(f"restore refuses {_label}", not _okx and len(store.Store(_sp8).data["nodes"]) == 1, _msgx)
+_other = json.loads(json.dumps(_good))
+_other.update(nodes=[], webui={"port": 1234, "bind": "127.0.0.1", "password": ""})
+_other["settings"].update(secret="other-secret", mixed_port=7999)
+_ok8, _msg8 = _host.restore_state({"ok": True, "state": _other}, _sp8)
+_after = store.Store(_sp8).data
+check("restore accepts the state wrapped as /api/backup returns it",
+      _ok8 and _after["nodes"] == [] and _after["settings"]["mixed_port"] == 7999, _msg8)
+check("restore keeps panel access",
+      _after["webui"]["port"] == 9000 and store.verify_password(_after["webui"]["password"], "panel-pass"))
+check("restore keeps the controller secret", _after["settings"]["secret"] == _secret8)
+with open(_sp8 + ".pre-restore") as _f:
+    check("the state before the restore is kept next to the file", len(json.load(_f)["nodes"]) == 1)
+_sp9 = _tmp()
+store.Store(_sp9).save()
+_host.restore_state(_good, _sp9)
+check("restore brings panel access to a host that has none",
+      store.verify_password(store.Store(_sp9).data["webui"]["password"], "panel-pass"))
+
+# 21. Panel: login, backup round trip, rule validation, AUTO, cross-site guard, static files
+section("panel requests")
+_spC = _tmp()
+_stC = _RealStore(_spC)
+_stC.add_node(dict(_F))
+_stC.add_node(dict(_F, name="second", server="g.example.com"))
+_stC.data["webui"]["password"] = "plain-pass"
+_stC.save()
+srvC = _serve(_spC)
+portC = srvC.server_address[1]
+try:
+    st, b = _req("POST", "/api/login", portC, body={"password": "plain-pass"})
+    _auth = {"Authorization": "Bearer " + (json.loads(b).get("token", "") if st == 200 else "")}
+    check("login with a plain stored password", st == 200)
+    check("the plain password is replaced by its hash", store.password_is_hashed(_RealStore(_spC).data["webui"]["password"]))
+    check("the hashed password logs in", _req("POST", "/api/login", portC, body={"password": "plain-pass"})[0] == 200)
+    check("a wrong password does not", _req("POST", "/api/login", portC, body={"password": "nope"})[0] == 401)
+    # The panel saves the "state" member of /api/backup as the file and sends the file back as {"state": ...}.
+    st, b = _req("GET", "/api/backup", portC, _auth)
+    st, b = _req("POST", "/api/restore", portC, _auth, body={"state": json.loads(b)["state"]})
+    check("backup then restore keeps the nodes", st == 200 and len(_RealStore(_spC).data["nodes"]) == 2, b)
+    check("backup then restore keeps the panel password", bool(_RealStore(_spC).data["webui"]["password"]))
+    st, b = _req("POST", "/api/restore", portC, _auth, body={})
+    check("restore without a state is an error", st == 400 and len(_RealStore(_spC).data["nodes"]) == 2, b)
+    st, b = _req("PUT", "/api/rules", portC, _auth,
+                 body={"rules": [{"value": "a.example,b.example", "type": "auto", "policy": "PROXY"}]})
+    check("rule value with a comma refused at save", st == 400 and "comma" in b, b)
+    st, b = _req("PUT", "/api/rules", portC, _auth,
+                 body={"rules": [{"value": "ok.example", "type": "auto", "policy": "DIRECT"}]})
+    check("a valid rule is saved", st == 200 and _RealStore(_spC).data["rules"][0]["value"] == "ok.example", b)
+    st, b = _req("POST", "/api/active", portC, _auth, body={"id": "AUTO"})
+    check("AUTO can be selected", st == 200 and _RealStore(_spC).data["auto_select"] is True, b)
+    st, b = _req("POST", "/api/active", portC, _auth, body={"id": _RealStore(_spC).data["nodes"][0]["id"]})
+    check("selecting a node leaves AUTO", st == 200 and _RealStore(_spC).data["auto_select"] is False, b)
+    check("state reports auto_select", json.loads(_req("GET", "/api/state", portC, _auth)[1]).get("auto_select") is False)
+    st, b = _req("GET", "/api/status", portC, _auth)
+    check("status reports the kill switch", st == 200 and json.loads(b).get("kill_switch") == {"enabled": False}, b)
+    st, b = _req("PUT", "/api/webui", portC, _auth, body={"password": "new-pass", "bind": "0.0.0.0"})
+    check("a password set in the panel is stored hashed",
+          st == 200 and store.verify_password(_RealStore(_spC).data["webui"]["password"], "new-pass")
+          and "new-pass" not in _RealStore(_spC).data["webui"]["password"], b)
+finally:
+    srvC.shutdown(); srvC.server_close()
+    _sm.Store = _RealStore; _w.Store = _RealStore
+
+_spD = _tmp()
+_RealStore(_spD).save()                 # no password: writes rely on the cross-site guard alone
+srvD = _serve(_spD)
+portD = srvD.server_address[1]
+_web_dir = _w.WEB_DIR
+try:
+    import http.client as _hc
+    import socket as _socket
+
+    def _post_node(headers):
+        c = _hc.HTTPConnection("127.0.0.1", portD, timeout=5)
+        c.request("POST", "/api/nodes", body=json.dumps({"text": "hysteria2://pw@evil.example.com:443#x"}), headers=headers)
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    check("request with Origin: null refused", _post_node({"Origin": "null", "Content-Type": "text/plain"}) == 403)
+    check("request with an Origin that does not parse refused",
+          _post_node({"Origin": "http://[", "Content-Type": "text/plain"}) == 403)
+    check("request from another origin refused",
+          _post_node({"Origin": "http://evil.example", "Content-Type": "text/plain"}) == 403)
+    check("nothing was added by the refused requests", _RealStore(_spD).data["nodes"] == [])
+    check("request from the panel's own origin accepted",
+          _post_node({"Origin": "http://127.0.0.1:%d" % portD, "Content-Type": "application/json"}) == 200
+          and len(_RealStore(_spD).data["nodes"]) == 1)
+
+    _w.WEB_DIR = os.path.join(_ROOT, "web")
+    os.mkdir(_w.WEB_DIR)
+    os.mkdir(os.path.join(_ROOT, "web-other"))
+    for _p, _t in ((os.path.join(_w.WEB_DIR, "index.html"), "INDEX"), (os.path.join(_ROOT, "web-other", "secret.txt"), "SECRET")):
+        with open(_p, "w") as _f:
+            _f.write(_t)
+
+    def _get_raw(target):
+        s = _socket.create_connection(("127.0.0.1", portD), 5)
+        s.sendall(("GET %s HTTP/1.0\r\n\r\n" % target).encode())
+        data = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return data
+
+    check("static file served", b"INDEX" in _get_raw("/index.html"))
+    _sib = _get_raw("../web-other/secret.txt")
+    check("a sibling directory with the same name prefix is not served", b"SECRET" not in _sib and b" 404 " in _sib[:20], repr(_sib[:40]))
+finally:
+    _w.WEB_DIR = _web_dir
+    srvD.shutdown(); srvD.server_close()
+    _sm.Store = _RealStore; _w.Store = _RealStore
+
+# 22. Requests the tool makes itself: real addresses behind fake-ip, webhook and Host header
+section("outbound requests")
+import socket as _sock  # noqa: E402
+
+_orig_gai, _orig_api, _orig_res = _sock.getaddrinfo, _host._clash_request, _host._resolve_public
+_PLACEHOLDER = {"sub.example.net": "198.18.0.77", "lan.example.net": "198.18.0.78"}
+_REAL = {"sub.example.net": "93.184.216.34", "lan.example.net": "192.168.1.9"}
+
+
+def _gai(host, *a, **k):
+    if host in _PLACEHOLDER:
+        return [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", (_PLACEHOLDER[host], 0))]
+    return _orig_gai(host, *a, **k)
+
+
+def _dns_api(method, path, settings, body=None, timeout=10):
+    name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["name"][0]
+    return {"Status": 0, "Answer": [{"name": name + ".", "type": 5, "TTL": 1, "data": "alias.example.net."},
+                                    {"name": name + ".", "type": 1, "TTL": 1, "data": _REAL[name]}]}
+
+
+def _unresolved(host, settings):
+    try:
+        _host._resolve_public(host, settings)
+    except ValueError:
+        return True
+    return False
+
+
+_sock.getaddrinfo, _host._clash_request = _gai, _dns_api
+try:
+    check("a fake-ip answer is replaced by the real address", _host._resolve_public("sub.example.net", _S4) == ["93.184.216.34"])
+    check("a real address on the LAN is still refused", _unresolved("lan.example.net", _S4))
+    _host._clash_request = _no_controller
+    check("no address without the controller", _unresolved("sub.example.net", _S4))
+    check("the fake-ip range of the settings is honoured",
+          _host._is_fake_ip("28.0.0.9", dict(_S4, fake_ip_range="28.0.0.1/8")) and not _host._is_fake_ip("28.0.0.9", _S4)
+          and _host._is_fake_ip("198.18.0.77", {}))
+finally:
+    _sock.getaddrinfo, _host._clash_request = _orig_gai, _orig_api
+
+_seen = []
+
+
+class _Hook(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _any(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        _seen.append((self.command, self.path, self.headers.get("Host"), self.rfile.read(n)))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    do_GET = do_POST = _any
+
+
+_hook = ThreadingHTTPServer(("127.0.0.1", 0), _Hook)
+_hport = _hook.server_address[1]
+threading.Thread(target=_hook.serve_forever, daemon=True).start()
+_host._resolve_public = lambda host, settings=None: ["127.0.0.1"]     # the made-up name points at the capture server
+try:
+    _host.notify({"webhook_url": "http://hooks.example.test:%d/send?key=K&x=1" % _hport}, "t", "m")
+    check("the webhook keeps its query string", bool(_seen) and _seen[-1][:2] == ("POST", "/send?key=K&x=1"), str(_seen[-1:]))
+    check("the Host header carries a non-default port",
+          bool(_seen) and _seen[-1][2] == "hooks.example.test:%d" % _hport, str(_seen[-1:]))
+    check("a subscription is fetched through the pinned connection",
+          _host.fetch_text("http://hooks.example.test:%d/sub?token=T" % _hport) == "ok" and _seen[-1][1] == "/sub?token=T")
+finally:
+    _host._resolve_public = _orig_res
+    _hook.shutdown(); _hook.server_close()
+check("the Host header omits a default port and brackets IPv6",
+      _host._host_header("a.example", 443, "https") == "a.example" and _host._host_header("::1", 8080, "http") == "[::1]:8080")
+
+# 23. An entry mihomo rejects costs that entry, not the apply
+section("apply leaves out what mihomo rejects")
+_spE = _tmp()
+_stE = store.Store(_spE)
+for _nm in ("good-1", "bad-cipher", "good-2"):
+    _stE.add_node({"type": "ss", "name": _nm, "server": _nm + ".example.com", "port": 8388,
+                   "cipher": "aes-256-gcm", "password": "p"})
+_stE.set_rules([{"value": "ok.example", "type": "domain-suffix", "policy": "PROXY"},
+                {"value": "geo-missing", "type": "geosite", "policy": "PROXY"}])
+_orig_test = _host.test_config
+
+
+def _fake_mihomo_test(text=None):
+    """Answers like `mihomo -t`: names the first proxy or rule it does not accept."""
+    doc = yaml_lite.load(text)
+    for i, p in enumerate(doc.get("proxies") or []):
+        if p["name"] == "bad-cipher":
+            return False, 'level=error msg="proxy %d: ss bad-cipher.example.com:8388 cipher: foo initialize error"' % i
+    for i, r in enumerate(doc.get("rules") or []):
+        if "geo-missing" in r:
+            return False, 'level=error msg="rules[%d] [%s] error: geosite: list not found"' % (i, r)
+    return True, "configuration file test is successful"
+
+
+_host.test_config = _fake_mihomo_test
+try:
+    _okE, _textE, _skE, _outE = _host.validated_render(_stE)
+    check("valid once the rejected entries are left out",
+          _okE and "bad-cipher" not in _textE and "geo-missing" not in _textE, _outE)
+    check("everything else is kept", all(x in _textE for x in ("good-1", "good-2", "ok.example")))
+    check("what was left out is named",
+          [(s["kind"], s["name"]) for s in _skE] == [("node", "bad-cipher"), ("rule", "geo-missing")], str(_skE))
+    check("the apply result mentions it", "bad-cipher" in _host.skipped_note(_skE) and _host.skipped_note([]) == "")
+    _host.test_config = lambda text=None: (False, "yaml: line 3: mapping values are not allowed in this context")
+    check("an error that names no entry fails the whole config", _host.validated_render(_stE)[0] is False)
+finally:
+    _host.test_config = _orig_test
+
+with open(_host.MIHOMO_BIN, "w"):
+    pass
+_cmds = []
+_host.run = lambda cmd, check=False, timeout=60: (
+    _cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "configuration file x test is successful", ""))
+try:
+    _okT, _ = _host.test_config("mixed-port: 7890\n")
+    check("validation runs in mihomo's home directory and passes the candidate with -f",
+          _okT and _cmds[0][:5] == [_host.MIHOMO_BIN, "-d", _host.MIHOMO_DIR, "-t", "-f"]
+          and not os.path.exists(_cmds[0][5]), str(_cmds))
+finally:
+    _host.run = _run
+    os.remove(_host.MIHOMO_BIN)
+
+# 24. Kill switch: rendered config, firewall rules, watchdog, system parts
+section("kill switch")
+from pihy2 import guard as _guard  # noqa: E402
+
+_K = dict(config_gen.DEFAULT_SETTINGS, secret="x", kill_switch=True)
+_GATE = "MATCH,%s" % config_gen.KILL_SWITCH_GROUP
+_kc = config_gen.build_config(_two, [{"value": "direct.example", "type": "domain-suffix", "policy": "DIRECT"}], _K)
+_kr = _kc["rules"]
+check("the gate rule is there once", _kr.count(_GATE) == 1, str(_kr))
+check("only direct rules for local networks precede the gate",
+      all(r.startswith(("IP-CIDR,", "IP-CIDR6,")) and r.split(",")[2] == "DIRECT" for r in _kr[:_kr.index(_GATE)]))
+check("user rules come after the gate", _kr.index(_GATE) < _kr.index("DOMAIN-SUFFIX,direct.example,DIRECT"))
+_kg = {g["name"]: g for g in _kc["proxy-groups"]}
+check("the gate blocks until the watchdog opens it",
+      _kg[config_gen.KILL_SWITCH_GROUP] == {"name": config_gen.KILL_SWITCH_GROUP, "type": "select", "proxies": ["REJECT", "PASS"]})
+check("the selector offers no DIRECT", "DIRECT" not in _kg["PROXY"]["proxies"])
+check("mihomo marks its own traffic for the firewall",
+      _kc.get("routing-mark") == config_gen.GUARD_MARK and _kc["tun"].get("device") == config_gen.TUN_DEVICE)
+_kn = config_gen.build_config(_two, [], dict(_K, kill_switch_firewall=False))
+check("no mark without the firewall layer", "routing-mark" not in _kn and "device" not in _kn["tun"])
+check("without nodes traffic is blocked, not sent direct", config_gen.build_config([], [], _K)["rules"][-1] == "MATCH,REJECT")
+_koff = config_gen.build_config(_two, [], _S4)
+check("off: no gate, no group, DIRECT selectable, no mark",
+      _GATE not in _koff["rules"] and all(g["name"] != config_gen.KILL_SWITCH_GROUP for g in _koff["proxy-groups"])
+      and "DIRECT" in _koff["proxy-groups"][0]["proxies"] and "routing-mark" not in _koff)
+check("a node named like the gate group is renamed",
+      config_gen.display_names([dict(_F, id="k1", name=config_gen.KILL_SWITCH_GROUP)])["k1"] != config_gen.KILL_SWITCH_GROUP)
+if PYYAML:
+    check("the kill switch config is valid YAML", isinstance(PYYAML.safe_load(config_gen.render(_two, [], _K)), dict))
+
+_nft = _host.killswitch_ruleset()
+check("firewall rules replace their own table",
+      _nft.count("table inet pihy2_guard") == 3 and "delete table inet pihy2_guard" in _nft)
+check("firewall: tunnel, mihomo's mark, replies and NTP, then reject",
+      [ln.strip() for ln in _nft.split("chain wan {")[1].split("}")[0].strip().splitlines()]
+      == ['oifname "Meta" accept', "meta mark 0x00007068 accept", "ct direction reply accept",
+          "udp dport 123 accept", "reject with icmpx type admin-prohibited"], _nft)
+check("firewall: local networks accepted before that",
+      "192.168.0.0/16" in _nft.split("chain egress {")[1].split("jump wan")[0] and "fe80::/10" in _nft)
+check("firewall: sent and forwarded packets both pass the rules",
+      _nft.count("jump egress") == 2 and "hook output priority 0" in _nft and "hook forward priority 0" in _nft)
+
+
+class _FakeMihomo:
+    """The controller endpoints the watchdog uses, for one exit node that can be up or down."""
+
+    def __init__(self):
+        self.gate, self.node_up, self.has_gate, self.paths = "REJECT", True, True, []
+        self.unreachable_site = ""       # a test site this node cannot reach although it is up
+
+    def request(self, method, path, settings, body=None, timeout=10):
+        self.paths.append(path)
+        name = urllib.parse.unquote(path.split("/")[2].split("?")[0])
+        if "/delay" in path:
+            if not self.node_up or (self.unreachable_site and self.unreachable_site in urllib.parse.unquote(path)):
+                raise OSError("timeout")
+            return {"delay": 42}
+        if name == "PROXY" and method == "GET":
+            return {"name": "PROXY", "now": "node-a"}
+        if name == config_gen.KILL_SWITCH_GROUP and self.has_gate:
+            if method == "PUT":
+                self.gate = body["name"]
+                return {}
+            return {"name": name, "now": self.gate}
+        raise OSError("not found: " + path)
+
+
+_fm, _notes = _FakeMihomo(), []
+_host._clash_request = _fm.request
+try:
+    _dog = _guard.Watchdog(notify=lambda settings, title, msg: _notes.append(msg), clock=lambda: 1000.0)
+    _s = _dog.step(_K)
+    check("a node that answers opens the gate", _s["action"] == _guard.OPEN and _fm.gate == "PASS", str(_s))
+    _fm.node_up = False
+    check("one failed check changes nothing", _dog.step(_K)["action"] is None and _fm.gate == "PASS")
+    check("the second failed check in a row blocks", _dog.step(_K)["action"] == _guard.BLOCKED and _fm.gate == "REJECT")
+    _fm.paths.clear()
+    check("it stays blocked while the node is down", _dog.step(_K)["action"] is None and _fm.gate == "REJECT")
+    check("the node is still probed while blocked", any("/delay" in p for p in _fm.paths))
+    _fm.node_up = True
+    check("the first check that succeeds restores traffic", _dog.step(_K)["action"] == _guard.OPEN and _fm.gate == "PASS")
+    check("the outage is reported once, when it ends",
+          len(_notes) == 1 and "node-a" in _notes[0] and "blocked for" in _notes[0], str(_notes))
+    check("the panel status shows the gate", _host.kill_switch_status(_K)["gate"] == "open")
+    _fm.unreachable_site = "gstatic.com"
+    check("one unreachable test site does not count as the node being down",
+          _guard.observe(_K)["healthy"] is True and [_dog.step(_K)["action"] for _ in range(3)] == [None] * 3
+          and _fm.gate == "PASS")
+    _fm.unreachable_site = ""
+    _fm.has_gate = False
+    _s = _dog.step(_K)
+    check("a running config without the gate is left alone", _s["gate"] is None and _s["action"] is None)
+    check("status with the kill switch off", _host.kill_switch_status(_S4) == {"enabled": False})
+    check("the check interval has a floor",
+          _guard.interval({"kill_switch_interval": 1}) == _guard.MIN_INTERVAL and _guard.interval({}) == 30)
+finally:
+    _host._clash_request = _no_controller
+
+_HOST_CALLS.clear()
+_host.sync_kill_switch(_S4, log=lambda m: None)
+check("off and never set up: no host command is run", _HOST_CALLS == [], str(_HOST_CALLS))
+_which, _ran = shutil.which, []
+shutil.which = lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else _which(name, *a, **k)
+_host.run = lambda cmd, check=False, timeout=60: (_ran.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+try:
+    _host.sync_kill_switch(_K, log=lambda m: None)
+    with open(_host.GUARD_SERVICE) as _f:
+        check("the watchdog unit is written and started",
+              "-m pihy2 guard" in _f.read() and ["systemctl", "restart", "pihy2-guard"] in _ran)
+    check("the firewall rules are written and loaded",
+          os.path.exists(_host.killswitch_rules_file()) and ["/usr/sbin/nft", "-f", _host.killswitch_rules_file()] in _ran)
+    with open(_host.KILLSWITCH_SERVICE) as _f:
+        check("the firewall unit loads them before the network is up", "Before=network-pre.target" in _f.read())
+    _host.sync_kill_switch(dict(_K, kill_switch_firewall=False), log=lambda m: None)
+    check("the firewall layer can be turned off on its own",
+          not os.path.exists(_host.KILLSWITCH_SERVICE) and not os.path.exists(_host.killswitch_rules_file())
+          and os.path.exists(_host.GUARD_SERVICE))
+    _host.sync_kill_switch(_S4, log=lambda m: None)
+    check("turning the kill switch off removes its units", not os.path.exists(_host.GUARD_SERVICE))
+finally:
+    shutil.which, _host.run = _which, _run
+
+# apply_config end to end, against a stand-in for mihomo and systemd
+_stK = store.Store(_tmp())
+for _nd in _two:
+    _stK.add_node(dict(_nd))
+_stK.data["settings"]["kill_switch"] = True
+for _p, _t in ((_host.MIHOMO_BIN, ""), (_host.MIHOMO_SERVICE, "Description=mihomo (pihy2)\n")):
+    with open(_p, "w") as _f:
+        _f.write(_t)
+_events = []
+
+
+def _fake_host(cmd, check=False, timeout=60):
+    _events.append(" ".join([os.path.basename(str(cmd[0]))] + [str(c) for c in cmd[1:]]))
+    return subprocess.CompletedProcess(cmd, 0, "active" if cmd[:2] == ["systemctl", "is-active"] else "", "")
+
+
+def _config_on_disk():
+    with open(_host.MIHOMO_CONFIG, encoding="utf-8") as f:
+        return f.read()
+
+
+_orig_wait = _host.wait_active
+_host.run, _host.wait_active = _fake_host, (lambda *a, **k: True)
+_host.test_config = lambda text=None: (True, "configuration file test is successful")
+shutil.which = lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else _which(name, *a, **k)
+try:
+    _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
+    check("apply writes the config with the gate and the mark",
+          _okA and _GATE in _config_on_disk() and "routing-mark: %d" % config_gen.GUARD_MARK in _config_on_disk(), _msgA)
+    _restart = _events.index("systemctl restart mihomo")
+    check("the watchdog starts and the firewall loads after mihomo has restarted",
+          _restart < _events.index("systemctl restart pihy2-guard")
+          and _restart < _events.index("nft -f " + _host.killswitch_rules_file()), str(_events))
+    _events.clear()
+    _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
+    check("applying the same state again does not restart mihomo", _okA and "systemctl restart mihomo" not in _events, _msgA)
+    _stK.data["settings"]["kill_switch"] = False
+    _events.clear()
+    _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
+    check("switching off removes the firewall table before mihomo restarts",
+          _okA and _events.index("nft delete table inet pihy2_guard") < _events.index("systemctl restart mihomo"), str(_events))
+    check("switching off removes the units and the gate",
+          not os.path.exists(_host.GUARD_SERVICE) and not os.path.exists(_host.KILLSWITCH_SERVICE)
+          and _GATE not in _config_on_disk())
+finally:
+    _host.run, _host.wait_active, _host.test_config = _run, _orig_wait, _orig_test
+    shutil.which = _which
+    for _p in (_host.MIHOMO_BIN, _host.MIHOMO_SERVICE, _host.MIHOMO_CONFIG):
+        if os.path.exists(_p):
+            os.remove(_p)
+
+# 25. Release metadata, and the run's own footprint
+section("release metadata")
+import re as _re  # noqa: E402
+import pihy2 as _pkg  # noqa: E402
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md"), encoding="utf-8") as _f:
+    _top = _re.search(r"^### v(\d+(?:\.\d+)+)", _f.read(), _re.M)
+check("the version matches the newest changelog entry",
+      bool(_top) and _top.group(1) == _pkg.__version__, f"{_pkg.__version__} vs {_top.group(1) if _top else None}")
+check("the shared temporary directory kept its mode through the whole run",
+      stat.S_IMODE(os.stat(_TMP).st_mode) == 0o1777)
 
 print()
 if FAILS:
