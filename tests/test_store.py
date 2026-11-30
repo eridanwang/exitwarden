@@ -209,5 +209,5 @@ class PanelPasswordTest(support.TestCase):
         self.check("the hash verifies the right password only",
                    store.verify_password(hashed, "correct horse") and not store.verify_password(hashed, "wrong"))
         self.check("a plain stored password still verifies",
-                   store.verify_password("legacy", "legacy") and not store.verify_password("legacy", "x"))
+                   store.verify_password("plain", "plain") and not store.verify_password("plain", "x"))
         self.check("an empty stored password never verifies", not store.verify_password("", ""))
