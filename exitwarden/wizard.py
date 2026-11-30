@@ -74,6 +74,29 @@ def _ask_mirror(default: str = "") -> str:
         return url
 
 
+def _ask_mbps(prompt: str, current: str) -> str:
+    """Ask for a bandwidth. A bare number means Mbps; Enter keeps `current`."""
+    val = ask(prompt, current)
+    return f"{val} Mbps" if val.replace(".", "", 1).isdigit() else val
+
+
+def _offer_pihy2_import(store):
+    """On a host that has a pi-hy2 state file and no exitwarden nodes or subscriptions yet, offer
+    to take that state over. Returns (the store to go on with, whether a state was imported)."""
+    if (store.data["nodes"] or store.data.get("subscriptions")
+            or not os.path.exists(manager.PIHY2_STATE)):
+        return store, False
+    _p(f"Found the state of a pi-hy2 installation: {manager.PIHY2_STATE}")
+    if not ask_yn("Import its nodes, subscriptions, rules and settings?", True):
+        return store, False
+    ok, msg = manager.import_pihy2()
+    _p(f"  {C_OK if ok else C_ERR}{msg}{C_END}")
+    if not ok:
+        return store, False
+    _p(f"{C_DIM}  The steps below show the imported values; Enter keeps each of them.{C_END}")
+    return Store(), True
+
+
 def read_links() -> str:
     _p("粘贴一个或多个节点分享链接（每行一个，支持 hysteria2/vless/vmess/trojan/ss/tuic；")
     _p("也支持 base64 订阅内容）。粘贴完成后按回车进入空行结束：")
@@ -216,13 +239,20 @@ def _run_wizard():
         _p(f"{C_ERR}请用 root 运行：sudo python3 -m exitwarden install{C_END}")
         sys.exit(1)
 
-    store = Store()
+    conflict = manager.pihy2_conflict()
+    if conflict:
+        _p(f"{C_ERR}{conflict}{C_END}")
+        _p("Then run this wizard again: it offers to import the pi-hy2 state.")
+        sys.exit(1)
+
+    store, imported = _offer_pihy2_import(Store())
     # 已部署（装了二进制/服务或已有节点）时先给管理菜单：继续向导 / 自检 / 状态 / 恢复默认 / 卸载。
     # 这样重新执行脚本不再被迫从头走一遍向导，卸载与恢复默认也都能在此一处完成（FEAT-2/3/4）。
     installed = (os.path.exists(manager.MIHOMO_BIN)
                  or os.path.exists(manager.MIHOMO_SERVICE)
                  or bool(store.data["nodes"]))
-    if installed and not _manage_existing(store):
+    # A state that was imported a moment ago is not a deployment to manage: go on to the steps.
+    if installed and not imported and not _manage_existing(store):
         return
 
     # ---- 1. 节点 ----
@@ -266,10 +296,9 @@ def _run_wizard():
     # ---- 2. 默认带宽 ----
     title("第 2 步 / 默认带宽（影响 hy2 速度，填接近你实际宽带的值）")
     _p(f"{C_DIM}没有在链接里写明带宽的节点会用这里的默认值。填太高反而不稳。{C_END}")
-    up = ask("上行 (Mbps)", "20")
-    down = ask("下行 (Mbps)", "100")
-    store.data["settings"]["default_up"] = f"{up} Mbps"
-    store.data["settings"]["default_down"] = f"{down} Mbps"
+    settings = store.data["settings"]
+    settings["default_up"] = _ask_mbps("上行 (Mbps)", settings.get("default_up") or "20 Mbps")
+    settings["default_down"] = _ask_mbps("下行 (Mbps)", settings.get("default_down") or "100 Mbps")
 
     # ---- 3. 路由偏好 ----
     title("第 3 步 / 路由分流")
@@ -284,7 +313,7 @@ def _run_wizard():
             policy = "DIRECT" if ask_yn(f"“{val}” 走直连吗？(否=走代理)", True) else "PROXY"
             store.data["rules"].append({"value": val, "policy": policy, "type": "auto"})
             _p(f"  已添加：{val} -> {policy}")
-    if ask_yn("兜底策略设为“走代理”（其余全部走节点）吗？否=兜底直连", True):
+    if ask_yn("兜底策略设为“走代理”（其余全部走节点）吗？否=兜底直连", str(settings.get("final")).upper() != "DIRECT"):
         store.data["settings"]["final"] = "PROXY"
     else:
         store.data["settings"]["final"] = "DIRECT"
@@ -292,7 +321,7 @@ def _run_wizard():
     _p(f"{C_DIM}全屋网关：让局域网里别的设备也走代理。开启后两种用法——{C_END}")
     _p(f"{C_DIM}  ① 最稳：在设备上把 HTTP/SOCKS 代理填成 树莓派IP:7890（即开即用）；{C_END}")
     _p(f"{C_DIM}  ② 进阶：把设备网关指向树莓派做透明代理（依赖 TUN 转发，设好后请用该设备验证出口IP）。{C_END}")
-    store.data["settings"]["gateway_mode"] = ask_yn("开启全屋网关模式吗？", False)
+    settings["gateway_mode"] = ask_yn("开启全屋网关模式吗？", bool(settings.get("gateway_mode")))
 
     # ---- 4. WebUI ----
     title("第 4 步 / WebUI 管理面板")

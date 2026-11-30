@@ -11,6 +11,7 @@
   restore-defaults   把设置恢复出厂默认（不动节点/订阅/规则/面板密码）
   uninstall          卸载（--purge 同时删除二进制与配置）
   guard              kill switch watchdog (run as a service; --once checks a single time)
+  import-pihy2       take over the state of a pi-hy2 installation (--apply applies it)
   version            版本
 """
 
@@ -246,6 +247,26 @@ def cmd_restore(args):
             sys.exit(1)
 
 
+def cmd_import_pihy2(args):
+    ok, msg = manager.import_pihy2(args.file)
+    print(msg)
+    if not ok:
+        sys.exit(1)
+    conflict = manager.pihy2_conflict()
+    if conflict:
+        print(conflict)
+    if not args.apply:
+        print("Deploy it with `exitwarden install`, or use `exitwarden apply` where exitwarden is deployed.")
+        return
+    if conflict:
+        print("The imported state was not applied.")
+        sys.exit(1)
+    ok, msg = manager.apply_config(Store())
+    print(msg)
+    if not ok:
+        sys.exit(1)
+
+
 def cmd_guard(args):
     from . import guard
     if not args.once:
@@ -344,6 +365,12 @@ def build_parser():
     up.add_argument("--code", action="store_true", help="同时更新 exitwarden 代码（仅 /opt/exitwarden 为 git 仓库时）")
     up.add_argument("--code-only", action="store_true", help="只更新代码，不刷新 mihomo")
     up.set_defaults(func=cmd_update)
+
+    imp = sub.add_parser("import-pihy2", help="take over the state of a pi-hy2 installation")
+    imp.add_argument("file", nargs="?", default=None,
+                     help=f"pi-hy2 state file or backup (default: {manager.PIHY2_STATE})")
+    imp.add_argument("--apply", action="store_true", help="apply the imported state right away")
+    imp.set_defaults(func=cmd_import_pihy2)
 
     gd = sub.add_parser("guard", help="kill switch watchdog (run by the exitwarden-guard service)")
     gd.add_argument("--once", action="store_true",

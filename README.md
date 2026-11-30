@@ -97,6 +97,7 @@ exitwarden restore bak.json --apply   # 从备份恢复（经清洗后覆盖）�
 exitwarden update             # 刷新 mihomo 二进制（--code 同时更新 exitwarden 代码，需 /opt/exitwarden 为 git 仓库）
 exitwarden uninstall          # 卸载（--purge 同时删二进制、配置与 /etc/exitwarden 状态）
 exitwarden guard --once       # kill switch: check the exit node once and print the gate's position
+exitwarden import-pihy2       # take over the state of a pi-hy2 installation (--apply applies it)
 ```
 
 ---
@@ -249,6 +250,28 @@ CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 
 
 ---
 
+## Coming from pi-hy2
+
+exitwarden and pi-hy2 manage the same mihomo service, so a host runs one of them. To move a host
+over with its nodes, subscriptions, rules and settings:
+
+```bash
+sudo pihy2 uninstall      # without --purge: /etc/pihy2/state.json and the mihomo binary stay
+sudo bash install.sh      # in a copy of this repository; the wizard offers to import that state
+```
+
+Between the two commands mihomo is stopped and the host's traffic leaves directly. The wizard
+shows the imported values at each step, and Enter keeps them; the panel then answers on the port
+it had under pi-hy2, with the same password. While pi-hy2 is still installed the wizard stops and
+says so.
+
+`exitwarden import-pihy2 [FILE]` does the import on its own, from `/etc/pihy2/state.json` or from
+the state file or panel backup you name, and `--apply` applies the result where exitwarden is
+deployed. The pi-hy2 file is only read. An exitwarden that already has a panel password keeps its
+panel access, and the state it had is left in `state.json.pre-restore`.
+
+---
+
 ## Origin and license
 
 exitwarden is derived from [pi-hy2](https://github.com/1439616687/pi-hy2) by 1439616687, with the
@@ -278,16 +301,21 @@ it. For the history before that, see pi-hy2.
   while mihomo is not running, and when no node is usable. See the section above.
 - **AUTO as the exit**: the node list has an AUTO entry that selects the url-test group, so the
   fastest node is used and changes by itself.
-- The panel has controls for opening only the proxy port to the LAN (`allow_lan`), the TCP
-  keep-alive idle time, and Cloudflare Tunnel coexistence. The `hosts` entries and direct ranges
-  for the cloudflared edge are rendered only with that last switch on.
+- **Cloudflare Tunnel coexistence** (off by default): with the switch on, the config carries
+  `hosts` entries and always-direct ranges for the cloudflared edge, so a tunnel on the same host
+  keeps its connection next to the TUN.
+- **Import from pi-hy2.** `exitwarden import-pihy2` takes over the state file of a pi-hy2
+  installation, and the wizard offers it on a host that has one. See "Coming from pi-hy2".
+- The panel has controls for opening only the proxy port to the LAN (`allow_lan`) and for the TCP
+  keep-alive idle time.
 
 **Fixed**
 
 - **Backup and restore.** The panel's backup file is the state itself and restores to what was
   saved. A file that is not a backup is refused and the state stays untouched. A restore keeps the
   panel's port, address and password when a password is set, keeps the controller secret, and
-  leaves the previous state in `state.json.pre-restore`.
+  leaves the previous state in `state.json.pre-restore`. A panel password that a backup holds as
+  plain text is stored as a hash.
 - **Subscription refresh.** Nodes that are still offered keep their id, so chained exits, rules
   that name a node and the selected exit survive a refresh.
 - **Fetching behind fake-ip.** Subscription, mirror and webhook requests look up the real address
@@ -318,5 +346,7 @@ it. For the history before that, see pi-hy2.
 - **Smaller things.** A restarted mihomo counts as started only if it is still running 1.5 s
   later; `exitwarden restore --apply` exits non-zero when applying fails; the wizard no longer
   prints a password you typed; the rule preview follows the policy you select.
+- **Wizard.** Running the wizard again keeps the bandwidth, the fallback policy and the gateway
+  mode: each prompt shows the current value, and Enter keeps it.
 - **Tests.** `test_smoke.py` runs entirely in a private temporary directory and answers host
   commands itself, so it can be run as any user without touching the machine.

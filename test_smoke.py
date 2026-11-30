@@ -54,6 +54,9 @@ _host.INSTALL_DIR = os.path.join(_ROOT, "opt", "exitwarden")
 _host.CLI_WRAPPER = os.path.join(_ROOT, "misc", "exitwarden")
 _host.TUN_MODULE_CONF = os.path.join(_ROOT, "misc", "exitwarden-tun.conf")
 _host.SYSCTL_FILE = os.path.join(_ROOT, "misc", "99-exitwarden.conf")
+_host.PIHY2_STATE = os.path.join(_ROOT, "misc", "pihy2-state.json")
+_host.PIHY2_UNITS = (os.path.join(_ROOT, "systemd", "pihy2-web.service"),
+                     os.path.join(_ROOT, "systemd", "pihy2-sub-update.timer"))
 _HOST_COMMANDS = {"systemctl", "journalctl", "ip", "sysctl", "modprobe", "git", "nft", "systemd-run"}
 _HOST_CALLS = []                         # every host command the code under test asked for
 _real_run = _host.run
@@ -954,6 +957,13 @@ store.Store(_sp9).save()
 _host.restore_state(_good, _sp9)
 check("restore brings panel access to a host that has none",
       store.verify_password(store.Store(_sp9).data["webui"]["password"], "panel-pass"))
+_sp10 = _tmp()
+store.Store(_sp10).save()
+_host.restore_state({"nodes": [], "settings": {},
+                     "webui": {"port": 8088, "bind": "0.0.0.0", "password": "old-plain"}}, _sp10)
+_pw10 = store.Store(_sp10).data["webui"]["password"]
+check("a plain panel password in a backup is stored as a hash",
+      store.password_is_hashed(_pw10) and store.verify_password(_pw10, "old-plain"), _pw10)
 
 # 21. Panel: login, backup round trip, rule validation, AUTO, cross-site guard, static files
 section("panel requests")
@@ -1355,7 +1365,188 @@ finally:
         if os.path.exists(_p):
             os.remove(_p)
 
-# 25. Release metadata, and the run's own footprint
+# 25. Taking over the state of a pi-hy2 installation
+section("pi-hy2 import")
+import contextlib as _contextlib  # noqa: E402
+import io as _io  # noqa: E402
+from exitwarden import __main__ as _cli  # noqa: E402
+from exitwarden import wizard as _wz  # noqa: E402
+
+_pihy2_state = {
+    "version": 1,
+    "nodes": [{"id": "n1", "type": "hysteria2", "name": "tokyo", "server": "jp.example.com", "port": 443,
+               "password": "node-pass"},
+              {"id": "n2", "type": "socks5", "name": "home", "server": "res.example.com", "port": 1080,
+               "dialer_proxy": "n1"}],
+    "subscriptions": [{"id": "s1", "name": "sub", "url": "https://sub.example.com/x", "count": 0, "updated": ""}],
+    "rules": [{"value": "example.org", "type": "auto", "policy": "NODE", "node": "n2"}],
+    "settings": {"mixed_port": 7891, "gateway_mode": True, "final": "DIRECT", "default_up": "50 Mbps",
+                 "secret": "pihy2-secret"},
+    "webui": {"port": 9090, "bind": "0.0.0.0", "password": "plain-pass"},
+    "active": "n2", "sub_interval_hours": 6, "_seq": 2, "_subseq": 1,
+}
+_src = _tmp(".json")
+with open(_src, "w") as _f:
+    json.dump(_pihy2_state, _f)
+with open(_src, "rb") as _f:
+    _src_bytes = _f.read()
+
+_dst = _tmp()
+_oki, _msgi = _host.import_pihy2(_src, _dst)
+_imp = store.Store(_dst).data
+check("a pi-hy2 state is imported with its nodes, subscriptions and rules",
+      _oki and [n["name"] for n in _imp["nodes"]] == ["tokyo", "home"] and len(_imp["subscriptions"]) == 1
+      and [r["value"] for r in _imp["rules"]] == ["example.org"], f"{_msgi} {_imp}")
+check("the message says where from and how much",
+      _src in _msgi and "nodes 2" in _msgi and "subscriptions 1" in _msgi and "rules 1" in _msgi, _msgi)
+check("references between the imported entries hold",
+      _imp["nodes"][1]["dialer_proxy"] == "n1" and _imp["rules"][0].get("node") == "n2" and _imp["active"] == "n2",
+      str(_imp))
+check("imported settings are kept",
+      _imp["settings"]["mixed_port"] == 7891 and _imp["settings"]["gateway_mode"] is True
+      and _imp["settings"]["final"] == "DIRECT" and _imp["settings"]["default_up"] == "50 Mbps"
+      and _imp["sub_interval_hours"] == 6, str(_imp["settings"]))
+check("what pi-hy2 does not have stays off",
+      not _imp["settings"].get("kill_switch") and not _imp["settings"].get("cloudflared_coexist")
+      and _imp["auto_select"] is False)
+check("the panel answers where it did under pi-hy2, and its password is stored as a hash",
+      _imp["webui"]["port"] == 9090 and store.password_is_hashed(_imp["webui"]["password"])
+      and store.verify_password(_imp["webui"]["password"], "plain-pass"), str(_imp["webui"]))
+with open(_src, "rb") as _f:
+    check("the pi-hy2 file is only read", _f.read() == _src_bytes)
+_cfgi = store.Store(_dst).render_config()
+check("the imported state renders, chained exit included",
+      'name: "tokyo"' in _cfgi and 'dialer-proxy: "tokyo"' in _cfgi
+      and "DOMAIN-SUFFIX,example.org,home" in _cfgi, _cfgi)
+
+_dst2 = _tmp()
+_st2 = store.Store(_dst2)
+_st2.add_node(dict(_F))
+_st2.data["webui"].update(port=8123, password=store.hash_password("mine"))
+_st2.save()
+_secret2 = _st2.data["settings"]["secret"]
+_oki2, _msgi2 = _host.import_pihy2(_src, _dst2)
+_imp2 = store.Store(_dst2).data
+check("an exitwarden that is set up keeps its panel access and controller secret",
+      _oki2 and _imp2["webui"]["port"] == 8123 and store.verify_password(_imp2["webui"]["password"], "mine")
+      and _imp2["settings"]["secret"] == _secret2 and len(_imp2["nodes"]) == 2, _msgi2)
+with open(_dst2 + ".pre-restore") as _f:
+    check("the state from before the import is kept next to the file",
+          [n["name"] for n in json.load(_f)["nodes"]] == [_F["name"]])
+
+_wrapped = _tmp(".json")
+with open(_wrapped, "w") as _f:
+    json.dump({"ok": True, "state": _pihy2_state}, _f)
+_okw, _msgw = _host.import_pihy2(_wrapped, _tmp())
+check("a backup downloaded from the pi-hy2 panel is accepted", _okw and "nodes 2" in _msgw, _msgw)
+
+_dst3 = _tmp()
+store.Store(_dst3).save()
+with open(_dst3, "rb") as _f:
+    _before3 = _f.read()
+for _label, _content in (("a missing file", None), ("a file that is not JSON", b"{broken"),
+                         ("JSON that is no state", b'{"foo": 1}'), ("a file that is not text", b"\xff\xfe\x00")):
+    _bad = _tmp(".json")
+    if _content is not None:
+        with open(_bad, "wb") as _f:
+            _f.write(_content)
+    _okb, _msgb = _host.import_pihy2(_bad, _dst3)
+    with open(_dst3, "rb") as _f:
+        check(f"import refuses {_label}, names it and leaves the state alone",
+              not _okb and _bad in _msgb and _f.read() == _before3, _msgb)
+_okd, _msgd = _host.import_pihy2(None, _dst3)
+check("without a file the pi-hy2 state path is the source", not _okd and _host.PIHY2_STATE in _msgd, _msgd)
+
+check("no pi-hy2 unit, no conflict", _host.pihy2_conflict() == "")
+open(_host.PIHY2_UNITS[1], "w").close()
+_conflict = _host.pihy2_conflict()
+check("an installed pi-hy2 unit is named, with the way out",
+      "pihy2-sub-update.timer" in _conflict and "pihy2-web.service" not in _conflict
+      and "pihy2 uninstall" in _conflict, _conflict)
+
+
+def _run_import(argv, imported=(True, "imported"), applied=(True, "applied")):
+    """Run `exitwarden import-pihy2` with the manager's work replaced by canned results.
+    Returns (exit code, what was printed, the manager calls in order)."""
+    calls = []
+    saved = _host.import_pihy2, _host.apply_config
+    _host.import_pihy2 = lambda source=None, path=None: calls.append(("import", source)) or imported
+    _host.apply_config = lambda st, **kw: calls.append(("apply",)) or applied
+    out, code = _io.StringIO(), 0
+    try:
+        with _contextlib.redirect_stdout(out):
+            args = _cli.build_parser().parse_args(["import-pihy2"] + argv)
+            args.func(args)
+    except SystemExit as e:
+        code = e.code or 0
+    finally:
+        _host.import_pihy2, _host.apply_config = saved
+    return code, out.getvalue(), calls
+
+
+_code, _out, _calls = _run_import(["old.json", "--apply"])
+check("with pi-hy2 installed the import is stored but not applied",
+      _code == 1 and _calls == [("import", "old.json")] and "pi-hy2 is installed" in _out
+      and "not applied" in _out, f"{_code} {_calls} {_out}")
+os.remove(_host.PIHY2_UNITS[1])
+_code, _out, _calls = _run_import(["--apply"])
+check("import --apply applies the imported state", _code == 0 and _calls == [("import", None), ("apply",)]
+      and "applied" in _out, f"{_code} {_calls} {_out}")
+_code, _out, _calls = _run_import([])
+check("import alone stores the state and says how to deploy it",
+      _code == 0 and _calls == [("import", None)] and "exitwarden install" in _out, f"{_code} {_calls} {_out}")
+_code, _out, _calls = _run_import(["--apply"], imported=(False, "cannot read it"))
+check("a refused import exits non-zero and applies nothing",
+      _code == 1 and _calls == [("import", None)] and "cannot read it" in _out, f"{_code} {_calls} {_out}")
+_code, _out, _calls = _run_import(["--apply"], applied=(False, "mihomo said no"))
+check("import --apply exits non-zero when applying fails", _code == 1 and "mihomo said no" in _out, _out)
+
+# The wizard: offers the import on a host with a pi-hy2 state and nothing set up yet, and its
+# prompts default to what is already set.
+_saved_wz = _wz.ask, _wz._p, _wz.Store, _host.import_pihy2
+_asked, _imports = [], []
+_wz._p = lambda msg="": None
+_reply = [""]
+
+
+def _wz_ask(prompt, default=""):
+    _asked.append(prompt)
+    return _reply[0] or default
+
+
+_wz.ask = _wz_ask
+_wz.Store = lambda: "the imported store"
+_host.import_pihy2 = lambda source=None, path=None: _imports.append(source) or (True, "imported")
+try:
+    _fresh = store.Store(_tmp())
+    check("no pi-hy2 state: the wizard does not ask", _wz._offer_pihy2_import(_fresh) == (_fresh, False) and not _asked)
+    with open(_host.PIHY2_STATE, "w") as _f:
+        json.dump(_pihy2_state, _f)
+    check("a pi-hy2 state and Enter: the wizard imports and goes on with the imported state",
+          _wz._offer_pihy2_import(_fresh) == ("the imported store", True) and _imports == [None] and len(_asked) == 1)
+    _reply[0] = "n"
+    check("a pi-hy2 state and 'n': nothing is imported",
+          _wz._offer_pihy2_import(_fresh) == (_fresh, False) and _imports == [None])
+    _busy = store.Store(_tmp())
+    _busy.add_node(dict(_F))
+    _n_asked = len(_asked)
+    check("with nodes already there the wizard does not offer the import",
+          _wz._offer_pihy2_import(_busy) == (_busy, False) and len(_asked) == _n_asked)
+    _host.import_pihy2 = lambda source=None, path=None: (False, "refused")
+    _reply[0] = ""
+    check("a refused import leaves the wizard with the state it had",
+          _wz._offer_pihy2_import(_fresh) == (_fresh, False))
+    check("Enter keeps the bandwidth that is set", _wz._ask_mbps("up", "50 Mbps") == "50 Mbps")
+    _reply[0] = "80"
+    check("a bare number is taken as Mbps", _wz._ask_mbps("up", "50 Mbps") == "80 Mbps")
+    _reply[0] = "1 Gbps"
+    check("a value with its own unit is kept as typed", _wz._ask_mbps("up", "50 Mbps") == "1 Gbps")
+finally:
+    _wz.ask, _wz._p, _wz.Store, _host.import_pihy2 = _saved_wz
+    if os.path.exists(_host.PIHY2_STATE):
+        os.remove(_host.PIHY2_STATE)
+
+# 26. Release metadata, and the run's own footprint
 section("release metadata")
 import re as _re  # noqa: E402
 import exitwarden as _pkg  # noqa: E402
