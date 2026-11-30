@@ -352,7 +352,7 @@ def _run_wizard():
     _p(f"{C_DIM}Gateway mode lets the other devices on the local network use the proxy too, in "
        f"two ways:{C_END}")
     _p(f"{C_DIM}  1. Most reliable: set the HTTP/SOCKS proxy of the device to "
-       f"<address of this host>:7890 (works at once){C_END}")
+       f"<address of this host>:{settings.get('mixed_port', 7890)} (works at once){C_END}")
     _p(f"{C_DIM}  2. Advanced: make this host the gateway of the device, as a transparent proxy "
        f"(this relies on TUN forwarding; afterwards check the exit IP from that device){C_END}")
     settings["gateway_mode"] = ask_yn("Switch on gateway mode?", bool(settings.get("gateway_mode")))

@@ -198,12 +198,12 @@ DEFAULT_RULES = [
 
 
 def _new_state() -> dict:
-    settings = dict(config_gen.DEFAULT_SETTINGS)
+    settings = copy.deepcopy(config_gen.DEFAULT_SETTINGS)
     settings["secret"] = secrets.token_hex(16)       # controller secret
     return {
         "version": 1,
         "nodes": [],          # each has a stable id; a subscription's nodes carry sub=<its id>
-        "rules": list(DEFAULT_RULES),
+        "rules": copy.deepcopy(DEFAULT_RULES),
         "subscriptions": [],  # [{id,name,url,updated,count,last_error}]
         "settings": settings,
         "active": "",         # id of the selected node (empty: none, the first node is used)

@@ -560,6 +560,8 @@ def proxy_to_node(p: dict) -> dict:
         node["network"] = net
         ws = p.get("ws-opts")
         if isinstance(ws, dict):
+            if net == "ws" and ws.get("v2ray-http-upgrade"):
+                node["network"] = "httpupgrade"     # mihomo writes HTTPUpgrade as a mode of ws
             node["ws_path"] = ws.get("path", "/")
             h = ws.get("headers")
             if isinstance(h, dict):

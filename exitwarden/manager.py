@@ -682,7 +682,8 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
         # Without a restart the running mihomo still has the previous config, which may lack the
         # mark the firewall rules look for; they are then loaded by a later apply.
         sync_kill_switch(settings, log, load_firewall_now=bool(restart and os.path.exists(MIHOMO_SERVICE)))
-        return True, "Config applied" + (" (mihomo restarted)" if restart else "") + note
+        restarted = restart and os.path.exists(MIHOMO_SERVICE)
+        return True, "Config applied" + (" (mihomo restarted)" if restarted else "") + note
 
 
 _MAX_REJECTED = 25

@@ -337,7 +337,7 @@ def _safe_int(v, default: int) -> int:
     as well."""
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return int(f) if math.isfinite(f) else default
 
@@ -376,17 +376,23 @@ def _apply_mux(p: dict, settings: dict) -> None:
 
 
 def _apply_transport(p: dict, node: dict):
-    """Writes the transport fields (ws, grpc, httpupgrade) into the mihomo proxy."""
+    """Writes the transport fields (ws, grpc, httpupgrade) into the mihomo proxy.
+    mihomo has no network called httpupgrade: HTTPUpgrade is its WebSocket transport with
+    `v2ray-http-upgrade` set in ws-opts, and a network name it does not know is taken for plain
+    TCP."""
     net = node.get("network")
-    if net in ("ws", "grpc", "httpupgrade"):
-        p["network"] = net
-    if net in ("ws", "httpupgrade"):          # httpupgrade uses ws-opts as well
+    if net in ("ws", "httpupgrade"):
+        p["network"] = "ws"
         ws = {"path": node.get("ws_path") or "/"}
         if node.get("ws_host"):
             ws["headers"] = {"Host": node["ws_host"]}
+        if net == "httpupgrade":
+            ws["v2ray-http-upgrade"] = True
         p["ws-opts"] = ws
-    elif net == "grpc" and node.get("grpc_service_name"):
-        p["grpc-opts"] = {"grpc-service-name": node["grpc_service_name"]}
+    elif net == "grpc":
+        p["network"] = net
+        if node.get("grpc_service_name"):
+            p["grpc-opts"] = {"grpc-service-name": node["grpc_service_name"]}
 
 
 def _proxy_hysteria2(node: dict, settings: dict) -> dict:
@@ -805,6 +811,7 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
              if not p.get("dialer-proxy") or p["dialer-proxy"] in valid_names]
     built_proxies = [k[0] for k in _kept]
     nodes = [k[1] for k in _kept]
+    valid_names = {p["name"] for p in built_proxies}     # what a rule may name as its target
     if nodes:
         cfg["proxies"] = built_proxies
         names = [n["name"] for n in nodes]  # the caller puts the selected node first
