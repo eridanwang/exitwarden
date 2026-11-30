@@ -471,12 +471,14 @@ def _run_wizard():
         hours=store.data.get("sub_interval_hours", 12), log=lambda m: _p("  " + m))
     host.enable_start("mihomo", log=lambda m: _p("  " + m))
     host.enable_start("exitwarden-web", log=lambda m: _p("  " + m))
+    apply.config_loaded()
     controller.select_exit(store.data["settings"])  # a selection mihomo kept from an earlier deployment does not count
-    # mihomo has been started by this point. In gateway mode the config is applied once more:
-    # IP forwarding is switched on only while mihomo runs (LAN traffic forwarded to a proxy that
-    # is down would go out unproxied or nowhere), and the first apply came before the start.
-    if store.data["settings"].get("gateway_mode"):
-        apply.apply_config(store, restart=False, log=lambda m: _p("  " + m))
+    # mihomo has been started by this point, with the config the first apply wrote. That apply
+    # came before the start and left out what needs a running mihomo: IP forwarding for gateway
+    # mode (LAN traffic forwarded to a proxy that is down would go out unproxied or nowhere) and
+    # the kill switch's firewall rules, which accept mihomo's traffic by a mark it carries only
+    # once it runs this config. Applying once more brings both in line.
+    apply.apply_config(store, restart=False, log=lambda m: _p("  " + m))
 
     # ---- 6. Verification ----
     title("Step 6: verification")

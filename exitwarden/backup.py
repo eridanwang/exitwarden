@@ -8,9 +8,6 @@ import os
 import shutil
 
 from . import paths
-from .log import get_logger
-
-_log = get_logger("backup")
 
 
 def backup_state(path: str | None = None) -> dict:

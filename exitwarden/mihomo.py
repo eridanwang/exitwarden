@@ -15,9 +15,6 @@ import urllib.parse
 import urllib.request
 
 from . import host, net, paths
-from .log import get_logger
-
-_log = get_logger("mihomo")
 
 # The version installed when the latest release cannot be looked up or downloaded, and whenever a
 # download mirror is used.

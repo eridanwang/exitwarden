@@ -9,9 +9,6 @@ import shutil
 import sys
 
 from . import host, paths
-from .log import get_logger
-
-_log = get_logger("killswitch")
 
 # The kill switch has two parts outside the mihomo config (see config_gen for the part inside it):
 #   * the watchdog service, which checks the exit node and steers the KILL-SWITCH selector;
@@ -160,12 +157,17 @@ Restart=always
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=mihomo.service
 """
-        if host.write_if_changed(paths.GUARD_SERVICE, unit):
+        # The unit is wanted by mihomo's, so every start of mihomo starts the watchdog, and
+        # PartOf stops and restarts it together with mihomo. A restart from here is needed only
+        # for a changed unit; one on every apply would make the watchdog forget the failed checks
+        # it has counted and the outage it is going to report.
+        changed = host.write_if_changed(paths.GUARD_SERVICE, unit)
+        if changed:
             host.run(["systemctl", "daemon-reload"])
         host.service_action("exitwarden-guard", "enable", log)
-        host.service_action("exitwarden-guard", "restart", log)
+        host.service_action("exitwarden-guard", "restart" if changed else "start", log)
     elif os.path.exists(paths.GUARD_SERVICE):
         host.service_action("exitwarden-guard", "disable", log)
         host.service_action("exitwarden-guard", "stop", log)

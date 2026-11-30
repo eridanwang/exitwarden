@@ -5,7 +5,8 @@ It reads the unit files that exitwarden writes to /etc/systemd/system and does w
 exitwarden makes need: start, stop, restart, enable, disable, is-active, is-enabled and
 daemon-reload. A simple service runs as a detached process with its output in
 /var/log/fakeinit/<unit>.log; a oneshot runs to its end. Stopping or restarting a unit carries
-over to the units that name it in PartOf=, as systemd does it.
+over to the units that name it in PartOf=, and starting a unit also starts the enabled units that
+name it in WantedBy=, as systemd does it.
 
 Not imitated: ordering (After=, Before=), Restart=, timers firing, resource limits and sandboxing
 options. A scenario that depends on one of these arranges it itself.
@@ -134,7 +135,29 @@ def dependants(name: str) -> list:
     return found
 
 
+def wanted_by(name: str) -> list:
+    """Enabled units whose WantedBy= names this unit."""
+    found = []
+    try:
+        candidates = sorted(os.listdir(UNITS))
+    except OSError:
+        return found
+    for other in candidates:
+        if (other != name and os.path.exists(marker("enabled", other))
+                and name in " ".join(values(read_unit(other), "Install", "WantedBy")).split()):
+            found.append(other)
+    return found
+
+
 def start(name: str) -> int:
+    code = start_one(name)
+    if code == 0:
+        for other in wanted_by(name):
+            start_one(other)
+    return code
+
+
+def start_one(name: str) -> int:
     unit = read_unit(name)
     if unit is None:
         print(f"Failed to start {name}: Unit {name} not found.", file=sys.stderr)

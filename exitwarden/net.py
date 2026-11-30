@@ -14,9 +14,6 @@ import ssl
 import urllib.parse
 
 from . import __version__, controller
-from .log import get_logger
-
-_log = get_logger("net")
 
 USER_AGENT = "exitwarden/" + __version__
 

@@ -517,6 +517,36 @@ def kill_switch_firewall(ctx):
     lab.panel("POST", "/api/service", {"action": "start"})
     lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a again", lambda: lab.unit_log("mihomo"), timeout=60)
     ctx.check("after mihomo is started again, traffic flows through the node", True)
+    ctx.check("and the watchdog runs again, started along with mihomo",
+              lab.kill_switch().get("watchdog") == "active", lab.kill_switch())
+
+
+@scenario
+def apply_without_restart(ctx):
+    """A kill switch applied without a restart takes effect at the next apply, and blocks nothing before."""
+    lab = deployed(ctx)
+    settle(lab, kill_switch=False)
+    saved = lab.panel("PUT", "/api/settings", {"settings": {"kill_switch": True, "kill_switch_interval": 5}})
+    ctx.check("the setting is saved", saved.get("ok") is True, saved)
+    first = lab.exitwarden("apply", "--no-restart")
+    ctx.check("apply --no-restart succeeds", first.returncode == 0, first.stdout + first.stderr)
+    tables = lab.pi.run(["nft", "list", "tables"]).stdout
+    ctx.check("the firewall table is not loaded while mihomo still runs the config before", "exitwarden" not in tables, tables)
+    ctx.check("traffic keeps flowing through the node", lab.through(L.NODE_A), lab.pi.probe("http", "http://site.test/"))
+    again = lab.exitwarden("apply", "--no-restart")
+    ctx.check("a second apply --no-restart changes nothing about that",
+              again.returncode == 0 and "exitwarden" not in lab.pi.run(["nft", "list", "tables"]).stdout
+              and lab.through(L.NODE_A), again.stdout + again.stderr)
+    second = lab.exitwarden("apply")
+    ctx.check("the next apply restarts mihomo for the waiting config", second.returncode == 0
+              and "mihomo restarted" in second.stdout, second.stdout + second.stderr)
+    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open",
+             lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=60)
+    status = lab.kill_switch()
+    ctx.check("then the firewall is loaded and the watchdog runs",
+              status.get("firewall") == "active" and status.get("watchdog") == "active", status)
+    ctx.check("and traffic flows through the node", lab.through(L.NODE_A), lab.pi.probe("http", "http://site.test/"))
+    settle(lab, kill_switch=False)
 
 
 @scenario

@@ -541,7 +541,9 @@ class Handler(BaseHTTPRequestHandler):
             action = body.get("action", "restart")
             if action not in ("restart", "stop", "start"):
                 return self._err("The action must be restart, stop or start")
-            host.service_action("mihomo", action)
+            done = host.service_action("mihomo", action)
+            if action != "stop" and done.returncode == 0:
+                apply.config_loaded()
             return self._json({"ok": True})
 
         if path == "/api/connections/close":

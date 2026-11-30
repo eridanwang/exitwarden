@@ -71,11 +71,27 @@ def set_ip_forward(on: bool, log=print) -> None:
             host.run(["sysctl", "-w"] + [path[len("/proc/sys/"):] + "=0" for path in switches])
 
 
+def _unloaded_marker() -> str:
+    """Path of the file whose presence says that the config on disk was written without a restart
+    of mihomo, or that the restart failed: mihomo does not run that config."""
+    return paths.MIHOMO_CONFIG + ".unloaded"
+
+
+def config_loaded() -> None:
+    """Record that mihomo has been started with the config on disk."""
+    try:
+        os.remove(_unloaded_marker())
+    except OSError:
+        pass
+
+
 def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
     """Render the config, check it, write it, restart mihomo and confirm that it really runs, and
     only then touch the host's IP forwarding.
     A config that fails the check is not written, and forwarding is left as it is. A config
-    identical to the one on disk is not written again and mihomo is not restarted.
+    identical to the one on disk is not written again, and mihomo is restarted for it only if it
+    does not run that config yet: an earlier apply wrote it with restart=False, or its restart
+    failed.
     _APPLY_LOCK serializes the applies of this process, so that two of them cannot interleave
     their render, write and restart.
     A node or user rule that mihomo rejects is left out and named in the returned message (see
@@ -108,28 +124,32 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
                     "switched on yet. Apply again once mihomo runs.")
 
         settings = store.data["settings"]
-        if text == current:
-            # No restart, but the kernel parameters for gateway mode are still brought in line.
+        can_restart = restart and os.path.exists(paths.MIHOMO_SERVICE)
+        unloaded = os.path.exists(_unloaded_marker())
+        note = ""
+        if text != current:
+            ok, text, skipped, out = validated_render(store)
+            if not ok:
+                # Check failed: the config is not written and forwarding stays as it is, so that
+                # forwarding is never on without the gateway config in effect.
+                _log.warning("The config check failed and nothing was written:\n%s", (out or "")[-500:])
+                return False, f"The config check failed and the existing config was kept:\n{out}"
+            note = skipped_note(skipped)
+            if skipped:
+                _log.warning("mihomo rejected %d item(s), applied without them%s", len(skipped), note)
+        if text == current and not (unloaded and can_restart):
+            # Nothing to write, and nothing on disk that this call may load. The kernel parameters
+            # for gateway mode are still brought in line. The firewall rules are loaded only if
+            # mihomo runs the config on disk, because that config is what gives it their mark.
             _commit_forward()
-            killswitch.sync(settings, log)
-            return True, "The config has not changed, so mihomo was not restarted"
-        ok, text, skipped, out = validated_render(store)
-        if not ok:
-            # Check failed: the config is not written and forwarding stays as it is, so that
-            # forwarding is never on without the gateway config in effect.
-            _log.warning("The config check failed and nothing was written:\n%s", (out or "")[-500:])
-            return False, f"The config check failed and the existing config was kept:\n{out}"
-        note = skipped_note(skipped)
-        if skipped:
-            _log.warning("mihomo rejected %d item(s), applied without them%s", len(skipped), note)
-        if text == current:                  # the config on disk already leaves these items out
-            _commit_forward()
-            killswitch.sync(settings, log)
+            killswitch.sync(settings, log, load_firewall_now=not unloaded)
             return True, "The config has not changed, so mihomo was not restarted" + note
         if not killswitch.firewall_wanted(settings):
             killswitch.remove_firewall(log)  # before the restart: mihomo comes back without its firewall mark
-        mihomo.write_config(text)
-        if restart and os.path.exists(paths.MIHOMO_SERVICE):
+        if text != current:
+            mihomo.write_config(text)
+        host.write_text(_unloaded_marker(), "")   # stays if the restart below fails or is not asked for
+        if can_restart:
             r = host.service_action("mihomo", "restart", log)
             # -t binds no ports: only a real start shows a problem such as a port that is in use
             # (9090, 7890 or 1053).
@@ -141,15 +161,12 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
                 return False, ("The config was written, but mihomo did not start. A common cause "
                                "is that the controller, proxy or DNS port is in use (9090, 7890 "
                                "or 1053, for example). Recent log:\n" + host.journal("mihomo", 12))
+            config_loaded()
             if store.data["nodes"] and not controller.select_exit(settings):
                 _log.warning("Could not confirm the selected exit with the mihomo controller")
         _commit_forward()                    # checks that mihomo runs, so restart=False is safe
-        # Without a restart the running mihomo still has the previous config, which may lack the
-        # mark the firewall rules look for; they are then loaded by a later apply.
-        killswitch.sync(settings, log, load_firewall_now=bool(restart and os.path.exists(paths.MIHOMO_SERVICE)))
-        restarted = restart and os.path.exists(paths.MIHOMO_SERVICE)
-        return True, "Config applied" + (" (mihomo restarted)" if restarted else "") + note
-
+        killswitch.sync(settings, log, load_firewall_now=can_restart)
+        return True, "Config applied" + (" (mihomo restarted)" if can_restart else "") + note
 
 _MAX_REJECTED = 25
 _PROXY_ERROR_RE = re.compile(r"\bproxy (\d+):\s*(.*)")

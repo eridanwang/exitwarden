@@ -71,7 +71,9 @@ def cmd_status(args):
 
 
 def cmd_service(args):
-    host.service_action("mihomo", args.action)
+    done = host.service_action("mihomo", args.action)
+    if args.action != "stop" and done.returncode == 0:
+        apply.config_loaded()
     print(f"Asked systemd to {args.action} mihomo")
 
 

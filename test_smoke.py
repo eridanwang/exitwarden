@@ -1351,6 +1351,15 @@ try:
           os.path.exists(killswitch.rules_file()) and ["/usr/sbin/nft", "-f", killswitch.rules_file()] in _ran)
     with open(paths.KILLSWITCH_SERVICE) as _f:
         check("the firewall unit loads them before the network is up", "Before=network-pre.target" in _f.read())
+    with open(paths.GUARD_SERVICE) as _f:
+        _guard_unit = _f.read()
+    check("the watchdog starts with every start of mihomo and stops and restarts with it",
+          "WantedBy=mihomo.service" in _guard_unit and "PartOf=mihomo.service" in _guard_unit, _guard_unit)
+    del _ran[:]
+    killswitch.sync(_K, log=lambda m: None)
+    check("bringing an unchanged kill switch in line starts the watchdog but does not restart it",
+          ["systemctl", "start", "exitwarden-guard"] in _ran and ["systemctl", "restart", "exitwarden-guard"] not in _ran,
+          str(_ran))
     killswitch.sync(dict(_K, kill_switch_firewall=False), log=lambda m: None)
     check("the firewall layer can be turned off on its own",
           not os.path.exists(paths.KILLSWITCH_SERVICE) and not os.path.exists(killswitch.rules_file())
@@ -1396,6 +1405,35 @@ try:
     _events.clear()
     _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
     check("applying the same state again does not restart mihomo", _okA and "systemctl restart mihomo" not in _events, _msgA)
+    check("nor the watchdog", "systemctl restart exitwarden-guard" not in _events, str(_events))
+    # A config written without a restart is not what mihomo runs: the firewall waits for it.
+    _stK.data["settings"]["mixed_port"] = 7999
+    _events.clear()
+    _okA, _msgA = apply.apply_config(_stK, restart=False, log=lambda m: None)
+    check("apply without a restart writes the config and leaves mihomo and the firewall alone",
+          _okA and "mixed-port: 7999" in _config_on_disk() and "systemctl restart mihomo" not in _events
+          and not any(e.startswith("nft -f") for e in _events), f"{_msgA} {_events}")
+    _events.clear()
+    _okA, _msgA = apply.apply_config(_stK, restart=False, log=lambda m: None)
+    check("applying it again without a restart still loads no firewall rules",
+          _okA and not any(e.startswith("nft -f") for e in _events), str(_events))
+    _events.clear()
+    _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
+    check("the next apply restarts mihomo for the config that is waiting, then loads the firewall",
+          _okA and "mihomo restarted" in _msgA and "systemctl restart mihomo" in _events
+          and _events.index("systemctl restart mihomo") < _events.index("nft -f " + killswitch.rules_file()),
+          f"{_msgA} {_events}")
+    _events.clear()
+    _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
+    check("after that the config counts as loaded", _okA and "systemctl restart mihomo" not in _events, _msgA)
+    host.wait_active = lambda *a, **k: False
+    _stK.data["settings"]["mixed_port"] = 7998
+    _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
+    host.wait_active = lambda *a, **k: True
+    _events.clear()
+    _okB, _msgB = apply.apply_config(_stK, log=lambda m: None)
+    check("when mihomo did not start, the next apply tries the restart again",
+          not _okA and _okB and "systemctl restart mihomo" in _events, f"{_msgA} / {_msgB}")
     _stK.data["settings"]["kill_switch"] = False
     _events.clear()
     _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
@@ -1407,7 +1445,7 @@ try:
 finally:
     host.run, host.wait_active, mihomo.test_config = _run, _orig_wait, _orig_test
     shutil.which = _which
-    for _p in (paths.MIHOMO_BIN, paths.MIHOMO_SERVICE, paths.MIHOMO_CONFIG):
+    for _p in (paths.MIHOMO_BIN, paths.MIHOMO_SERVICE, paths.MIHOMO_CONFIG, paths.MIHOMO_CONFIG + ".unloaded"):
         if os.path.exists(_p):
             os.remove(_p)
 

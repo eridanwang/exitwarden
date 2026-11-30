@@ -11,9 +11,6 @@ from __future__ import annotations
 
 import os
 
-from .log import get_logger
-
-_log = get_logger("paths")
 
 MIHOMO_BIN = "/usr/local/bin/mihomo"
 MIHOMO_DIR = "/etc/mihomo"

@@ -12,9 +12,6 @@ import json
 import urllib.parse
 import urllib.request
 
-from .log import get_logger
-
-_log = get_logger("controller")
 
 
 def _controller_base(settings: dict) -> str:

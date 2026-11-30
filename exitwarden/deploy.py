@@ -157,6 +157,7 @@ def uninstall(purge: bool = False, log=print) -> None:
                     pass
     # Without purge the config.yaml that was backed up when exitwarden took over is put back;
     # otherwise a config the user keeps by hand would still be the generated one afterwards.
+    apply.config_loaded()                 # there is no pending restart to remember any more
     cfg_bak = paths.MIHOMO_CONFIG + ".exitwarden-bak"
     if not purge and os.path.exists(cfg_bak):
         try:
