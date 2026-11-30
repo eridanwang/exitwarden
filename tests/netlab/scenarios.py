@@ -783,6 +783,69 @@ def chained_exit(ctx):
     settle(lab, kill_switch=False)
 
 
+def protocol_links(address: str) -> dict:
+    """Share links for every protocol and transport that a lab node offers, by node name."""
+    tls = f"sni={L.NODE_NAME}&allowInsecure=1"
+    vless = f"vless://{L.NODE_UUID}@{address}"
+    trojan = f"trojan://{L.NODE_PASSWORD}@{address}"
+
+    def vmess(name: str, listener: str, **fields) -> str:
+        return _vmess(ps=name, add=address, port=str(L.PORTS[listener]), id=L.NODE_UUID, **fields)
+
+    return {
+        "vmess tcp": vmess("vmess tcp", "vmess"),
+        "vmess ws": vmess("vmess ws", "vmess-ws", net="ws", path=L.WS_PATH["vmess-ws"]),
+        "vmess httpupgrade": vmess("vmess httpupgrade", "vmess-ws", net="httpupgrade", path=L.WS_PATH["vmess-ws"]),
+        "vmess grpc": vmess("vmess grpc", "vmess-grpc", net="grpc", path=L.GRPC_SERVICE, tls="tls", sni=L.NODE_NAME,
+                            **{"skip-cert-verify": "1"}),
+        "vless tls": f"{vless}:{L.PORTS['vless']}?security=tls&{tls}&type=tcp#vless tls",
+        "vless ws": f"{vless}:{L.PORTS['vless-ws']}?security=tls&{tls}&type=ws&path=%2Fvl#vless ws",
+        "vless httpupgrade": f"{vless}:{L.PORTS['vless-ws']}?security=tls&{tls}&type=httpupgrade&path=%2Fvl"
+                             "#vless httpupgrade",
+        "trojan": f"{trojan}:{L.PORTS['trojan']}?{tls}#trojan",
+        "trojan ws": f"{trojan}:{L.PORTS['trojan-ws']}?type=ws&path=%2Ftj&{tls}#trojan ws",
+        "trojan httpupgrade": f"{trojan}:{L.PORTS['trojan-ws']}?type=httpupgrade&path=%2Ftj&{tls}#trojan httpupgrade",
+        "hysteria2": f"hysteria2://{L.NODE_PASSWORD}@{address}:{L.PORTS['hysteria2']}/?sni={L.NODE_NAME}&insecure=1"
+                     "#hysteria2",
+        "tuic": f"tuic://{L.NODE_UUID}:{L.NODE_PASSWORD}@{address}:{L.PORTS['tuic']}?congestion_control=bbr&alpn=h3"
+                f"&sni={L.NODE_NAME}&allow_insecure=1#tuic",
+    }
+
+
+@scenario
+def protocols(ctx):
+    """A node of every protocol and transport carries TCP and UDP once it is the selected exit."""
+    lab = deployed(ctx)
+    settle(lab, kill_switch=True)
+    links = protocol_links(L.NODE_B)
+    added = lab.panel("POST", "/api/nodes", {"text": "\n".join(links.values())})
+    ids = {n["name"]: n["id"] for n in (added.get("body") or {}).get("added", [])}
+    ctx.check("a node is added for every link", set(ids) == set(links), added)
+    applied = lab.panel("POST", "/api/apply").get("body") or {}
+    ctx.check("mihomo accepts all of them", applied.get("ok") is True and "skipped" not in str(applied.get("message")),
+              applied)
+    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open",
+             lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=60)
+    try:
+        for name in links:
+            chosen = lab.panel("POST", "/api/active", {"id": ids.get(name, "")}).get("body") or {}
+            since = lab.now()
+            tcp = lab.pi.probe("http", "http://site.test/", "--timeout", 6)
+            if tcp.get("peer") != L.NODE_B:                 # the first connection through a node may need a retry
+                tcp = lab.pi.probe("http", "http://site.test/", "--timeout", 6)
+            udp = lab.pi.probe("udp", L.SITE, 9000, "--timeout", 6)
+            ctx.check(f"{name}: selected without a restart, TCP arrives through the node",
+                      chosen.get("live") is True and tcp.get("peer") == L.NODE_B, f"{chosen} {tcp}")
+            ctx.check(f"{name}: UDP arrives through the node", udp.get("peer") == L.NODE_B, udp)
+            direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+            ctx.check(f"{name}: nothing arrives straight from home", not direct, summary(direct))
+    finally:
+        lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
+        for name in ids:
+            lab.panel("DELETE", f"/api/nodes/{ids[name]}")
+    settle(lab, kill_switch=False)
+
+
 @scenario
 def automatic_selection(ctx):
     """With AUTO as the exit, traffic moves to the other node when the one in use dies."""

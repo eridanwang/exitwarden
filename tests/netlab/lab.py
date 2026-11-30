@@ -10,8 +10,8 @@ exitwarden gets installed. `client` is another device on that network. `router` 
 router: it switches the home network, forwards to the internet with source NAT, and answers DNS.
 `inet` is the internet: the sites, the public and the domestic resolvers, an NTP address and the
 Cloudflare Tunnel edge addresses, all served by services.py, which logs every request with the
-address it came from. `node-a` and `node-b` are proxy nodes (mihomo with a Shadowsocks listener),
-`exit` is a plain SOCKS5/HTTP proxy for chained exits.
+address it came from. `node-a` and `node-b` are proxy nodes: mihomo with one listener per protocol
+and transport (see PORTS). `exit` is a plain SOCKS5/HTTP proxy for chained exits.
 
 Seen from the internet, everything that leaves the home network directly comes from HOME, the
 router's public address (or, over IPv6, from an address in HOME6). Traffic that went through a
@@ -44,6 +44,14 @@ DOMESTIC = ("223.5.5.5", "119.29.29.29")    # the resolvers exitwarden uses for 
 EDGE = ("198.41.192.167", "198.41.200.13")  # Cloudflare Tunnel edge addresses
 NODE_A, NODE_B, EXIT = "11.0.1.10", "11.0.1.11", "11.0.3.20"
 NODE_PASSWORD = "lab-secret"
+NODE_UUID = "11111111-2222-3333-4444-555555555555"
+NODE_NAME = "node.test"                     # the name in the certificate each node makes for itself
+# The listeners of a node. The ones with TLS present a self-signed certificate, so a client has to
+# skip certificate verification.
+PORTS = {"ss": 8388, "vmess": 10001, "vmess-ws": 10002, "vless": 10003, "vless-ws": 10004,
+         "trojan": 10005, "trojan-ws": 10006, "hysteria2": 10007, "tuic": 10008, "vmess-grpc": 10010}
+WS_PATH = {"vmess-ws": "/vm", "vless-ws": "/vl", "trojan-ws": "/tj"}
+GRPC_SERVICE = "lab"
 PANEL_PASSWORD = "lab-panel-password"
 PANEL = f"http://{PI}:8088"
 
@@ -219,6 +227,23 @@ class Lab:
 
     def start_node(self, machine: Machine, address: str) -> None:
         """Start (or start again) the proxy node on a machine."""
+        home = os.path.join(machine.dir, "home")
+        os.makedirs(home, exist_ok=True)
+        if not os.path.exists(os.path.join(home, "cert.pem")):
+            # mihomo reads certificates only from below its home directory.
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                            "-nodes", "-keyout", os.path.join(home, "key.pem"), "-out", os.path.join(home, "cert.pem"),
+                            "-days", "2", "-subj", f"/CN={NODE_NAME}",
+                            "-addext", f"subjectAltName=DNS:{NODE_NAME},IP:{address}"],
+                           check=True, capture_output=True)
+        uuid_users = f"    users:\n      - {{username: lab, uuid: {NODE_UUID}, alterId: 0}}\n"
+        vless_users = f"    users:\n      - {{username: lab, uuid: {NODE_UUID}}}\n"
+        trojan_users = f"    users:\n      - {{username: lab, password: {NODE_PASSWORD}}}\n"
+        tls = "    certificate: cert.pem\n    private-key: key.pem\n"
+
+        def listener(name: str, kind: str, body: str) -> str:
+            return f"  - name: {name}\n    type: {kind}\n    listen: 0.0.0.0\n    port: {PORTS[name]}\n{body}"
+
         config = os.path.join(machine.dir, "config.yaml")
         with open(config, "w") as f:
             f.write(f"""mode: rule
@@ -231,19 +256,21 @@ dns:
   nameserver:
     - {RESOLVER}
 listeners:
-  - name: shadowsocks
-    type: shadowsocks
-    listen: 0.0.0.0
-    port: 8388
-    cipher: aes-256-gcm
-    password: {NODE_PASSWORD}
-    udp: true
-rules:
-  - MATCH,DIRECT
-""")
-        self.nodes[machine.name] = machine.spawn(
-            [self.mihomo, "-d", os.path.join(machine.dir, "home"), "-f", config], "mihomo.log")
-        self.wait(lambda: self.inet.probe("tcp", address, 8388, "--connect-only")["ok"],
+""" + listener("ss", "shadowsocks", f"    cipher: aes-256-gcm\n    password: {NODE_PASSWORD}\n    udp: true\n")
+                + listener("vmess", "vmess", uuid_users)
+                + listener("vmess-ws", "vmess", uuid_users + f"    ws-path: {WS_PATH['vmess-ws']}\n")
+                + listener("vmess-grpc", "vmess", uuid_users + f"    grpc-service-name: {GRPC_SERVICE}\n" + tls)
+                + listener("vless", "vless", vless_users + tls)
+                + listener("vless-ws", "vless", vless_users + f"    ws-path: {WS_PATH['vless-ws']}\n" + tls)
+                + listener("trojan", "trojan", trojan_users + tls)
+                + listener("trojan-ws", "trojan", trojan_users + f"    ws-path: {WS_PATH['trojan-ws']}\n" + tls)
+                + listener("hysteria2", "hysteria2", f"    users:\n      lab: {NODE_PASSWORD}\n" + tls)
+                + listener("tuic", "tuic", f"    users:\n      {NODE_UUID}: {NODE_PASSWORD}\n"
+                                           "    congestion-controller: bbr\n    alpn:\n      - h3\n" + tls)
+                + "rules:\n  - MATCH,DIRECT\n")
+        self.nodes[machine.name] = machine.spawn([self.mihomo, "-d", home, "-f", config], "mihomo.log")
+        self.wait(lambda: all(self.inet.probe("tcp", address, PORTS[name], "--connect-only")["ok"]
+                              for name in ("ss", "vmess", "vless-ws", "trojan-ws", "vmess-grpc")),
                   f"the node on {machine.name}", lambda: machine.log("mihomo.log"))
 
     def restore(self) -> None:

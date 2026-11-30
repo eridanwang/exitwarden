@@ -342,9 +342,9 @@ pip install pyyaml           # optional, tests only: enables the cross-checks ag
 inside network namespaces. The lab is a home network with the machine under test, a second device
 and a router, and an internet with sites, resolvers and proxy nodes that writes down where every
 request came from. exitwarden is installed there with `install.sh` and the wizard; the scenarios
-then check routing, the kill switch (a node that stops answering; mihomo stopped, restarting,
-crashed; boot), gateway mode, IPv6, Cloudflare Tunnel coexistence, chained exits, subscriptions,
-uninstalling and the takeover from pi-hy2.
+then check routing, a node of every protocol and transport, the kill switch (a node that stops
+answering; mihomo stopped, restarting, crashed; boot), gateway mode, IPv6, Cloudflare Tunnel
+coexistence, chained exits, subscriptions, uninstalling and the takeover from pi-hy2.
 
 ```bash
 python3 tests/netlab/run.py            # every scenario, about five minutes
