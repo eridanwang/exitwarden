@@ -1,4 +1,4 @@
-"""pihy2 命令行入口： python3 -m pihy2 <命令>
+"""exitwarden 命令行入口： python3 -m exitwarden <命令>
 
   install / wizard   交互式一键部署向导
   web                启动 WebUI 管理面板（--port / --bind）
@@ -45,18 +45,18 @@ def cmd_apply(args):
 
 def cmd_status(args):
     st = manager.service_status("mihomo")
-    web = manager.service_status("pihy2-web")
-    print(f"mihomo   : {st['active']} / 开机自启 {st['enabled']}")
-    print(f"pihy2-web: {web['active']} / 开机自启 {web['enabled']}")
+    web = manager.service_status("exitwarden-web")
+    print(f"mihomo        : {st['active']} / 开机自启 {st['enabled']}")
+    print(f"exitwarden-web: {web['active']} / 开机自启 {web['enabled']}")
     store = Store()
     current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "无")
-    print(f"节点数   : {len(store.data['nodes'])}  当前: {current}")
+    print(f"节点数        : {len(store.data['nodes'])}  当前: {current}")
     ks = manager.kill_switch_status(store.data["settings"])
     if ks["enabled"]:
         print(f"kill switch: gate {ks['gate']}, watchdog {ks['watchdog']}"
               + (f", firewall {ks['firewall']}" if "firewall" in ks else ""))
     if args.ip:
-        print(f"出口 IP  : {manager.current_ip(timeout=6, retries=2)}")  # 限定重试/超时，避免出口失败时阻塞太久
+        print(f"出口 IP       : {manager.current_ip(timeout=6, retries=2)}")  # 限定重试/超时，避免出口失败时阻塞太久
     print("\n最近日志：")
     print(manager.journal("mihomo", 15))
 
@@ -70,7 +70,7 @@ def cmd_config(args):
     store = Store()
     cfg = store.render_config()
     # 默认脱敏节点密码/UUID/混淆密码与 clash 密钥（与 WebUI 的 /api/config 一致），
-    # 避免 `pihy2 config | tee` 等把凭据泄露到日志/滚屏。--with-secrets 显示全部明文。
+    # 避免 `exitwarden config | tee` 等把凭据泄露到日志/滚屏。--with-secrets 显示全部明文。
     if not getattr(args, "with_secrets", False):
         cfg = config_gen.redact_secrets(cfg)
     print(cfg)
@@ -127,7 +127,7 @@ def cmd_restore_defaults(args):
         if not ok:
             sys.exit(1)
     else:
-        print("提示：运行 `pihy2 apply` 或在面板点“应用配置并重启”后生效。")
+        print("提示：运行 `exitwarden apply` 或在面板点“应用配置并重启”后生效。")
 
 
 def cmd_sub(args):
@@ -213,7 +213,7 @@ def _cmd_sub_mutate(args, action):
 
 
 def cmd_version(args):
-    print(f"pihy2 {__version__}")
+    print(f"exitwarden {__version__}")
 
 
 def cmd_logs(args):
@@ -260,14 +260,15 @@ def cmd_guard(args):
 
 def cmd_update(args):
     code = args.code or args.code_only
-    ok, msg = manager.update_pihy2(mihomo=not args.code_only, code=code)
+    ok, msg = manager.update_exitwarden(mihomo=not args.code_only, code=code)
     print(msg)
     if not ok:
         sys.exit(1)
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="pihy2", description="树莓派 hy2 全局代理一键部署与管理")
+    p = argparse.ArgumentParser(prog="exitwarden",
+                                description="Deploy and manage a mihomo transparent proxy gateway")
     sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("install", help="交互式一键部署向导").set_defaults(func=cmd_install)
@@ -326,7 +327,7 @@ def build_parser():
 
     sub.add_parser("version", help="版本").set_defaults(func=cmd_version)
 
-    lg = sub.add_parser("logs", help="查看 pihy2 系统日志（异常/错误追溯）")
+    lg = sub.add_parser("logs", help="查看 exitwarden 系统日志（异常/错误追溯）")
     lg.add_argument("-n", type=int, default=200, help="显示尾部行数（默认 200，0=全部）")
     lg.add_argument("--grep", default="", help="关键字过滤（大小写不敏感）")
     lg.add_argument("--level", default="", help="级别过滤（DEBUG/INFO/WARNING/ERROR/CRITICAL）")
@@ -340,11 +341,11 @@ def build_parser():
     rs.set_defaults(func=cmd_restore)
 
     up = sub.add_parser("update", help="更新（默认刷新 mihomo 二进制；--code 同时更新代码）")
-    up.add_argument("--code", action="store_true", help="同时更新 pihy2 代码（仅 /opt/pihy2 为 git 仓库时）")
+    up.add_argument("--code", action="store_true", help="同时更新 exitwarden 代码（仅 /opt/exitwarden 为 git 仓库时）")
     up.add_argument("--code-only", action="store_true", help="只更新代码，不刷新 mihomo")
     up.set_defaults(func=cmd_update)
 
-    gd = sub.add_parser("guard", help="kill switch watchdog (run by the pihy2-guard service)")
+    gd = sub.add_parser("guard", help="kill switch watchdog (run by the exitwarden-guard service)")
     gd.add_argument("--once", action="store_true",
                     help="check the exit node once, move the gate if needed, and print the result")
     gd.set_defaults(func=cmd_guard)
@@ -352,9 +353,9 @@ def build_parser():
 
 
 def main(argv=None):
-    # 任何子命令入口先铺日志基座：异常/失败全部进 /var/log/pihy2/pihy2.log（+stderr->journald），
-    # PIHY2_LOG_LEVEL=debug 可开详细。CLI 各命令里 manager 等的 get_logger 调用由此生效。
-    setup_logging(os.environ.get("PIHY2_LOG_LEVEL", "INFO"))
+    # 任何子命令入口先铺日志基座：异常/失败全部进 /var/log/exitwarden/exitwarden.log（+stderr->journald），
+    # EXITWARDEN_LOG_LEVEL=debug 可开详细。CLI 各命令里 manager 等的 get_logger 调用由此生效。
+    setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

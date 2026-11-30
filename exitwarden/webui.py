@@ -37,7 +37,7 @@ _login_fails: dict[str, list] = {}      # ip -> [失败次数, 最近失败时�
 
 def _valid_listen_port(v):
     """监听端口校验：返回 1..65535 的 int，否则 None。
-    防止把 0/越界/非数字写进 state.json，导致下次 pihy2-web 重启 bind 崩溃、面板永久失联。"""
+    防止把 0/越界/非数字写进 state.json，导致下次 exitwarden-web 重启 bind 崩溃、面板永久失联。"""
     try:
         p = int(v)
     except (TypeError, ValueError):
@@ -104,7 +104,7 @@ _MIME = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "pihy2"
+    server_version = "exitwarden"
     # 单连接读写超时：ThreadingHTTPServer 每个连接占一个线程且不设上限，无超时则一个只连不发的
     # 客户端（slowloris/半开连接）会把线程永久占住、最终耗尽内存/线程。设 30s 让空闲连接被丢弃。
     timeout = 30
@@ -229,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             # SEC-4：无 Origin/Referer 的请求要求自定义头 X-Requested-With——浏览器跨站无法在不触发预检的
             # 情况下携带它，作为 token/host 校验之外的纵深防御（面板自身 fetch 都会带上，不误伤 *.local）。
-            if self.headers.get("X-Requested-With", "") != "pihy2":
+            if self.headers.get("X-Requested-With", "") != "exitwarden":
                 self._err("拒绝：缺少 X-Requested-With（疑似跨站请求）", 403)
                 return False
         if not store.data["webui"].get("password"):
@@ -251,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         而不是裸 500（前端拿不到 error 字段）。锁用 with 管理，异常时已正常释放，无死锁风险（ROBUST-2）。
 
         每个请求绑定一个追溯 ID（reqid）：异常时完整堆栈带 ID 写进日志，并把 ID 回传前端——
-        用户报错时 `grep <ID> /var/log/pihy2/pihy2.log` 即可定位，兑现“任何异常可追溯”。"""
+        用户报错时 `grep <ID> /var/log/exitwarden/exitwarden.log` 即可定位，兑现“任何异常可追溯”。"""
         bind_request_id()
         try:
             return fn(*a)
@@ -341,7 +341,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "ok": True,
                 "mihomo": mihomo_st,
-                "webui": manager.service_status("pihy2-web"),
+                "webui": manager.service_status("exitwarden-web"),
                 "ip": ip,
                 "installed": installed,
                 # 把 DNS/VPN 冲突告警带回面板：定时器静默 apply 时检测到的冲突也能被看到（CONFLICT-5）
@@ -394,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     continue
             return self._json({"ok": True, "links": links})
-        if path == "/api/syslogs":   # pihy2 自身系统日志（异常/错误追溯，区别于 /api/logs 的 mihomo journal）
+        if path == "/api/syslogs":   # exitwarden 自身系统日志（异常/错误追溯，区别于 /api/logs 的 mihomo journal）
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
                 n = int((qs.get("n") or ["200"])[0])
@@ -770,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(port: int | None = None, bind: str | None = None):
-    setup_logging(os.environ.get("PIHY2_LOG_LEVEL", "INFO"))   # 面板进程：异常全程入日志文件
+    setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))   # 面板进程：异常全程入日志文件
     store = Store()
     port = port or store.data["webui"]["port"]
     bind = bind or store.data["webui"].get("bind", "0.0.0.0")
@@ -785,9 +785,9 @@ def serve(port: int | None = None, bind: str | None = None):
         family = socket.AF_INET6 if ipaddress.ip_address(bind).version == 6 else socket.AF_INET
     except ValueError:
         family = socket.AF_INET                  # 'localhost' 等主机名 -> 走 IPv4
-    server_cls = type("_PiHy2Server", (ThreadingHTTPServer,), {"address_family": family})
+    server_cls = type("_Server", (ThreadingHTTPServer,), {"address_family": family})
     httpd = server_cls((bind, port), Handler)
-    print(f"pihy2 WebUI 运行于 http://{bind}:{port}（静态目录 {WEB_DIR}）")
+    print(f"exitwarden WebUI 运行于 http://{bind}:{port}（静态目录 {WEB_DIR}）")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

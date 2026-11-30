@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pihy2 回归自检：协议解析 / 配置生成 / 脱敏 / YAML / 状态迁移。
+"""exitwarden 回归自检：协议解析 / 配置生成 / 脱敏 / YAML / 状态迁移。
 
 零运行时依赖；装有 PyYAML 时额外与其交叉校验生成与解析结果（没有则自动跳过那部分）。
 直接运行： python3 test_smoke.py  —— 任一断言失败即以非零退出码结束，便于 CI 捕获。
@@ -21,14 +21,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # temporary files live there; every fixed system path of the manager module points into it; and
 # commands that manage the host are answered with "not available". Running the suite, as any
 # user including root, leaves the machine exactly as it was.
-_ROOT = tempfile.mkdtemp(prefix="pihy2-test-")
+_ROOT = tempfile.mkdtemp(prefix="exitwarden-test-")
 atexit.register(shutil.rmtree, _ROOT, True)
 for _d in ("state", "log", "tmp", "mihomo", "systemd", "opt", "misc"):
     os.mkdir(os.path.join(_ROOT, _d))
 _TMP = os.path.join(_ROOT, "tmp")
 os.chmod(_TMP, 0o1777)                  # like /tmp, so a mode change by the code under test shows
-os.environ["PIHY2_DIR"] = os.path.join(_ROOT, "state")
-os.environ["PIHY2_LOG_DIR"] = os.path.join(_ROOT, "log")
+os.environ["EXITWARDEN_DIR"] = os.path.join(_ROOT, "state")
+os.environ["EXITWARDEN_LOG_DIR"] = os.path.join(_ROOT, "log")
 tempfile.tempdir = _TMP
 _serial = itertools.count()
 
@@ -38,21 +38,22 @@ def _tmp(suffix=""):
     return os.path.join(_TMP, f"f{next(_serial)}{suffix}")
 
 
-from pihy2 import parser, config_gen, yaml_lite, store  # noqa: E402
-from pihy2 import manager as _host  # noqa: E402
+from exitwarden import parser, config_gen, yaml_lite, store  # noqa: E402
+from exitwarden import manager as _host  # noqa: E402
 
 _host.MIHOMO_BIN = os.path.join(_ROOT, "misc", "mihomo")           # stays absent: mihomo "not installed"
 _host.MIHOMO_DIR = os.path.join(_ROOT, "mihomo")
 _host.MIHOMO_CONFIG = os.path.join(_host.MIHOMO_DIR, "config.yaml")
 _host.MIHOMO_SERVICE = os.path.join(_ROOT, "systemd", "mihomo.service")
-_host.WEBUI_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-web.service")
-_host.SUB_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-sub-update.service")
-_host.SUB_TIMER = os.path.join(_ROOT, "systemd", "pihy2-sub-update.timer")
-_host.GUARD_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-guard.service")
-_host.KILLSWITCH_SERVICE = os.path.join(_ROOT, "systemd", "pihy2-killswitch.service")
-_host.INSTALL_DIR = os.path.join(_ROOT, "opt", "pihy2")
-_host.TUN_MODULE_CONF = os.path.join(_ROOT, "misc", "pihy2-tun.conf")
-_host.SYSCTL_FILE = os.path.join(_ROOT, "misc", "99-pihy2.conf")
+_host.WEBUI_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-web.service")
+_host.SUB_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-sub-update.service")
+_host.SUB_TIMER = os.path.join(_ROOT, "systemd", "exitwarden-sub-update.timer")
+_host.GUARD_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-guard.service")
+_host.KILLSWITCH_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-killswitch.service")
+_host.INSTALL_DIR = os.path.join(_ROOT, "opt", "exitwarden")
+_host.CLI_WRAPPER = os.path.join(_ROOT, "misc", "exitwarden")
+_host.TUN_MODULE_CONF = os.path.join(_ROOT, "misc", "exitwarden-tun.conf")
+_host.SYSCTL_FILE = os.path.join(_ROOT, "misc", "99-exitwarden.conf")
 _HOST_COMMANDS = {"systemctl", "journalctl", "ip", "sysctl", "modprobe", "git", "nft", "systemd-run"}
 _HOST_CALLS = []                         # every host command the code under test asked for
 _real_run = _host.run
@@ -260,7 +261,7 @@ if PYYAML:
 
 # 6. 向导镜像选填：归一 / 校验 / 架构门控（桩掉真实 DNS 与 input，不打网络）
 section("wizard mirror prompt")
-from pihy2 import wizard, manager as _mgr  # noqa: E402
+from exitwarden import wizard, manager as _mgr  # noqa: E402
 
 _orig_resolve, _orig_ask = _mgr._resolve_public, wizard.ask
 
@@ -306,7 +307,7 @@ finally:
 
 # 7. 维护功能：恢复默认设置 / 卸载命令构造 / 运行期自检（FEAT-2/3/4）
 section("maintenance features")
-from pihy2 import manager as _mgr2  # noqa: E402
+from exitwarden import manager as _mgr2  # noqa: E402
 
 # restore_default_settings：重置设置但保留 secret 与节点/规则；结果与 DEFAULT_SETTINGS 一致（除 secret）
 _sp = _tmp()
@@ -332,9 +333,9 @@ _sst.data["settings"]["dns_china"].append("8.8.4.4")
 check("restore does not alias DEFAULT_SETTINGS lists",
       "8.8.4.4" not in config_gen.DEFAULT_SETTINGS["dns_china"])
 
-# 卸载子进程命令构造：末位带/不带 --purge，且始终含 `-m pihy2 uninstall`
+# 卸载子进程命令构造：末位带/不带 --purge，且始终含 `-m exitwarden uninstall`
 _argv = _mgr2._uninstall_argv(False)
-check("uninstall argv has module entry", _argv[1:4] == ["-m", "pihy2", "uninstall"])
+check("uninstall argv has module entry", _argv[1:4] == ["-m", "exitwarden", "uninstall"])
 check("uninstall argv no purge by default", "--purge" not in _argv)
 check("uninstall argv purge appends flag", _mgr2._uninstall_argv(True)[-1] == "--purge")
 
@@ -358,7 +359,7 @@ check("self_test covers core checks",
 # 8. v1.1 加固与可观测性：DNS 显式 ipv6 / respect-rules / redact username /
 #    日志(scrub+read_logs) / 去重顺序无关 / 订阅 last_error
 section("v1.1 hardening & observability")
-from pihy2 import log as _logmod  # noqa: E402
+from exitwarden import log as _logmod  # noqa: E402
 
 # DNS 段显式 ipv6 跟随顶层；respect-rules 默认关、开启才下发
 _d = config_gen.build_config(
@@ -475,9 +476,9 @@ _okbad, _ = _mgr2.restore_state(["not", "a", "dict"], _sp4)
 check("restore rejects non-dict backup", not _okbad)
 os.remove(_sp4)
 # 更新：no-op 返回 ok；非 git 安装目录被识别（不触发真实 git/下载）
-_oku, _msgu = _mgr2.update_pihy2(mihomo=False, code=False)
+_oku, _msgu = _mgr2.update_exitwarden(mihomo=False, code=False)
 check("update no-op ok", _oku and "更新完成" in _msgu)
-_okc, _msgc = _mgr2.update_pihy2(mihomo=False, code=True)
+_okc, _msgc = _mgr2.update_exitwarden(mihomo=False, code=True)
 check("update detects non-git dir", _okc and "git" in _msgc)
 # 告警：无 webhook / 内网 webhook / 非 http(s) webhook 都不抛（SSRF 在发送期拦）
 _mgr2.notify({}, "t", "m")
@@ -496,13 +497,13 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import pihy2.store as _sm
-import pihy2.webui as _w
+import exitwarden.store as _sm
+import exitwarden.webui as _w
 _RealStore = _sm.Store
 
 
 def _req(method, path, port, headers=None, body=None):
-    h = {"X-Requested-With": "pihy2"}
+    h = {"X-Requested-With": "exitwarden"}
     if headers:
         h.update(headers)
     data, url = None, f"http://127.0.0.1:{port}{path}"
@@ -605,7 +606,7 @@ check("malicious sub id reissued (A5)",
 # 13. UDP 防泄漏兜底（UDPLEAK-1）：存在 UDP-incapable 出口（链式 http/socks5、disable_proxy_udp、
 #     节点级 udp:false）时，必须在 MATCH 前生成 NETWORK,udp 兜底，否则 UDP 漏到 DIRECT 泄露真实 IP
 section("UDP leak guard (NETWORK,udp fallback)")
-from pihy2 import config_gen as _cg  # noqa: E402
+from exitwarden import config_gen as _cg  # noqa: E402
 _S3 = dict(_cg.DEFAULT_SETTINGS, secret="x")
 
 check("http chain exit incapable", _cg.proxy_udp_incapable({"type": "http", "dialer-proxy": "f"}))
@@ -700,7 +701,7 @@ check("rule_to_mihomo resolves node target",
       _cg.rule_to_mihomo({"value": "a.com", "type": "domain-suffix", "node": "f1"}, {"f1": "节点A"}, {"节点A"}) == "DOMAIN-SUFFIX,a.com,节点A")
 
 # store.set_rules：node 仅接受非空字符串 id，脏值剥掉（渲染时回落 policy，安全）
-from pihy2 import store as _stm2  # noqa: E402
+from exitwarden import store as _stm2  # noqa: E402
 _spR = _tmp()
 _stR = _stm2.Store(_spR)
 _stR.set_rules([
@@ -1183,7 +1184,7 @@ finally:
 
 # 24. Kill switch: rendered config, firewall rules, watchdog, system parts
 section("kill switch")
-from pihy2 import guard as _guard  # noqa: E402
+from exitwarden import guard as _guard  # noqa: E402
 
 _K = dict(config_gen.DEFAULT_SETTINGS, secret="x", kill_switch=True)
 _GATE = "MATCH,%s" % config_gen.KILL_SWITCH_GROUP
@@ -1213,7 +1214,7 @@ if PYYAML:
 
 _nft = _host.killswitch_ruleset()
 check("firewall rules replace their own table",
-      _nft.count("table inet pihy2_guard") == 3 and "delete table inet pihy2_guard" in _nft)
+      _nft.count("table inet exitwarden") == 3 and "delete table inet exitwarden" in _nft)
 check("firewall: tunnel, mihomo's mark, replies and NTP, then reject",
       [ln.strip() for ln in _nft.split("chain wan {")[1].split("}")[0].strip().splitlines()]
       == ['oifname "Meta" accept', "meta mark 0x00007068 accept", "ct direction reply accept",
@@ -1289,7 +1290,7 @@ try:
     _host.sync_kill_switch(_K, log=lambda m: None)
     with open(_host.GUARD_SERVICE) as _f:
         check("the watchdog unit is written and started",
-              "-m pihy2 guard" in _f.read() and ["systemctl", "restart", "pihy2-guard"] in _ran)
+              "-m exitwarden guard" in _f.read() and ["systemctl", "restart", "exitwarden-guard"] in _ran)
     check("the firewall rules are written and loaded",
           os.path.exists(_host.killswitch_rules_file()) and ["/usr/sbin/nft", "-f", _host.killswitch_rules_file()] in _ran)
     with open(_host.KILLSWITCH_SERVICE) as _f:
@@ -1308,7 +1309,7 @@ _stK = store.Store(_tmp())
 for _nd in _two:
     _stK.add_node(dict(_nd))
 _stK.data["settings"]["kill_switch"] = True
-for _p, _t in ((_host.MIHOMO_BIN, ""), (_host.MIHOMO_SERVICE, "Description=mihomo (pihy2)\n")):
+for _p, _t in ((_host.MIHOMO_BIN, ""), (_host.MIHOMO_SERVICE, "Description=mihomo (exitwarden)\n")):
     with open(_p, "w") as _f:
         _f.write(_t)
 _events = []
@@ -1334,7 +1335,7 @@ try:
           _okA and _GATE in _config_on_disk() and "routing-mark: %d" % config_gen.GUARD_MARK in _config_on_disk(), _msgA)
     _restart = _events.index("systemctl restart mihomo")
     check("the watchdog starts and the firewall loads after mihomo has restarted",
-          _restart < _events.index("systemctl restart pihy2-guard")
+          _restart < _events.index("systemctl restart exitwarden-guard")
           and _restart < _events.index("nft -f " + _host.killswitch_rules_file()), str(_events))
     _events.clear()
     _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
@@ -1343,7 +1344,7 @@ try:
     _events.clear()
     _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
     check("switching off removes the firewall table before mihomo restarts",
-          _okA and _events.index("nft delete table inet pihy2_guard") < _events.index("systemctl restart mihomo"), str(_events))
+          _okA and _events.index("nft delete table inet exitwarden") < _events.index("systemctl restart mihomo"), str(_events))
     check("switching off removes the units and the gate",
           not os.path.exists(_host.GUARD_SERVICE) and not os.path.exists(_host.KILLSWITCH_SERVICE)
           and _GATE not in _config_on_disk())
@@ -1357,10 +1358,10 @@ finally:
 # 25. Release metadata, and the run's own footprint
 section("release metadata")
 import re as _re  # noqa: E402
-import pihy2 as _pkg  # noqa: E402
+import exitwarden as _pkg  # noqa: E402
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md"), encoding="utf-8") as _f:
-    _top = _re.search(r"^### v(\d+(?:\.\d+)+)", _f.read(), _re.M)
+    _top = _re.search(r"^### (\d+(?:\.\d+)+)$", _f.read(), _re.M)
 check("the version matches the newest changelog entry",
       bool(_top) and _top.group(1) == _pkg.__version__, f"{_pkg.__version__} vs {_top.group(1) if _top else None}")
 check("the shared temporary directory kept its mode through the whole run",

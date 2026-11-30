@@ -1,15 +1,15 @@
 """结构化日志：让任何异常/错误都可追溯（零依赖，标准库 logging）。
 
 设计要点：
-  * RotatingFileHandler 落 /var/log/pihy2/pihy2.log（约 6MB 上限），同时 stderr -> journald。
+  * RotatingFileHandler 落 /var/log/exitwarden/exitwarden.log（约 6MB 上限），同时 stderr -> journald。
   * 目录/文件收紧到仅 root；**无法写文件时（非 root / CI / 只读环境）退化为仅 stderr**，
     绝不因日志初始化失败让程序起不来（与 store.state_lock 拿不到锁退化为无锁同口径）。
   * 请求级追溯 ID（contextvar）：webui 每个请求绑定一个 8 位 hex，异常带 ID 入日志并回传前端，
-    用户报错时 `grep <ID> /var/log/pihy2/pihy2.log` 即可定位完整堆栈——这是“任何异常可追溯”的关键。
+    用户报错时 `grep <ID> /var/log/exitwarden/exitwarden.log` 即可定位完整堆栈——这是“任何异常可追溯”的关键。
   * 落盘前 scrub 已知密钥字段（password/uuid/secret/token/authorization）——日志是新泄露面，
     不让明文凭据进文件。（ponytail: 正则 scrub 是尽力而为，根本纪律是日志里只记节点名/id、
     不记节点字典明文；此正则覆盖凭据类键=值/键: 值的常见写法，升级路径是按字段名白名单显式打印。）
-  * 库态静默：模块导入即给 "pihy2" logger 挂 NullHandler 且 propagate=False，
+  * 库态静默：模块导入即给 "exitwarden" logger 挂 NullHandler 且 propagate=False，
     未调用 setup_logging 时（如 test_smoke 导入）不向 stderr 喷任何东西。
 """
 
@@ -22,14 +22,14 @@ import re
 import secrets
 from logging.handlers import RotatingFileHandler
 
-DEFAULT_LOG_DIR = os.environ.get("PIHY2_LOG_DIR", "/var/log/pihy2")
-DEFAULT_LOG_FILE = os.path.join(DEFAULT_LOG_DIR, "pihy2.log")
+DEFAULT_LOG_DIR = os.environ.get("EXITWARDEN_LOG_DIR", "/var/log/exitwarden")
+DEFAULT_LOG_FILE = os.path.join(DEFAULT_LOG_DIR, "exitwarden.log")
 
 # 请求级追溯 ID：默认 "-"（非请求上下文，如订阅定时器、CLI）。webui 在 _safe 里 bind 新值。
-_reqid: contextvars.ContextVar[str] = contextvars.ContextVar("pihy2_reqid", default="-")
+_reqid: contextvars.ContextVar[str] = contextvars.ContextVar("exitwarden_reqid", default="-")
 
 # 库态静默：未 setup_logging 时一切吞掉、不向 stderr 输出（避免污染 test_smoke 等）。
-_logger = logging.getLogger("pihy2")
+_logger = logging.getLogger("exitwarden")
 _logger.addHandler(logging.NullHandler())
 _logger.propagate = False
 
@@ -42,7 +42,7 @@ _logger.propagate = False
 #   5) 空格分隔的引号裸值：password 'xxx'（不碰无引号自然语言，避免误伤）。
 # （ponytail: 自由文本完美脱敏难；此处覆盖凭据类常见写法，根本纪律是日志只记节点名/id、不记节点字典明文。
 #  另：RotatingFileHandler 无跨进程锁，webui/订阅定时器/CLI 多进程并发写同一文件偶发丢条——
-#  systemd journal（stderr）才是权威可追溯来源，pihy2.log 为 best-effort。A6）
+#  systemd journal（stderr）才是权威可追溯来源，exitwarden.log 为 best-effort。A6）
 _SECRET_KEYS = ("password|obfs[-_]?password|uuid|secret|token|"
                 "access_token|api_token|auth_token|csrf_token|refresh_token|id_token|"
                 "api_key|secret_key|private_key|access_key")
@@ -95,14 +95,14 @@ def current_log_file() -> str | None:
 
 
 def setup_logging(level: str = "INFO", file_path: str | None = None) -> logging.Logger:
-    """配置 "pihy2" logger（幂等）。file_path 默认 DEFAULT_LOG_FILE；不可写时退化仅 stderr。"""
+    """配置 "exitwarden" logger（幂等）。file_path 默认 DEFAULT_LOG_FILE；不可写时退化仅 stderr。"""
     global _CONFIGURED, _log_file
     if _CONFIGURED:
         return _logger
     _CONFIGURED = True
     _logger.setLevel(getattr(logging, str(level).upper(), logging.INFO))
     fmt = _ScrubFormatter(
-        "%(asctime)s %(levelname)s [pihy2] [%(reqid)s] %(name)s: %(message)s",
+        "%(asctime)s %(levelname)s [exitwarden] [%(reqid)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     rid = _ReqIdFilter()
@@ -131,7 +131,7 @@ def setup_logging(level: str = "INFO", file_path: str | None = None) -> logging.
 
 
 def get_logger(name: str = "") -> logging.Logger:
-    return logging.getLogger("pihy2" + (f".{name}" if name else ""))
+    return logging.getLogger("exitwarden" + (f".{name}" if name else ""))
 
 
 def new_request_id() -> str:
@@ -150,7 +150,7 @@ def get_request_id() -> str:
 
 
 def read_logs(lines: int = 200, level: str = "", grep: str = "") -> list:
-    """读取并过滤日志文件尾部，供 `pihy2 logs` 与 /api/logs 复用。
+    """读取并过滤日志文件尾部，供 `exitwarden logs` 与 /api/logs 复用。
 
     level/grep 都是对“格式化后整行”做子串过滤（level 匹配形如 " WARNING "，grep 大小写不敏感）。
     文件不存在/不可读时返回一条提示行，绝不抛——日志查看本身不该再制造异常。"""

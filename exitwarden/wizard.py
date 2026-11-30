@@ -116,7 +116,7 @@ _ST_SYM = {"ok": (C_OK, "✓"), "warn": (C_WARN, "!"), "fail": (C_ERR, "✗"), "
 
 
 def _print_selftest(store):
-    """运行期自检并彩色打印（与 `pihy2 selftest` 同源 manager.self_test）。"""
+    """运行期自检并彩色打印（与 `exitwarden selftest` 同源 manager.self_test）。"""
     res = manager.self_test(store)
     _p("")
     for c in res["checks"]:
@@ -132,9 +132,9 @@ def _print_selftest(store):
 
 def _print_status(store):
     st = manager.service_status("mihomo")
-    web = manager.service_status("pihy2-web")
+    web = manager.service_status("exitwarden-web")
     _p(f"\n  mihomo   ：{st['active']} / 开机自启 {st['enabled']}")
-    _p(f"  pihy2-web：{web['active']} / 开机自启 {web['enabled']}")
+    _p(f"  exitwarden-web：{web['active']} / 开机自启 {web['enabled']}")
     current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "无")
     _p(f"  节点数   ：{len(store.data['nodes'])}  当前出口：{current}")
     w = store.data["webui"]
@@ -160,9 +160,9 @@ def _do_restore_defaults(store):
 def _do_uninstall() -> bool:
     """交互式卸载；返回 True=已卸载，False=用户取消。"""
     _p(f"{C_WARN}  卸载会停止并移除 mihomo 与面板服务、撤销开机自启与网关转发持久化。{C_END}")
-    purge = ask_yn("同时删除二进制、配置与 /etc/pihy2 状态（--purge，不可恢复）？", False)
+    purge = ask_yn("同时删除二进制、配置与 /etc/exitwarden 状态（--purge，不可恢复）？", False)
     prompt = ("确认卸载？（含 purge：节点/订阅/设置全部删除且不可恢复）" if purge
-              else "确认卸载？（保留 /etc/pihy2 状态，可重装恢复）")
+              else "确认卸载？（保留 /etc/exitwarden 状态，可重装恢复）")
     if not ask_yn(prompt, False):
         _p("  已取消卸载。")
         return False
@@ -175,13 +175,13 @@ def _manage_existing(store) -> bool:
     """已部署时的管理菜单。返回 True=继续走部署向导（添加/改节点与设置）；
     返回 False=用户选择退出或已执行完终态动作（卸载），调用方据此直接结束。"""
     while True:
-        title("检测到 pihy2 已部署 · 选择要做什么")
+        title("检测到 exitwarden 已部署 · 选择要做什么")
         _p(f"  已有节点 {len(store.data['nodes'])} 个，面板端口 {store.data['webui']['port']}。")
         _p("  1) 继续部署向导（添加节点 / 修改带宽·路由·网关·面板等设置）")
         _p("  2) 运行自检（检查安装/服务/配置/出口是否正常）")
         _p("  3) 查看运行状态与面板地址")
         _p("  4) 恢复默认设置（不动节点/订阅/规则/面板密码）")
-        _p(f"  5) {C_ERR}卸载 pihy2{C_END}")
+        _p(f"  5) {C_ERR}卸载 exitwarden{C_END}")
         _p("  0) 退出（不改动任何东西）")
         choice = _ask_choice("输入序号", 5)
         if choice == 1:
@@ -201,19 +201,19 @@ def _manage_existing(store) -> bool:
 
 
 def run_wizard():
-    setup_logging(os.environ.get("PIHY2_LOG_LEVEL", "INFO"))   # 向导进程：异常全程入日志文件
+    setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))   # 向导进程：异常全程入日志文件
     try:
         _run_wizard()
     except (EOFError, KeyboardInterrupt):
-        _p(f"\n{C_WARN}已取消（输入结束）。可随时重跑：sudo pihy2 install{C_END}")
+        _p(f"\n{C_WARN}已取消（输入结束）。可随时重跑：sudo exitwarden install{C_END}")
         sys.exit(130)
 
 
 def _run_wizard():
-    title("树莓派 hy2 全局代理 · 一键部署向导")
+    title("exitwarden · deployment wizard")
 
     if not manager.is_root():
-        _p(f"{C_ERR}请用 root 运行：sudo python3 -m pihy2 install{C_END}")
+        _p(f"{C_ERR}请用 root 运行：sudo python3 -m exitwarden install{C_END}")
         sys.exit(1)
 
     store = Store()
@@ -298,7 +298,7 @@ def _run_wizard():
     title("第 4 步 / WebUI 管理面板")
     port = ask("WebUI 端口", str(store.data["webui"]["port"]))
     pnum = int(port) if port.isdigit() else 0
-    if not 1 <= pnum <= 65535:               # 越界（如 0 / 99999）会让 pihy2-web 启动崩溃，回落默认
+    if not 1 <= pnum <= 65535:               # 越界（如 0 / 99999）会让 exitwarden-web 启动崩溃，回落默认
         if port:
             _p(f"{C_WARN}  端口 {port} 非法（需 1..65535），改用 8088。{C_END}")
         pnum = 8088
@@ -371,7 +371,7 @@ def _run_wizard():
                     mirror = _ask_mirror(mirror)
                     store.data["settings"]["github_mirror"] = mirror
                     continue
-                _p("  也可手动下载二进制放到 /usr/local/bin/mihomo 后重跑：python3 -m pihy2 install")
+                _p("  也可手动下载二进制放到 /usr/local/bin/mihomo 后重跑：python3 -m exitwarden install")
                 sys.exit(1)
     with state_lock():                           # 持久化最终镜像选择（WebUI 设置页也读它做后续下载）
         store.save()
@@ -387,7 +387,7 @@ def _run_wizard():
     manager.install_services_with_timer(
         hours=store.data.get("sub_interval_hours", 12), log=lambda m: _p("  " + m))
     manager.enable_start("mihomo", log=lambda m: _p("  " + m))
-    manager.enable_start("pihy2-web", log=lambda m: _p("  " + m))
+    manager.enable_start("exitwarden-web", log=lambda m: _p("  " + m))
     # mihomo 此时已启动：网关模式下再 apply 一次，让 IP 转发等系统副作用真正生效——首次 apply 在
     # mihomo 启动之前，按安全策略（BUG-9）当时不会开启转发，需在确认运行后补提交。
     if store.data["settings"].get("gateway_mode"):
@@ -409,13 +409,13 @@ def _run_wizard():
         ip = manager.current_ip(retries=4)
         _p(f"  当前出口 IP：{C_OK}{ip}{C_END}")
         _p(f"  {C_DIM}若该 IP 是你节点所在地区，说明整机已走代理。{C_END}")
-    web_st = manager.service_status("pihy2-web")
+    web_st = manager.service_status("exitwarden-web")
     if web_st["active"] != "active":
-        _p(f"{C_WARN}  面板服务未运行：journalctl -u pihy2-web -n 30{C_END}")
+        _p(f"{C_WARN}  面板服务未运行：journalctl -u exitwarden-web -n 30{C_END}")
 
     title("完成 🎉")
     webui = store.data["webui"]
     _p(f"WebUI 管理面板：{C_OK}http://<树莓派IP>:{webui['port']}{C_END}")
     if generated_pw:
         _p(f"访问密码：{C_OK}{generated_pw}{C_END}")
-    _p(f"{C_DIM}常用：python3 -m pihy2 status | apply | restart | uninstall{C_END}")
+    _p(f"{C_DIM}常用：python3 -m exitwarden status | apply | restart | uninstall{C_END}")

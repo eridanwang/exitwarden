@@ -27,7 +27,7 @@ from .log import get_logger
 
 _log = get_logger("store")
 
-STATE_DIR = os.environ.get("PIHY2_DIR", "/etc/pihy2")
+STATE_DIR = os.environ.get("EXITWARDEN_DIR", "/etc/exitwarden")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LOCK_FILE = STATE_FILE + ".lock"
 
@@ -299,7 +299,7 @@ class Store:
             if not nid or not isinstance(nid, str) or nid in seen_ids or not _SAFE_ID_RE.fullmatch(nid):
                 n["id"] = _issue_id(base, "_seq", "n")
             seen_ids.add(n["id"])
-        # 订阅：补全缺失字段（旧版/手工编辑的 state 缺 name/url/count/updated 会让 `pihy2 sub list` KeyError）、
+        # 订阅：补全缺失字段（旧版/手工编辑的 state 缺 name/url/count/updated 会让 `exitwarden sub list` KeyError）、
         # 并对缺/重复 id 重发，确保 get/delete 按 id 唯一匹配
         seen_sids: set = set()
         for s in base["subscriptions"]:

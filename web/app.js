@@ -1,7 +1,7 @@
 'use strict';
 
 // ----------------------------------------------------------------- 基础
-let TOKEN = localStorage.getItem('pihy2_token') || '';
+let TOKEN = localStorage.getItem('exitwarden_token') || '';
 let STATE = { nodes: [], rules: [], settings: {}, webui: {}, active: '' };
 let DELAYS = {};
 let rulesDirty = false;          // 路由有未保存修改时为 true
@@ -9,14 +9,14 @@ let toastTimer = null;
 
 async function api(method, path, body) {
   // X-Requested-With：服务端对无 Origin 的请求要求该自定义头（CSRF 纵深防御，见 webui._guard_write）
-  const opt = { method, headers: { 'X-Requested-With': 'pihy2' } };
+  const opt = { method, headers: { 'X-Requested-With': 'exitwarden' } };
   if (TOKEN) opt.headers['Authorization'] = 'Bearer ' + TOKEN;
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   let r;
   try { r = await fetch(path, opt); }
   catch (e) { return { ok: false, error: '网络错误' }; }   // 不抛：避免各 await 处未捕获的 promise 拒绝
   if (r.status === 401) {           // token 失效/服务端重启：清掉并回到登录（返回而非抛，调用方按 !ok 处理）
-    TOKEN = ''; localStorage.removeItem('pihy2_token'); showLogin();
+    TOKEN = ''; localStorage.removeItem('exitwarden_token'); showLogin();
     return { ok: false, _unauth: true, error: '未登录' };
   }
   return await r.json().catch(() => ({}));
@@ -52,8 +52,8 @@ function showApp() { el('login').classList.add('hidden'); el('app').classList.re
 async function doLogin(e) {
   e.preventDefault();
   const pw = el('login-pw').value;
-  const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'pihy2' }, body: JSON.stringify({ password: pw }) }).then(r => r.json()).catch(() => ({}));
-  if (r.ok) { TOKEN = r.token; localStorage.setItem('pihy2_token', TOKEN); el('login-pw').value = ''; el('login-err').textContent = ''; await loadState(); showApp(); refreshStatus(); }
+  const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'exitwarden' }, body: JSON.stringify({ password: pw }) }).then(r => r.json()).catch(() => ({}));
+  if (r.ok) { TOKEN = r.token; localStorage.setItem('exitwarden_token', TOKEN); el('login-pw').value = ''; el('login-err').textContent = ''; await loadState(); showApp(); refreshStatus(); }
   else { el('login-err').textContent = r.error || '密码错误'; }
 }
 
@@ -706,7 +706,7 @@ async function saveWebui() {
 }
 async function logout() {
   await api('POST', '/api/logout').catch(() => {});
-  TOKEN = ''; localStorage.removeItem('pihy2_token'); showLogin();
+  TOKEN = ''; localStorage.removeItem('exitwarden_token'); showLogin();
 }
 
 // ----------------------------------------------------------------- 工具
@@ -718,7 +718,7 @@ async function exportLinks() {
   const r = await api('GET', '/api/export');
   const box = el('tools-out'); box.classList.remove('hidden'); box.textContent = (r.links || []).join('\n') || '（无节点）';
 }
-// pihy2 自身系统日志（异常/错误追溯，区别于流量页的 mihomo journal）
+// exitwarden 自身系统日志（异常/错误追溯，区别于流量页的 mihomo journal）
 async function showSysLogs() {
   const r = await api('GET', '/api/syslogs?n=300');
   const box = el('tools-out'); box.classList.remove('hidden');
@@ -754,10 +754,10 @@ async function restoreDefaults() {
 async function backupDownload() {
   const r = await api('GET', '/api/backup');
   if (!r.ok || !r.state) { if (!r._unauth) toast('失败：' + (r.error || '请重试'), 'err'); return; }
-  // The file holds the state object itself: what "从文件恢复" and `pihy2 restore` read.
+  // The file holds the state object itself: what "从文件恢复" and `exitwarden restore` read.
   const blob = new Blob([JSON.stringify(r.state, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = 'pihy2-backup.json'; a.click();
+  a.href = URL.createObjectURL(blob); a.download = 'exitwarden-backup.json'; a.click();
   URL.revokeObjectURL(a.href);
   toast('已下载备份', 'ok');
 }
@@ -775,8 +775,8 @@ async function restoreUpload(e) {
 async function doUninstall() {
   const purge = !!(el('uninstall-purge') && el('uninstall-purge').checked);
   const msg = purge
-    ? '【高危】将卸载 pihy2，并删除二进制、配置与全部状态（节点 / 订阅 / 设置，不可恢复）。\n\n确定继续？'
-    : '将卸载 pihy2（停止并移除 mihomo 与面板服务），保留 /etc/pihy2 状态以便重装。\n\n确定继续？';
+    ? '【高危】将卸载 exitwarden，并删除二进制、配置与全部状态（节点 / 订阅 / 设置，不可恢复）。\n\n确定继续？'
+    : '将卸载 exitwarden（停止并移除 mihomo 与面板服务），保留 /etc/exitwarden 状态以便重装。\n\n确定继续？';
   if (!confirm(msg)) return;
   if (purge && !confirm('再次确认：purge 会彻底删除所有节点 / 订阅 / 设置，且无法恢复。仍要继续？')) return;
   const r = await api('POST', '/api/uninstall', { confirm: true, purge: purge });
@@ -784,9 +784,9 @@ async function doUninstall() {
   stopTraffic();
   // 卸载会停掉面板服务，本页面随即失联——直接替换为终态提示，避免后续请求一片红错
   el('app').innerHTML = '<div style="max-width:560px;margin:80px auto;text-align:center;line-height:1.7" class="muted">' +
-    '<h2>pihy2 正在卸载</h2><p>卸载已在后台独立进程执行，本面板随即下线。</p><p>' +
-    (purge ? '已选择 <b>purge</b>：二进制、配置与全部状态将一并删除。' : '已保留 <code>/etc/pihy2</code> 状态，可重装恢复。') +
-    '</p><p class="small">如需确认结果，可在树莓派上运行 <code>systemctl status mihomo pihy2-web</code>。</p></div>';
+    '<h2>exitwarden 正在卸载</h2><p>卸载已在后台独立进程执行，本面板随即下线。</p><p>' +
+    (purge ? '已选择 <b>purge</b>：二进制、配置与全部状态将一并删除。' : '已保留 <code>/etc/exitwarden</code> 状态，可重装恢复。') +
+    '</p><p class="small">如需确认结果，可在树莓派上运行 <code>systemctl status mihomo exitwarden-web</code>。</p></div>';
 }
 
 // ----------------------------------------------------------------- 流量面板

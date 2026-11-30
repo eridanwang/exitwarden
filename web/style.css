@@ -1,5 +1,5 @@
 /* ==========================================================================
-   pihy2 WebUI — network operations console
+   exitwarden WebUI — network operations console
    Visual-only layer. Existing DOM, IDs, classes and interaction code remain intact.
    ========================================================================== */
 
@@ -116,7 +116,7 @@ header {
 }
 
 .brand::before {
-  content: "pihy2";
+  content: "exitwarden";
   font-size: 28px;
   line-height: 1;
   font-weight: 720;
@@ -708,7 +708,7 @@ input[type="checkbox"]:focus-visible { outline: none; box-shadow: var(--focus); 
 }
 
 .login-card h2::before {
-  content: "pihy2 管理面板";
+  content: "exitwarden 管理面板";
   color: var(--text);
   font-size: 22px;
   font-weight: 700;

@@ -2,12 +2,12 @@
 
 约定路径：
     /usr/local/bin/mihomo          mihomo 二进制
-    /etc/mihomo/config.yaml        由 pihy2 渲染出的配置
-    /etc/pihy2/state.json          pihy2 状态（节点/规则/设置）
+    /etc/mihomo/config.yaml        由 exitwarden 渲染出的配置
+    /etc/exitwarden/state.json     exitwarden 状态（节点/规则/设置）
     /etc/systemd/system/mihomo.service
-    /etc/systemd/system/pihy2-web.service
-    /etc/systemd/system/pihy2-guard.service        kill switch watchdog (only while the kill switch is on)
-    /etc/systemd/system/pihy2-killswitch.service   loads /etc/pihy2/killswitch.nft at boot (firewall layer)
+    /etc/systemd/system/exitwarden-web.service
+    /etc/systemd/system/exitwarden-guard.service        kill switch watchdog (only while the kill switch is on)
+    /etc/systemd/system/exitwarden-killswitch.service   loads /etc/exitwarden/killswitch.nft at boot (firewall layer)
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
+from . import __version__
 from .log import get_logger
 
 _log = get_logger("manager")
@@ -41,11 +42,13 @@ MIHOMO_BIN = "/usr/local/bin/mihomo"
 MIHOMO_DIR = "/etc/mihomo"
 MIHOMO_CONFIG = os.path.join(MIHOMO_DIR, "config.yaml")
 MIHOMO_SERVICE = "/etc/systemd/system/mihomo.service"
-WEBUI_SERVICE = "/etc/systemd/system/pihy2-web.service"
-INSTALL_DIR = "/opt/pihy2"
-# pihy2 专属的开机加载 tun 文件名：绝不与主机自带的 /etc/modules-load.d/tun.conf 重名，
-# 这样卸载时只删 pihy2 自己的、不会误删别的 VPN 依赖的 tun 加载指令（CONFLICT-6）。
-TUN_MODULE_CONF = "/etc/modules-load.d/pihy2-tun.conf"
+WEBUI_SERVICE = "/etc/systemd/system/exitwarden-web.service"
+INSTALL_DIR = "/opt/exitwarden"
+CLI_WRAPPER = "/usr/local/bin/exitwarden"      # the `exitwarden` command, written by install.sh
+USER_AGENT = "exitwarden/" + __version__
+# exitwarden 专属的开机加载 tun 文件名：绝不与主机自带的 /etc/modules-load.d/tun.conf 重名，
+# 这样卸载时只删 exitwarden 自己的、不会误删别的 VPN 依赖的 tun 加载指令（CONFLICT-6）。
+TUN_MODULE_CONF = "/etc/modules-load.d/exitwarden-tun.conf"
 
 # 串行化 apply：渲染->写盘->重启 是对共享 OS 资源（config.yaml / mihomo 服务 / 转发）的非原子操作，
 # 多线程（面板多请求）并发 apply 会互相打架。进程内一把锁覆盖 WebUI 的并发；CLI 各为独立短进程，竞争极小。
@@ -110,7 +113,7 @@ def resolve_download_url(arch: str | None = None, timeout: int = 20) -> tuple[st
     """
     arch = arch or detect_arch()
     api = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
-    req = urllib.request.Request(api, headers={"User-Agent": "pihy2"})
+    req = urllib.request.Request(api, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.load(resp)
     prefix = f"mihomo-linux-{arch}-v"
@@ -171,7 +174,7 @@ def _download_to_file(url: str, dest: str, timeout: int = 600, _max_redirects: i
         else:
             conn = _PinnedHTTPConnection(host, ips, port=port, timeout=timeout)
         try:
-            conn.request("GET", path, headers={"User-Agent": "pihy2/1.0",
+            conn.request("GET", path, headers={"User-Agent": USER_AGENT,
                                                "Host": _host_header(host, port, scheme)})
             resp = conn.getresponse()
             if resp.status in (301, 302, 303, 307, 308):
@@ -323,13 +326,13 @@ def ensure_tun(log=print) -> bool:
 # ---------------------------------------------------------------- 配置
 def write_config(text: str) -> None:
     os.makedirs(MIHOMO_DIR, exist_ok=True)
-    # 首次接管：已存在且非 pihy2 生成的 config.yaml（用户/发行版手管）先备份一次，避免静默覆盖丢失（CONFLICT-1）
+    # 首次接管：已存在且非 exitwarden 生成的 config.yaml（用户/发行版手管）先备份一次，避免静默覆盖丢失（CONFLICT-1）
     if os.path.exists(MIHOMO_CONFIG):
-        bak = MIHOMO_CONFIG + ".pihy2-bak"
+        bak = MIHOMO_CONFIG + ".exitwarden-bak"
         try:
             with open(MIHOMO_CONFIG, "r", encoding="utf-8") as f:
                 head = f.read(256)
-            if "pihy2" not in head and not os.path.exists(bak):
+            if "exitwarden" not in head and not os.path.exists(bak):
                 shutil.copy2(MIHOMO_CONFIG, bak)
         except OSError:
             pass
@@ -362,7 +365,7 @@ def test_config(text: str | None = None) -> tuple[bool, str]:
         os.makedirs(MIHOMO_DIR, exist_ok=True)
         cmd = [MIHOMO_BIN, "-d", MIHOMO_DIR, "-t"]
         if text is not None:
-            tmp = tempfile.mkdtemp(prefix="pihy2-")
+            tmp = tempfile.mkdtemp(prefix="exitwarden-")
             candidate = os.path.join(tmp, "config.yaml")
             with open(candidate, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -382,27 +385,27 @@ def _write(path: str, content: str) -> None:
 
 
 def package_dir() -> str:
-    """运行中的 pihy2 包所在父目录（含 pihy2/ 与 web/）。用于 systemd 单元的
-    WorkingDirectory/PYTHONPATH——从任意目录跑 `python3 -m pihy2 install` 时，
-    web / sub-update 服务也能正确导入 pihy2，而非写死 /opt/pihy2 导致 'No module named pihy2'。"""
+    """运行中的 exitwarden 包所在父目录（含 exitwarden/ 与 web/）。用于 systemd 单元的
+    WorkingDirectory/PYTHONPATH——从任意目录跑 `python3 -m exitwarden install` 时，
+    web / sub-update 服务也能正确导入 exitwarden，而非写死 /opt/exitwarden 导致 'No module named exitwarden'。"""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def install_services(log=print) -> None:
-    """写入并启用 mihomo 与 pihy2-web 两个 systemd 服务。"""
-    # 若已存在非 pihy2 的 mihomo.service（用户/发行版自带），先备份再覆盖（CONFLICT-2）；
-    # 卸载时只删 pihy2 自己写的那份并恢复此备份。pihy2 的单元含 "Description=mihomo (pihy2)" 标记。
+    """写入并启用 mihomo 与 exitwarden-web 两个 systemd 服务。"""
+    # 若已存在非 exitwarden 的 mihomo.service（用户/发行版自带），先备份再覆盖（CONFLICT-2）；
+    # 卸载时只删 exitwarden 自己写的那份并恢复此备份。exitwarden 的单元含 "Description=mihomo (exitwarden)" 标记。
     if os.path.exists(MIHOMO_SERVICE):
         try:
             existing = open(MIHOMO_SERVICE, encoding="utf-8", errors="ignore").read()
-            bak = MIHOMO_SERVICE + ".pihy2-bak"
-            if "pihy2" not in existing and not os.path.exists(bak):
+            bak = MIHOMO_SERVICE + ".exitwarden-bak"
+            if "exitwarden" not in existing and not os.path.exists(bak):
                 shutil.copy2(MIHOMO_SERVICE, bak)
                 log(f"已备份原有 mihomo.service -> {bak}")
         except OSError:
             pass
     _write(MIHOMO_SERVICE, f"""[Unit]
-Description=mihomo (pihy2)
+Description=mihomo (exitwarden)
 After=network-online.target
 Wants=network-online.target
 
@@ -420,21 +423,21 @@ WantedBy=multi-user.target
     py = sys.executable or "/usr/bin/python3"
     pkg = package_dir()
     # 不写死端口：web 子命令会从 state.json 读取端口/监听地址，
-    # 这样在面板里改端口后 `systemctl restart pihy2-web` 即可生效。
+    # 这样在面板里改端口后 `systemctl restart exitwarden-web` 即可生效。
     # After=mihomo.service 让启动次序确定（面板在路由就绪后再起）。面板端口处于
     # 始终直连的私有网段，局域网访问不受 TUN 影响；即使 mihomo 没起来面板也能用于排错。
     # 适度加固：面板以 root + 局域网暴露，但仍需 systemctl/sysctl/写 /etc，故只加不影响这些
     # 操作的项（NoNewPrivileges 防提权扩张、PrivateTmp 隔离临时文件）。不加 ProtectHome/
     # ProtectKernelTunables——前者会挡住从 /home 跑的开发部署、后者会让 sysctl -w 失败。
     _write(WEBUI_SERVICE, f"""[Unit]
-Description=pihy2 WebUI 管理面板
+Description=exitwarden WebUI 管理面板
 After=network.target mihomo.service
 
 [Service]
 Type=simple
 WorkingDirectory={pkg}
 Environment=PYTHONPATH={pkg}
-ExecStart={py} -m pihy2 web
+ExecStart={py} -m exitwarden web
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
@@ -465,7 +468,7 @@ def enable_start(name: str, log=print) -> None:
 
 
 # ---------------------------------------------------------------- 应用配置
-SYSCTL_FILE = "/etc/sysctl.d/99-pihy2.conf"
+SYSCTL_FILE = "/etc/sysctl.d/99-exitwarden.conf"
 
 
 def set_ip_forward(on: bool, log=print) -> None:
@@ -474,12 +477,12 @@ def set_ip_forward(on: bool, log=print) -> None:
     严格 rp_filter 会丢回程包。
 
     重要：ip_forward / rp_filter 是**全局**内核参数，Docker、K8s、其它 VPN、软路由
-    都依赖它们。因此 pihy2 只在开启网关时主动置位；关闭网关时**只撤销自己的持久化文件、
+    都依赖它们。因此 exitwarden 只在开启网关时主动置位；关闭网关时**只撤销自己的持久化文件、
     绝不把运行期值强制改回 0**——否则每次 apply（含订阅定时器自动 apply）都会把别人开启的
-    转发踩掉，断开容器/下游设备网络。关闭即"不再由 pihy2 持有"，运行期值留给系统/其它软件。"""
+    转发踩掉，断开容器/下游设备网络。关闭即"不再由 exitwarden 持有"，运行期值留给系统/其它软件。"""
     # 只设 conf.all.rp_filter=2：内核对每个接口取 max(all, iface)，all=2 已让所有接口
     # （含将来 Docker veth / 其它 VPN）走 loose。原先额外写 conf.default 是冗余的，且更易让人
-    # 误以为只影响 pihy2；去掉它。注意 all=2 本身就是系统级放宽，这是透明网关非对称路由所必需。
+    # 误以为只影响 exitwarden；去掉它。注意 all=2 本身就是系统级放宽，这是透明网关非对称路由所必需。
     desired = ("net.ipv4.ip_forward=1\n"
                "net.ipv4.conf.all.rp_filter=2\n")
     try:
@@ -492,7 +495,7 @@ def set_ip_forward(on: bool, log=print) -> None:
                 with open(SYSCTL_FILE, "w") as f:
                     f.write(desired)
         elif os.path.exists(SYSCTL_FILE):
-            os.remove(SYSCTL_FILE)             # 关闭网关：仅移除 pihy2 的持久化，不动运行期全局值
+            os.remove(SYSCTL_FILE)             # 关闭网关：仅移除 exitwarden 的持久化，不动运行期全局值
     except OSError as e:
         log(f"持久化网关内核参数失败：{e}")
     # 仅在开启网关时主动应用运行期值；关闭时不调用 sysctl -w，避免踩 Docker 等其它转发用户
@@ -539,7 +542,7 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
         def _commit_forward():
             # 提交网关 IP 转发前必须确认 mihomo 真在运行：否则网关模式下 LAN 流量会被转发进一个
             # 未运行的死代理而裸奔/黑洞（BUG-9：restart=False / 向导首次 apply 时尤甚）。
-            # 关闭网关（gw=False）只撤销 pihy2 自己的持久化、不动全局运行期值，任何时候都安全。
+            # 关闭网关（gw=False）只撤销 exitwarden 自己的持久化、不动全局运行期值，任何时候都安全。
             if not gw:
                 set_ip_forward(False, log)
             elif run(["systemctl", "is-active", "mihomo"]).stdout.strip() == "active":
@@ -636,8 +639,8 @@ def skipped_note(skipped: list) -> str:
 
 
 # ---------------------------------------------------------------- 订阅
-SUB_SERVICE = "/etc/systemd/system/pihy2-sub-update.service"
-SUB_TIMER = "/etc/systemd/system/pihy2-sub-update.timer"
+SUB_SERVICE = "/etc/systemd/system/exitwarden-sub-update.service"
+SUB_TIMER = "/etc/systemd/system/exitwarden-sub-update.timer"
 
 
 # 运营商级 NAT(CGNAT, RFC6598)：is_private 等标志不覆盖，需显式拦截
@@ -811,7 +814,7 @@ def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
         else:
             conn = _PinnedHTTPConnection(host, ips, port=port, timeout=timeout)
         try:
-            conn.request("GET", path, headers={"User-Agent": "pihy2/1.0",
+            conn.request("GET", path, headers={"User-Agent": USER_AGENT,
                                                "Host": _host_header(host, port, scheme)})
             resp = conn.getresponse()
             if resp.status in (301, 302, 303, 307, 308):
@@ -868,17 +871,17 @@ def install_sub_timer(hours: int = 12, log=print) -> None:
     py = sys.executable or "/usr/bin/python3"
     pkg = package_dir()
     _write(SUB_SERVICE, f"""[Unit]
-Description=pihy2 订阅更新
+Description=exitwarden 订阅更新
 After=network-online.target mihomo.service
 
 [Service]
 Type=oneshot
 WorkingDirectory={pkg}
 Environment=PYTHONPATH={pkg}
-ExecStart={py} -m pihy2 sub update all --apply
+ExecStart={py} -m exitwarden sub update all --apply
 """)
     _write(SUB_TIMER, f"""[Unit]
-Description=pihy2 订阅定时更新
+Description=exitwarden 订阅定时更新
 
 [Timer]
 OnBootSec=10min
@@ -888,8 +891,8 @@ OnUnitActiveSec={max(1, int(hours))}h
 WantedBy=timers.target
 """)
     run(["systemctl", "daemon-reload"])
-    service_action("pihy2-sub-update.timer", "enable", log)
-    service_action("pihy2-sub-update.timer", "start", log)
+    service_action("exitwarden-sub-update.timer", "enable", log)
+    service_action("exitwarden-sub-update.timer", "start", log)
 
 
 # ---------------------------------------------------------------- 状态/排错
@@ -914,9 +917,9 @@ def dns_conflict_warning(settings: dict | None = None) -> str:
 
 
 def vpn_conflict_warning() -> str:
-    """检测本机是否已存在 WireGuard / tailscale 等隧道接口（明确不属于 pihy2 的 mihomo TUN）。
-    与 pihy2 的 auto-route TUN 同时存在时可能争抢默认路由/产生黑洞，返回一句中文告警；否则 ''。
-    只匹配 wg*/tailscale*（绝不会是 mihomo 自己的 TUN），避免误报 pihy2 自身的隧道接口。"""
+    """检测本机是否已存在 WireGuard / tailscale 等隧道接口（明确不属于 exitwarden 的 mihomo TUN）。
+    与 exitwarden 的 auto-route TUN 同时存在时可能争抢默认路由/产生黑洞，返回一句中文告警；否则 ''。
+    只匹配 wg*/tailscale*（绝不会是 mihomo 自己的 TUN），避免误报 exitwarden 自身的隧道接口。"""
     r = run(["ip", "-o", "link"], timeout=5)
     if r.returncode != 0:
         return ""
@@ -930,7 +933,7 @@ def vpn_conflict_warning() -> str:
             hits.add(name)
     if hits:
         return ("检测到本机已有隧道接口 " + "、".join(sorted(hits)) +
-                "：pihy2 的 TUN 开启 auto-route 会抢占默认路由，可能与既有 VPN 互相影响/产生黑洞。"
+                "：exitwarden 的 TUN 开启 auto-route 会抢占默认路由，可能与既有 VPN 互相影响/产生黑洞。"
                 "如遇异常，可在设置里关闭 auto-redirect，或先停掉另一条隧道。")
     return ""
 
@@ -958,7 +961,7 @@ def current_ip(timeout: int = 8, retries: int = 3) -> str:
     for i in range(max(1, retries)):
         try:
             req = urllib.request.Request("https://api.ipify.org",
-                                         headers={"User-Agent": "pihy2"})
+                                         headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode().strip()
         except Exception as e:
@@ -1050,9 +1053,9 @@ def clash_close_all(settings: dict) -> bool:
 # The kill switch has two parts outside the mihomo config (see config_gen for the part inside it):
 #   * the watchdog service, which checks the exit node and steers the KILL-SWITCH selector;
 #   * a firewall table, which keeps traffic from leaving directly while mihomo is not running.
-GUARD_SERVICE = "/etc/systemd/system/pihy2-guard.service"
-KILLSWITCH_SERVICE = "/etc/systemd/system/pihy2-killswitch.service"
-NFT_TABLE = "pihy2_guard"
+GUARD_SERVICE = "/etc/systemd/system/exitwarden-guard.service"
+KILLSWITCH_SERVICE = "/etc/systemd/system/exitwarden-killswitch.service"
+NFT_TABLE = "exitwarden"
 
 
 def killswitch_rules_file() -> str:
@@ -1075,7 +1078,7 @@ def killswitch_ruleset() -> str:
     The first two lines make loading the file repeatable."""
     from .config_gen import GUARD_MARK, TUN_DEVICE
     return f"""#!/usr/sbin/nft -f
-# Generated by pihy2 (kill switch). Change it through the pihy2 settings, not by hand.
+# Generated by exitwarden (kill switch). Change it through the exitwarden settings, not by hand.
 table inet {NFT_TABLE}
 delete table inet {NFT_TABLE}
 table inet {NFT_TABLE} {{
@@ -1132,7 +1135,7 @@ def load_firewall(log=print) -> bool:
         return False
     # Not stopped at shutdown (no Conflicts=shutdown.target): the table stays until the kernel halts.
     unit = f"""[Unit]
-Description=pihy2 kill switch firewall (no direct internet traffic outside the proxy)
+Description=exitwarden kill switch firewall (no direct internet traffic outside the proxy)
 DefaultDependencies=no
 After=local-fs.target
 Wants=network-pre.target
@@ -1149,8 +1152,8 @@ WantedBy=sysinit.target
 """
     if _write_if_changed(KILLSWITCH_SERVICE, unit):
         run(["systemctl", "daemon-reload"])
-    service_action("pihy2-killswitch", "enable", log)
-    service_action("pihy2-killswitch", "start", log)
+    service_action("exitwarden-killswitch", "enable", log)
+    service_action("exitwarden-killswitch", "start", log)
     return True
 
 
@@ -1161,8 +1164,8 @@ def remove_firewall(log=print) -> None:
     if not (os.path.exists(KILLSWITCH_SERVICE) or os.path.exists(rules)):
         return
     if os.path.exists(KILLSWITCH_SERVICE):
-        service_action("pihy2-killswitch", "disable", log)
-        service_action("pihy2-killswitch", "stop", log)
+        service_action("exitwarden-killswitch", "disable", log)
+        service_action("exitwarden-killswitch", "stop", log)
         os.remove(KILLSWITCH_SERVICE)
         run(["systemctl", "daemon-reload"])
     nft = shutil.which("nft")
@@ -1182,7 +1185,7 @@ def sync_kill_switch(settings: dict, log=print, load_firewall_now: bool = True) 
         py = sys.executable or "/usr/bin/python3"
         pkg = package_dir()
         unit = f"""[Unit]
-Description=pihy2 exit-node watchdog (kill switch)
+Description=exitwarden exit-node watchdog (kill switch)
 After=mihomo.service
 PartOf=mihomo.service
 
@@ -1190,7 +1193,7 @@ PartOf=mihomo.service
 Type=simple
 WorkingDirectory={pkg}
 Environment=PYTHONPATH={pkg}
-ExecStart={py} -m pihy2 guard
+ExecStart={py} -m exitwarden guard
 Restart=always
 RestartSec=5
 
@@ -1199,11 +1202,11 @@ WantedBy=multi-user.target
 """
         if _write_if_changed(GUARD_SERVICE, unit):
             run(["systemctl", "daemon-reload"])
-        service_action("pihy2-guard", "enable", log)
-        service_action("pihy2-guard", "restart", log)
+        service_action("exitwarden-guard", "enable", log)
+        service_action("exitwarden-guard", "restart", log)
     elif os.path.exists(GUARD_SERVICE):
-        service_action("pihy2-guard", "disable", log)
-        service_action("pihy2-guard", "stop", log)
+        service_action("exitwarden-guard", "disable", log)
+        service_action("exitwarden-guard", "stop", log)
         os.remove(GUARD_SERVICE)
         run(["systemctl", "daemon-reload"])
     if not firewall_wanted(settings):
@@ -1216,15 +1219,15 @@ WantedBy=multi-user.target
 
 
 def kill_switch_status(settings: dict) -> dict:
-    """What the panel, `pihy2 status` and the self-test report about the kill switch."""
+    """What the panel, `exitwarden status` and the self-test report about the kill switch."""
     if not settings.get("kill_switch"):
         return {"enabled": False}
     from . import guard
     info = {"enabled": True,
             "gate": {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(guard.gate(settings), "unknown"),
-            "watchdog": service_status("pihy2-guard")["active"] or "unknown"}
+            "watchdog": service_status("exitwarden-guard")["active"] or "unknown"}
     if firewall_wanted(settings):
-        info["firewall"] = run(["systemctl", "is-active", "pihy2-killswitch"]).stdout.strip() or "unknown"
+        info["firewall"] = run(["systemctl", "is-active", "exitwarden-killswitch"]).stdout.strip() or "unknown"
     return info
 
 
@@ -1232,23 +1235,23 @@ def kill_switch_status(settings: dict) -> dict:
 def uninstall(purge: bool = False, log=print) -> None:
     # The kill switch goes first: a host must not stay blocked by a firewall table whose proxy is gone.
     sync_kill_switch({"kill_switch": False}, log)
-    for svc in ("pihy2-sub-update.timer", "pihy2-web", "mihomo"):
+    for svc in ("exitwarden-sub-update.timer", "exitwarden-web", "mihomo"):
         service_action(svc, "disable", log)
         service_action(svc, "stop", log)
     for path in (MIHOMO_SERVICE, WEBUI_SERVICE, SUB_SERVICE, SUB_TIMER):
         if not os.path.exists(path):
             continue
-        # mihomo.service 只删 pihy2 自己写的那份；非 pihy2（用户/发行版自带）保留不动（CONFLICT-2）
+        # mihomo.service 只删 exitwarden 自己写的那份；非 exitwarden（用户/发行版自带）保留不动（CONFLICT-2）
         if path == MIHOMO_SERVICE:
             try:
-                is_ours = "pihy2" in open(path, encoding="utf-8", errors="ignore").read()
+                is_ours = "exitwarden" in open(path, encoding="utf-8", errors="ignore").read()
             except OSError:
                 is_ours = True
             if not is_ours:
-                log("检测到 mihomo.service 非 pihy2 所写，保留不动。")
+                log("检测到 mihomo.service 非 exitwarden 所写，保留不动。")
                 continue
         os.remove(path)
-        bak = path + ".pihy2-bak"
+        bak = path + ".exitwarden-bak"
         if os.path.exists(bak):
             if purge:
                 # purge=彻底删除：不恢复用户原版单元——其 ExecStart 指向的二进制/配置随后会被删，
@@ -1263,15 +1266,15 @@ def uninstall(purge: bool = False, log=print) -> None:
                     log(f"已恢复原有服务：{path}")
                 except OSError:
                     pass
-    # 非 purge：恢复被 pihy2 接管前备份的 config.yaml（否则用户手管配置卸载后仍是 pihy2 生成的）
-    cfg_bak = MIHOMO_CONFIG + ".pihy2-bak"
+    # 非 purge：恢复被 exitwarden 接管前备份的 config.yaml（否则用户手管配置卸载后仍是 exitwarden 生成的）
+    cfg_bak = MIHOMO_CONFIG + ".exitwarden-bak"
     if not purge and os.path.exists(cfg_bak):
         try:
             os.replace(cfg_bak, MIHOMO_CONFIG)
             log(f"已恢复原有 mihomo 配置：{MIHOMO_CONFIG}")
         except OSError:
             pass
-    # pihy2 自己的开机加载 tun 文件：base 卸载即移除，不再每次开机残留加载（CONFLICT-6）
+    # exitwarden 自己的开机加载 tun 文件：base 卸载即移除，不再每次开机残留加载（CONFLICT-6）
     if os.path.exists(TUN_MODULE_CONF):
         try:
             os.remove(TUN_MODULE_CONF)
@@ -1281,34 +1284,34 @@ def uninstall(purge: bool = False, log=print) -> None:
     run(["systemctl", "daemon-reload"])
     if purge:
         from .store import STATE_DIR
-        # 也删 CLI 包装器，否则 purge 后 `pihy2` 命令还在、却指向被删空间，与“已彻底删除”不符。
-        # 注意：不删 /etc/modules-load.d/tun.conf（可能是主机自带、别的 VPN 依赖）——pihy2 用专属文件名。
-        for path in (MIHOMO_BIN, "/usr/local/bin/pihy2"):
+        # 也删 CLI 包装器，否则 purge 后 `exitwarden` 命令还在、却指向被删空间，与“已彻底删除”不符。
+        # 注意：不删 /etc/modules-load.d/tun.conf（可能是主机自带、别的 VPN 依赖）——exitwarden 用专属文件名。
+        for path in (MIHOMO_BIN, CLI_WRAPPER):
             if os.path.exists(path):
                 os.remove(path)
         shutil.rmtree(MIHOMO_DIR, ignore_errors=True)
-        shutil.rmtree(STATE_DIR, ignore_errors=True)  # /etc/pihy2 状态
-        # 标准安装目录 /opt/pihy2 一并清理；放最后（模块已加载进内存，删源码不影响本次运行）。
+        shutil.rmtree(STATE_DIR, ignore_errors=True)  # /etc/exitwarden 状态
+        # 标准安装目录 /opt/exitwarden 一并清理；放最后（模块已加载进内存，删源码不影响本次运行）。
         # 只删约定的 INSTALL_DIR，不动从 git 检出目录直接运行的源码。
         shutil.rmtree(INSTALL_DIR, ignore_errors=True)
-    log("已卸载" + ("（含二进制、配置、状态与安装目录）" if purge else "（保留 /etc/pihy2 状态，可重装恢复）") +
+    log("已卸载" + ("（含二进制、配置、状态与安装目录）" if purge else "（保留 /etc/exitwarden 状态，可重装恢复）") +
         "。注意：为避免影响 Docker 等，本机运行期的 net.ipv4.ip_forward / rp_filter 不会被改回；"
         "如需还原请重启或手动 sysctl -w。")
 
 
 def _uninstall_argv(purge: bool = False) -> list:
-    """构造与 `pihy2 uninstall [--purge]` 等价的子进程命令行。抽出来便于复用与单测。"""
+    """构造与 `exitwarden uninstall [--purge]` 等价的子进程命令行。抽出来便于复用与单测。"""
     py = sys.executable or "/usr/bin/python3"
-    argv = [py, "-m", "pihy2", "uninstall"]
+    argv = [py, "-m", "exitwarden", "uninstall"]
     if purge:
         argv.append("--purge")
     return argv
 
 
 def spawn_uninstall(purge: bool = False, delay: int = 1, log=print) -> tuple[bool, str]:
-    """从 WebUI 触发「一键卸载」：必须用脱离 pihy2-web 自身 cgroup 的独立进程执行（FEAT-2）。
+    """从 WebUI 触发「一键卸载」：必须用脱离 exitwarden-web 自身 cgroup 的独立进程执行（FEAT-2）。
 
-    卸载流程会 `systemctl stop pihy2-web`——若卸载逻辑跑在面板请求线程或其直接子进程里，
+    卸载流程会 `systemctl stop exitwarden-web`——若卸载逻辑跑在面板请求线程或其直接子进程里，
     systemd 默认 KillMode=control-group 会在停服务时把同 cgroup 的它一并杀掉，使卸载半途而废、
     服务/文件残留。故优先用 `systemd-run` 起一个瞬态 service（独立 cgroup 与生命周期）执行 CLI
     卸载，`--collect` 让单元结束后自动回收；延迟 delay 秒启动，给 HTTP 响应先发回浏览器留时间。
@@ -1328,7 +1331,7 @@ def spawn_uninstall(purge: bool = False, delay: int = 1, log=print) -> tuple[boo
         log(f"systemd-run 拉起卸载失败：{((r.stderr or r.stdout) or '').strip()}；改用 setsid 兜底")
     try:
         # 兜底：start_new_session 脱离会话；继承 root 的 env 但显式补上 PYTHONPATH，
-        # 保证 `python3 -m pihy2` 能从安装目录导入（与 web 服务单元的环境一致）。
+        # 保证 `python3 -m exitwarden` 能从安装目录导入（与 web 服务单元的环境一致）。
         subprocess.Popen(
             ["/bin/sh", "-c", inner], cwd=pkg,
             env={**os.environ, "PYTHONPATH": pkg},
@@ -1363,7 +1366,7 @@ def restore_state(data, path: str | None = None) -> tuple[bool, str]:
     if not isinstance(data, dict):
         return False, "备份内容不是 JSON 对象"
     if not isinstance(data.get("nodes"), list) or not isinstance(data.get("settings"), dict):
-        return False, "not a pihy2 backup: it has no node list and settings"
+        return False, "not an exitwarden backup: it has no node list and settings"
     try:
         migrated = migrate_state(copy.deepcopy(data))
     except (ValueError, TypeError, AttributeError) as e:
@@ -1384,8 +1387,8 @@ def restore_state(data, path: str | None = None) -> tuple[bool, str]:
                   f"{len(migrated.get('rules', []))} 条规则")
 
 
-def update_pihy2(log=print, mihomo: bool = True, code: bool = False) -> tuple[bool, str]:
-    """更新：默认刷新 mihomo 二进制（重跑幂等的 install_mihomo）；code=True 时若 /opt/pihy2 是 git
+def update_exitwarden(log=print, mihomo: bool = True, code: bool = False) -> tuple[bool, str]:
+    """更新：默认刷新 mihomo 二进制（重跑幂等的 install_mihomo）；code=True 时若 /opt/exitwarden 是 git
     仓库则**先打包备份**再 git pull。返回 (ok, 提示)。
 
     代码自更新有风险（root + 管理系统网络），故仅当安装目录确为 git 仓库时执行，并先备份可回退。"""
@@ -1413,7 +1416,7 @@ def update_pihy2(log=print, mihomo: bool = True, code: bool = False) -> tuple[bo
         r = run(["git", "-C", INSTALL_DIR, "pull", "--ff-only"], timeout=120)
         if r.returncode != 0:
             return False, f"代码更新 git pull 失败：{(r.stderr or r.stdout).strip()}"
-        log("代码已更新；重新部署服务生效：systemctl restart pihy2-web mihomo")
+        log("代码已更新；重新部署服务生效：systemctl restart exitwarden-web mihomo")
     return True, "更新完成"
 
 
@@ -1467,7 +1470,7 @@ def self_test(store, probe_ip: bool = True) -> dict:
 
     installed = os.path.exists(MIHOMO_BIN)
     add("binary_installed", "mihomo 已安装", "ok" if installed else "fail",
-        MIHOMO_BIN if installed else f"{MIHOMO_BIN} 不存在，请重跑部署向导 pihy2 install")
+        MIHOMO_BIN if installed else f"{MIHOMO_BIN} 不存在，请重跑部署向导 exitwarden install")
     bin_ok = False
     if installed:
         try:
@@ -1513,7 +1516,7 @@ def self_test(store, probe_ip: bool = True) -> dict:
     add("service_enabled", "mihomo 开机自启",
         "ok" if mst.get("enabled") == "enabled" else "warn",
         f"enabled={mst.get('enabled') or '未知'}")
-    wst = service_status("pihy2-web")
+    wst = service_status("exitwarden-web")
     add("web_service", "面板服务", "ok" if wst.get("active") == "active" else "warn",
         f"active={wst.get('active') or '未知'} / 开机自启 {wst.get('enabled') or '未知'}")
 
