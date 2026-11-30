@@ -278,7 +278,7 @@ exitwarden/
   yaml_lite.py        reader for the YAML of Clash subscriptions
   __main__.py         command-line entry point (python3 -m exitwarden)
 web/                  the panel's front end (plain HTML, CSS and JavaScript, no framework)
-test_smoke.py         offline regression suite
+tests/                offline regression suite: unittest modules, with their harness in support.py
 tests/netlab/         network lab: exitwarden against a real mihomo in network namespaces
 docs/manual-setup.md  the same setup done by hand, step by step, with the mechanism explained
 ```
@@ -325,16 +325,20 @@ devices that you own.
 
 ## Development and testing
 
-There are no runtime dependencies. The regression suite uses only the standard library; when
-PyYAML is installed it also cross-checks against PyYAML, and it skips that part otherwise:
+There are no runtime dependencies. The regression suite is a package of `unittest` modules in
+`tests/`, one for each area of the code, and uses only the standard library; when PyYAML is
+installed it also cross-checks against PyYAML, and it skips those tests otherwise:
 
 ```bash
-python3 test_smoke.py        # regression suite: protocol parsing, config generation, redaction, YAML, state migration, maintenance functions
-pip install pyyaml           # optional, tests only: enables the cross-checks against PyYAML
+python3 -m unittest discover -s tests -t .                     # the whole suite
+python3 -m unittest discover -s tests -t . -p test_parser.py   # one module
+pip install pyyaml                                             # optional, tests only: enables the cross-checks against PyYAML
 ```
 
-> `test_smoke.py` is the **offline** regression suite for development and does not touch the
-> system. `exitwarden selftest` examines a deployment **at run time**: whether this machine has
+> The suite in `tests/` is the **offline** regression suite for development and does not touch
+> the system: its harness, `tests/support.py`, keeps state, logs and temporary files in a private
+> scratch directory and answers the host's commands itself, so it can be run as any user.
+> `exitwarden selftest` examines a deployment **at run time**: whether this machine has
 > everything installed, whether it is running, and whether its config is valid. The two
 > complement each other.
 
