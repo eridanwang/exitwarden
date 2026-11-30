@@ -71,7 +71,7 @@ def package_dir() -> str:
 
 
 def write_text(path: str, content: str) -> None:
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(content)
 
 

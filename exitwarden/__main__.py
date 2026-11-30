@@ -291,8 +291,8 @@ def cmd_guard(args):
         return
     seen = guard.Watchdog().step(Store().data["settings"])
     gate = {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(seen["gate"], "not available")
-    health = {True: "answers", False: "does not answer", None: "not probed"}[seen["healthy"]]
-    print(f"gate: {gate}   exit: {seen['exit'] or '-'} ({health})"
+    answer = {True: "answers", False: "does not answer", None: "not probed"}[seen["healthy"]]
+    print(f"gate: {gate}   exit: {seen['exit'] or '-'} ({answer})"
           + (f"   -> moved to {'open' if seen['action'] == guard.OPEN else 'blocked'}" if seen["action"] else ""))
 
 

@@ -26,7 +26,8 @@ def install_services(log=print) -> None:
     # apart by the word "exitwarden", which its line "Description=mihomo (exitwarden)" carries.
     if os.path.exists(paths.MIHOMO_SERVICE):
         try:
-            existing = open(paths.MIHOMO_SERVICE, encoding="utf-8", errors="ignore").read()
+            with open(paths.MIHOMO_SERVICE, encoding="utf-8", errors="ignore") as f:
+                existing = f.read()
             bak = paths.MIHOMO_SERVICE + ".exitwarden-bak"
             if "exitwarden" not in existing and not os.path.exists(bak):
                 shutil.copy2(paths.MIHOMO_SERVICE, bak)
@@ -132,7 +133,8 @@ def uninstall(purge: bool = False, log=print) -> None:
         # distribution's stays in place.
         if path == paths.MIHOMO_SERVICE:
             try:
-                is_ours = "exitwarden" in open(path, encoding="utf-8", errors="ignore").read()
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    is_ours = "exitwarden" in f.read()
             except OSError:
                 is_ours = True
             if not is_ours:
