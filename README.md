@@ -400,6 +400,47 @@ author's permission, and is released under the [MIT License](LICENSE).
 
 ## Changelog
 
+### 0.3.0
+
+**Changed**
+
+- **Language.** Everything outside the panel is English: command-line output, wizard prompts, log
+  messages, self-test results, the messages the panel shows from the backend, this README and
+  the manual setup guide (`docs/manual-setup.md`). The panel's own text is Chinese throughout.
+  The self-test prints `ok`, `warn`, `FAIL` and `skip` instead of symbols, and a node or
+  subscription without a name gets an English default name.
+- **Code layout.** The module that held everything touching the host is twelve modules, one per
+  concern; see "Project layout". The regression suite is a package of `unittest` modules in
+  `tests/`.
+
+**Fixed**
+
+- **HTTPUpgrade nodes could not connect.** They were rendered with a network name that mihomo
+  does not know and takes for plain TCP. They are rendered as mihomo's WebSocket transport in its
+  upgrade mode, and a Clash subscription that describes a node that way is read as HTTPUpgrade.
+- **Kill switch after `apply --no-restart`.** The next apply found nothing to change, left mihomo
+  alone and loaded the firewall, although mihomo still ran the config from before and so lacked
+  the mark the firewall accepts: everything was blocked until mihomo was restarted. The next
+  apply now restarts mihomo first. An apply also tries again when a restart had failed.
+- **Kill switch watchdog.** It stayed down after mihomo had been stopped and started again, and
+  every apply restarted it, which made it forget an outage it was going to report. It starts with
+  mihomo, and an apply leaves it running.
+- **Wizard with the kill switch on.** After deploying a state that has the kill switch on, such
+  as an imported one, the firewall table was not loaded. The wizard applies once more after it
+  has started mihomo.
+- **Rules that name a chained exit.** Such a rule was still rendered when the exit had been left
+  out because its front node could not be built.
+- **Smaller things.** A number in the state that is too large to be one falls back to its
+  default; a fresh state does not share lists with the built-in defaults; the apply message says
+  "mihomo restarted" only when it was; the wizard's gateway hint names the configured proxy port;
+  the rule preview in the panel says when saving will refuse a value.
+
+**Lab**
+
+- Every lab node offers each protocol and transport, and a scenario sends TCP and UDP through a
+  node of each of the twelve combinations.
+- A scenario opens the panel in a headless Chromium and fails on any script error.
+
 ### 0.2.0
 
 What this version changes was found by running exitwarden against a real mihomo in the network
