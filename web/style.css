@@ -1,6 +1,6 @@
 /* ==========================================================================
-   exitwarden WebUI — network operations console
-   Visual-only layer. Existing DOM, IDs, classes and interaction code remain intact.
+   exitwarden management panel — network operations console
+   Presentation only: the ids and classes styled here come from index.html and app.js.
    ========================================================================== */
 
 :root {
@@ -112,7 +112,7 @@ header {
   align-items: baseline;
   gap: 18px;
   color: #fff;
-  font-size: 0; /* hides the legacy shield character together with the old text node */
+  font-size: 0; /* hides the element's own text; the name is drawn by .brand::before */
 }
 
 .brand::before {
@@ -263,7 +263,7 @@ header {
   font-size: 13px;
 }
 
-#warn-banner > div::first-letter { font-size: 0; } /* hides the legacy warning emoji */
+#warn-banner > div::first-letter { font-size: 0; } /* hides each line's leading warning sign */
 
 main {
   max-width: none;
@@ -704,7 +704,7 @@ input[type="checkbox"]:focus-visible { outline: none; box-shadow: var(--focus); 
 
 .login-card h2 {
   margin: 0 0 6px;
-  font-size: 0; /* hides the legacy shield character */
+  font-size: 0; /* hides the heading's own text; the title is drawn by .login-card h2::before */
 }
 
 .login-card h2::before {

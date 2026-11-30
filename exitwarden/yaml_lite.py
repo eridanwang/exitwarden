@@ -1,14 +1,17 @@
-"""极简 YAML 读取器——只为解析 Clash/mihomo 订阅里的 proxies 段，零依赖。
+"""A minimal YAML reader without dependencies, for the proxies list of a Clash/mihomo subscription.
 
-支持该场景需要的子集：
-  * 块状映射（key: value / key: 后接缩进子结构）
-  * 块状序列（- item / - key: value）
-  * 流式 {a: b, c: [d, e]} 与 [a, b]
-  * 单/双引号标量、布尔/null/整数/浮点、UTF-8（中文节点名）
-  * 块标量 | 与 >（尽力而为，避免含证书/多行内容的订阅整体解析失败）
-  * 锚点 &name / 别名 *name / 合并键 <<:（常见于聚合配置）
-  * 多文档（--- 分隔）：只取第一个文档，避免后文档键覆盖前文档丢节点
-不追求完整 YAML 规范；解析失败时调用方应回退到“暂不支持”，不影响其它功能。
+It supports the subset such files need:
+  * block mappings (key: value, or key: followed by an indented structure)
+  * block sequences (- item, - key: value)
+  * flow collections {a: b, c: [d, e]} and [a, b]
+  * single- and double-quoted scalars, booleans, null, integers, floats, UTF-8 node names
+  * block scalars | and > (best effort, so that a subscription holding certificates or other
+    multi-line content can still be read)
+  * anchors &name, aliases *name and the merge key <<: (common in aggregated configs)
+  * several documents separated by ---: only the first is read, so that the keys of a later
+    one cannot replace its keys and lose nodes
+It does not aim to cover the YAML specification. When a text cannot be read, load() raises
+YamlError; the caller reports that, and nothing else is affected.
 """
 
 from __future__ import annotations
@@ -20,12 +23,13 @@ class YamlError(ValueError):
     pass
 
 
-# 块标量起始记号：| 或 >，可带 chomping/缩进指示（如 |-、>+、|2），且其后无其它内容
+# The header of a block scalar: | or >, with an optional chomping or indentation indicator
+# (|-, >+, |2) and nothing after it.
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*$")
 
 
 def _strip_comment(line: str) -> str:
-    """去掉行内 # 注释（引号内的 # 不算）。"""
+    """Remove a # comment from a line; a # inside quotes does not start one."""
     out, q, i = [], None, 0
     while i < len(line):
         c = line[i]
@@ -126,8 +130,9 @@ def _scalar(v: str):
                 return val
         except YamlError:
             pass
-        # 不是合法流式标量（如恰好以 [ / { 开头的密码、节点名、证书片段）：按普通字符串处理，
-        # 避免一个字段的流式解析失败把整篇订阅（document 级 except）的所有节点一起丢掉（ROBUST-1）。
+        # Not a valid flow collection (a password, node name or certificate fragment that happens
+        # to start with [ or {): it is taken as a plain string. Raising here would fail the whole
+        # document, and every node of the subscription would be lost over one field.
         return v
     if v[0] in ("'", '"'):
         return _unquote(v)
@@ -147,18 +152,19 @@ def _scalar(v: str):
     return v
 
 
-# ---------------------------------------------------------------- 流式 {}/[]
+# ---------------------------------------------------------------- flow collections {} and []
 def _parse_flow(s: str):
     s = s.lstrip()
     if s[0] == "[":
         return _parse_flow_seq(s)
     if s[0] == "{":
         return _parse_flow_map(s)
-    raise YamlError("非流式起始")
+    raise YamlError("Not the start of a flow collection")
 
 
 def _read_flow_token(s: str) -> tuple[str, str]:
-    """读到下一个顶层 , 或 终止符；返回 (token, 剩余从分隔符开始)。"""
+    """Read up to the next top-level comma or closing bracket. Returns (token, rest), where rest
+    starts at that delimiter."""
     depth, q, i = 0, None, 0
     while i < len(s):
         c = s[i]
@@ -189,7 +195,7 @@ def _parse_flow_seq(s: str):
         if s.startswith("]"):
             return items, s[1:]
         if not s:
-            raise YamlError("流式序列未闭合")
+            raise YamlError("The flow sequence is not closed")
         tok, s = _read_flow_token(s)
         items.append(_scalar(tok.strip()))
         s = s.lstrip()
@@ -207,7 +213,7 @@ def _parse_flow_map(s: str):
         if s.startswith("}"):
             return d, s[1:]
         if not s:
-            raise YamlError("流式映射未闭合")
+            raise YamlError("The flow mapping is not closed")
         tok, s = _read_flow_token(s)
         key, _, val = tok.partition(":")
         d[_unquote(key.strip())] = _scalar(val.strip())
@@ -218,9 +224,9 @@ def _parse_flow_map(s: str):
             return d, s[1:]
 
 
-# ---------------------------------------------------------------- 块状
+# ---------------------------------------------------------------- block structures
 def _split_kv(text: str) -> tuple[str, str | None]:
-    """拆 `key: value`，返回 (key, value-or-None)。冒号需在引号外。"""
+    """Split `key: value` into (key, value or None). The colon must be outside quotes."""
     q, i = None, 0
     while i < len(text):
         c = text[i]
@@ -238,16 +244,16 @@ def _split_kv(text: str) -> tuple[str, str | None]:
 class _Reader:
     def __init__(self, text: str):
         self.lines = []
-        self.full: list[str] = []     # 与 self.lines 同序对齐：保留缩进的整行（供块标量按相对缩进还原）
+        self.full: list[str] = []     # parallel to self.lines, with indentation: for block scalars
         for raw in text.splitlines():
-            # 仅把行首缩进里的 tab 折算成空格；行内（尤其是引号字符串里的真实 \t，
-            # 如 header/password）原样保留，避免被悄悄替换成 4 个空格造成数据损坏
+            # Only tabs in the leading indentation become spaces (four each). A tab further in (a
+            # real tab inside a quoted header or password, say) is data and stays as it is.
             body = raw.lstrip(" \t")
             lead = raw[:len(raw) - len(body)].replace("\t", "    ")
             s = _strip_comment(lead + body)
             stripped = s.strip()
             if stripped in ("---", "..."):
-                if self.lines:        # 多文档：只解析第一个，避免后文档键覆盖前者丢节点
+                if self.lines:        # a later document: only the first one is read
                     break
                 continue
             if not stripped:
@@ -261,7 +267,8 @@ class _Reader:
     def parse(self):
         if not self.lines:
             return None
-        # 整份文档即一个流式标量（{...} / [...]）时，按流式解析；否则按块状结构
+        # A first line that opens a flow collection ({...} or [...]) is read as the document;
+        # anything else is block structure.
         if self.lines[0][1][:1] in "[{":
             return _scalar(self.lines[0][1])
         return self._block(self.lines[0][0])
@@ -272,13 +279,14 @@ class _Reader:
             return self._seq(indent)
         return self._map(indent)
 
-    # 合并键 <<:（把别名指向的映射并入当前 dict，已存在的键不覆盖）
+    # Merge key <<: the aliased mapping is merged into the current dict, which keeps its own keys.
     def _assign(self, d: dict, key: str, value):
         if key == "<<":
             merges = value if isinstance(value, list) else [value]
             for m in merges:
-                # `<<: [*a, *b]`（流式别名列表，聚合配置常见）里别名是字面字符串 '*a'，
-                # 流式解析不认锚点；在合并时按当前锚点表解析，否则所有被合并的键被静默丢弃（BUG-2）。
+                # In `<<: [*a, *b]` (a flow list of aliases, common in aggregated configs) the
+                # aliases arrive as the strings '*a' and '*b': the flow parser knows no anchors.
+                # They are resolved here, or every key to be merged would be dropped silently.
                 if isinstance(m, str) and m.startswith("*"):
                     m = self.anchors.get(m[1:].strip())
                 if isinstance(m, dict):
@@ -287,7 +295,7 @@ class _Reader:
             return
         d[key] = value
 
-    # 标量位置：解析 &anchor 定义 / *alias 引用 / 普通标量
+    # A value in scalar position: an &anchor definition, an *alias reference or a plain scalar.
     def _resolve_scalar(self, val: str):
         val = val.strip()
         if val.startswith("&"):
@@ -300,9 +308,10 @@ class _Reader:
         return _scalar(val)
 
     def _block_scalar(self, indent: int, indicator: str = "|") -> str:
-        """收集所有缩进大于 indent 的后续行作为块标量字符串（尽力而为）。
-        indicator 形如 |、>、|-、>+ 等：> 折叠换行为空格，| 保留换行；'-' 去尾随换行。
-        用保留缩进的整行（self.full）并按块内最小缩进统一左移，保留 PEM/多行内容的相对缩进。"""
+        """Collect the following lines indented deeper than `indent` as a block scalar (best
+        effort). `indicator` is |, >, |-, >+ and so on: > folds line breaks into spaces, | keeps
+        them, '-' strips trailing ones. The lines come from self.full and are shifted left by the
+        block's smallest indentation, which keeps the relative indentation of PEM and the like."""
         rows = []
         while self.i < len(self.lines) and self.lines[self.i][0] > indent:
             rows.append(self.full[self.i])
@@ -313,7 +322,7 @@ class _Reader:
         parts = [r[base:] for r in rows]
         sep = " " if indicator.startswith(">") else "\n"
         text = sep.join(parts)
-        if indicator.endswith("-"):     # chomping '-'(strip)：去尾随换行；默认/'+' 保持
+        if indicator.endswith("-"):     # chomping '-' (strip): no trailing line breaks
             text = text.rstrip("\n")
         return text
 
@@ -324,19 +333,22 @@ class _Reader:
             if ind < indent:
                 break
             if ind > indent:
-                raise YamlError(f"缩进异常: {text!r}")
+                raise YamlError(f"Unexpected indentation at {text!r}")
             key, val = _split_kv(text)
             key = _unquote(key)
             self._consume_value(d, key, val, indent)
         return d
 
     def _child_block_indent(self, col: int):
-        """key 行已被消费、self.i 指向下一行时，判断该行是否是本 key 的块状值。
+        """With the key's line consumed and self.i on the next line, decide whether that line
+        starts the key's block value.
 
-        返回应下钻的缩进列，或 None（无子块，值为 null）。子块有两种合法形态：
-          1) 更深缩进的子映射/子序列（indent > col）；
-          2) 与 key **同列**的块状序列——`- ` 标记本身提供缩进，YAML 允许
-             `proxies:\\n- a\\n- b` 这种零缩进列表（PyYAML 默认导出 / 多数订阅商格式）。
+        Returns the indentation column to descend into, or None (no child block: the value is
+        null). A child block has one of two forms:
+          1) a mapping or sequence indented deeper than the key (indent > col);
+          2) a block sequence in the key's own column. The `- ` marker counts as indentation,
+             so YAML allows `proxies:\\n- a\\n- b` (PyYAML's default output, and the format of
+             most subscription providers).
         """
         if self.i >= len(self.lines):
             return None
@@ -348,8 +360,9 @@ class _Reader:
         return None
 
     def _consume_value(self, container: dict, key: str, val: str | None, col: int):
-        """把 `key: val` 的值（含 None/块/块标量/锚点/别名）写入 container[key]。
-        调用时 self.i 指向 key 所在行；返回时 self.i 指向下一条待处理行。"""
+        """Store the value of `key: val` in container[key], whether it is empty, a block, a block
+        scalar, an anchor or an alias. On entry self.i is on the key's line; on return it is on
+        the next line to process."""
         if val is None or val == "":
             self.i += 1
             cind = self._child_block_indent(col)
@@ -361,7 +374,7 @@ class _Reader:
             self.i += 1
             self._assign(container, key, self._block_scalar(col, val))
         elif val.startswith("&") and len(val.split()) == 1:
-            # 块级锚点：&name 后接缩进子块
+            # an anchor on a block: &name followed by an indented child block
             name = val[1:]
             self.i += 1
             cind = self._child_block_indent(col)
@@ -379,20 +392,21 @@ class _Reader:
             if ind < indent or not (text.startswith("- ") or text == "-"):
                 break
             if ind > indent:
-                raise YamlError(f"序列缩进异常: {text!r}")
+                raise YamlError(f"Unexpected indentation in a sequence at {text!r}")
             rest = text[1:].strip()
-            if rest == "":                          # '-' 后接缩进块
+            if rest == "":                          # '-' followed by an indented block
                 self.i += 1
                 if self.i < len(self.lines) and self.lines[self.i][0] > indent:
                     items.append(self._block(self.lines[self.i][0]))
                 else:
                     items.append(None)
-            elif rest[0] in "[{":                   # 流式
+            elif rest[0] in "[{":                   # flow collection
                 items.append(_scalar(rest))
                 self.i += 1
             elif rest.startswith("&") and len(rest.split()) == 1:
-                # `- &anchor` 后接缩进子映射/子序列（聚合/手写配置常给整条 proxy 起锚点）。
-                # 旧逻辑把 '&anchor' 当纯标量、anchors[x]=None，后续缩进行触发“缩进异常”毁掉整篇（BUG-3）。
+                # `- &anchor` followed by an indented mapping or sequence (aggregated and
+                # hand-written configs often anchor a whole proxy). Taken as a plain scalar, the
+                # anchor would be None and the indented lines would fail the whole document.
                 name = rest[1:]
                 self.i += 1
                 if self.i < len(self.lines) and self.lines[self.i][0] > indent:
@@ -403,18 +417,19 @@ class _Reader:
                 items.append(block)
             else:
                 k, v = _split_kv(rest)
-                if v is None:                       # 纯标量项
+                if v is None:                       # a plain scalar item
                     items.append(self._resolve_scalar(rest))
                     self.i += 1
-                else:                               # `- key: value`：行内映射起始
+                else:                               # `- key: value`: a mapping starts on this line
                     item: dict = {}
-                    # key 的实际列 = "- " 之后的列
+                    # the key's column is the one after "- "
                     key_col = ind + (len(text) - len(rest))
                     kk0 = _unquote(k)
                     if v == "":
-                        # 首键无行内值：可能后接更深缩进子块，或与 key 同列的块状序列（零缩进列表）。
-                        # 复用 _child_block_indent，与 _consume_value 保持一致——避免漏判同列序列（否则
-                        # 整条订阅可能解析失败），也避免吞行。
+                        # The first key has no value on its line: a deeper child block may follow,
+                        # or a block sequence in the key's own column. _child_block_indent decides,
+                        # as in _consume_value, so that such a sequence is found (missing it can
+                        # fail the whole subscription) and no line is skipped.
                         self.i += 1
                         cind = self._child_block_indent(key_col)
                         self._assign(item, kk0, self._block(cind) if cind is not None else None)
@@ -424,7 +439,7 @@ class _Reader:
                     else:
                         self._assign(item, kk0, self._resolve_scalar(v))
                         self.i += 1
-                    # 同一映射的后续键，缩进 = key_col
+                    # further keys of the same mapping are indented to key_col
                     while self.i < len(self.lines) and self.lines[self.i][0] == key_col \
                             and not self.lines[self.i][1].startswith("- "):
                         kk, vv = _split_kv(self.lines[self.i][1])
@@ -435,7 +450,7 @@ class _Reader:
 
 
 def load(text: str):
-    """解析 YAML 文本为 Python 对象；失败抛 YamlError。"""
+    """Parse YAML text into Python objects. Raises YamlError on failure."""
     try:
         return _Reader(text).parse()
     except (IndexError, ValueError, RecursionError) as e:

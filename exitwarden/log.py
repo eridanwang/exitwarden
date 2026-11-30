@@ -1,16 +1,23 @@
-"""结构化日志：让任何异常/错误都可追溯（零依赖，标准库 logging）。
+"""Logging, built on the standard library's logging module, so that every error can be traced.
 
-设计要点：
-  * RotatingFileHandler 落 /var/log/exitwarden/exitwarden.log（约 6MB 上限），同时 stderr -> journald。
-  * 目录/文件收紧到仅 root；**无法写文件时（非 root / CI / 只读环境）退化为仅 stderr**，
-    绝不因日志初始化失败让程序起不来（与 store.state_lock 拿不到锁退化为无锁同口径）。
-  * 请求级追溯 ID（contextvar）：webui 每个请求绑定一个 8 位 hex，异常带 ID 入日志并回传前端，
-    用户报错时 `grep <ID> /var/log/exitwarden/exitwarden.log` 即可定位完整堆栈——这是“任何异常可追溯”的关键。
-  * 落盘前 scrub 已知密钥字段（password/uuid/secret/token/authorization）——日志是新泄露面，
-    不让明文凭据进文件。（ponytail: 正则 scrub 是尽力而为，根本纪律是日志里只记节点名/id、
-    不记节点字典明文；此正则覆盖凭据类键=值/键: 值的常见写法，升级路径是按字段名白名单显式打印。）
-  * 库态静默：模块导入即给 "exitwarden" logger 挂 NullHandler 且 propagate=False，
-    未调用 setup_logging 时（如 test_smoke 导入）不向 stderr 喷任何东西。
+  * Records go to stderr, which systemd passes to the journal, and to a rotating file,
+    /var/log/exitwarden/exitwarden.log (2 MB a file, three rotated files kept). For the services
+    the journal is the complete record. The file is best effort: the panel, the subscription
+    timer and the command line write it from separate processes, RotatingFileHandler takes no
+    lock between them, and a record can occasionally be lost.
+  * The log directory is created with mode 0700 and the file is set to 0600. When the file cannot
+    be opened (not root, CI, a read-only filesystem), records go to stderr only: logging never
+    keeps the program from starting, the same choice store.state_lock makes without its lock file.
+  * Each panel request is bound to a request ID of 8 hex digits (a contextvar). An unhandled
+    exception is logged under that ID and the ID is returned to the panel, so that
+    `grep <ID> /var/log/exitwarden/exitwarden.log` finds the traceback.
+  * Known secret fields (password, uuid, secret, token, authorization) are redacted from every
+    record before it is written. That is best effort: the expressions cover the usual
+    `key=value` and `key: value` spellings, and what really keeps credentials out of the log is
+    that callers log node names and ids, never a node dict.
+  * Until setup_logging is called the "exitwarden" logger is silent: importing this module gives
+    it a NullHandler and sets propagate to False, so a program that only imports the package
+    (the regression suite, for instance) gets nothing on stderr.
 """
 
 from __future__ import annotations
@@ -25,28 +32,31 @@ from logging.handlers import RotatingFileHandler
 DEFAULT_LOG_DIR = os.environ.get("EXITWARDEN_LOG_DIR", "/var/log/exitwarden")
 DEFAULT_LOG_FILE = os.path.join(DEFAULT_LOG_DIR, "exitwarden.log")
 
-# 请求级追溯 ID：默认 "-"（非请求上下文，如订阅定时器、CLI）。webui 在 _safe 里 bind 新值。
+# Request ID of the current context: "-" outside a panel request (the subscription timer, the
+# command line); the panel binds one per request in Handler._safe.
 _reqid: contextvars.ContextVar[str] = contextvars.ContextVar("exitwarden_reqid", default="-")
 
-# 库态静默：未 setup_logging 时一切吞掉、不向 stderr 输出（避免污染 test_smoke 等）。
+# Until setup_logging runs, records are discarded instead of reaching stderr, so that importing
+# the package (as the regression suite does) prints nothing.
 _logger = logging.getLogger("exitwarden")
 _logger.addHandler(logging.NullHandler())
 _logger.propagate = False
 
-# 已知敏感内容 -> 落盘时换成 ******。五类，按顺序套用：
-#   1) URL userinfo：按 authority（scheme://到首个 / 前）里“最后一个 @”拆分（与 urllib/parser 的
-#      rsplit('@',1) 一致），正确处理密码含 @；只动 authority、不碰 path/query 里的 @。
-#   2) Authorization 头：键可能被引号包裹（dict/JSON repr），值可能跨 token（Bearer/Token <jwt>），贪婪到行尾。
-#   3) 裸 bearer token。
-#   4) 普通凭据键值：password/uuid/secret/token/access_token/api_key… = 单值。
-#   5) 空格分隔的引号裸值：password 'xxx'（不碰无引号自然语言，避免误伤）。
-# （ponytail: 自由文本完美脱敏难；此处覆盖凭据类常见写法，根本纪律是日志只记节点名/id、不记节点字典明文。
-#  另：RotatingFileHandler 无跨进程锁，webui/订阅定时器/CLI 多进程并发写同一文件偶发丢条——
-#  systemd journal（stderr）才是权威可追溯来源，exitwarden.log 为 best-effort。A6）
+# What _scrub redacts, in this order. All but the first put ****** in place of the value.
+#   1) Userinfo in http, https, ws, wss and ftp URLs, which is removed. The authority (scheme://
+#      up to the first /) is split at its last @, as urllib does, so a password containing @ is
+#      handled; an @ after that first /, in the path or the query, stays.
+#   2) An Authorization header, to the end of the line: the key may be quoted (a dict repr, JSON)
+#      and the value has several words (Bearer or Token, then the credential).
+#   3) A bearer token on its own.
+#   4) A credential key with one value: password, uuid, secret, token, access_token, api_key and
+#      the like, as key=value or key: value.
+#   5) A quoted value after such a key and a space, as in `password 'xxx'`. Unquoted prose is
+#      left alone, so that ordinary sentences are not damaged.
 _SECRET_KEYS = ("password|obfs[-_]?password|uuid|secret|token|"
                 "access_token|api_token|auth_token|csrf_token|refresh_token|id_token|"
                 "api_key|secret_key|private_key|access_key")
-_URL_CREDS_RE = re.compile(r"(?i)((?:https?|wss?|ftp)://)([^/\s]+)")   # group2 = authority（到首个 / 前）
+_URL_CREDS_RE = re.compile(r"(?i)((?:https?|wss?|ftp)://)([^/\s]+)")   # group 2: the authority
 
 
 def _strip_url_creds(text: str) -> str:
@@ -56,7 +66,7 @@ def _strip_url_creds(text: str) -> str:
     return _URL_CREDS_RE.sub(_sub, text)
 
 
-_AUTHZ_RE = re.compile(r"(?i)(\bauthorization\b\s*['\"]?\s*[:=]\s*).*")   # .* 不跨行；吃掉 Bearer/Token <jwt>
+_AUTHZ_RE = re.compile(r"(?i)(\bauthorization\b\s*['\"]?\s*[:=]\s*).*")   # .* stays on one line
 _BEARER_RE = re.compile(r"(?i)(\bbearer\s+)\S+")
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(" + _SECRET_KEYS + r")\b\s*['\"]?\s*[:=]\s*(\"[^\"]*\"|'[^']*'|\S+)")
@@ -78,7 +88,7 @@ class _ScrubFormatter(logging.Formatter):
 
 
 class _ReqIdFilter(logging.Filter):
-    """把当前 contextvar 里的 reqid 注入每条 record，供格式串 %(reqid)s 使用。"""
+    """Puts the current request ID on every record, where the format reads it as %(reqid)s."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.reqid = _reqid.get()
@@ -86,16 +96,17 @@ class _ReqIdFilter(logging.Filter):
 
 
 _CONFIGURED = False
-_log_file: str | None = None      # 实际成功打开的日志文件（None=仅 stderr，无文件可读）
+_log_file: str | None = None      # the log file that was opened; None: stderr only, no file to read
 
 
 def current_log_file() -> str | None:
-    """返回 setup_logging 实际写入的日志文件路径（未配置/退化仅 stderr 时为 None）。"""
+    """Path of the log file setup_logging opened, or None (not set up, or stderr only)."""
     return _log_file
 
 
 def setup_logging(level: str = "INFO", file_path: str | None = None) -> logging.Logger:
-    """配置 "exitwarden" logger（幂等）。file_path 默认 DEFAULT_LOG_FILE；不可写时退化仅 stderr。"""
+    """Configure the "exitwarden" logger; a second call changes nothing. file_path defaults to
+    DEFAULT_LOG_FILE, and when it cannot be opened records go to stderr only."""
     global _CONFIGURED, _log_file
     if _CONFIGURED:
         return _logger
@@ -106,12 +117,12 @@ def setup_logging(level: str = "INFO", file_path: str | None = None) -> logging.
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     rid = _ReqIdFilter()
-    # stderr handler：始终挂（systemd 下自动进 journald）
+    # stderr, always attached; under systemd it reaches the journal
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
     sh.addFilter(rid)
     _logger.addHandler(sh)
-    # rotating file handler：best-effort，失败即退化（非 root/CI/只读）
+    # the rotating file, best effort: without it (not root, CI, read-only) stderr is what remains
     path = file_path or DEFAULT_LOG_FILE
     try:
         os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
@@ -123,10 +134,11 @@ def setup_logging(level: str = "INFO", file_path: str | None = None) -> logging.
         fh.setFormatter(fmt)
         fh.addFilter(rid)
         _logger.addHandler(fh)
-        _log_file = path                  # 记下实际文件，供 read_logs/selftest 用
+        _log_file = path                  # the file in use, for read_logs and the self-test
     except OSError:
-        # 不抛：日志初始化失败不该阻断功能；仅 stderr 仍可追溯（journald 收得到）；_log_file 留 None
-        _logger.warning("无法写入日志文件 %s，仅输出到 stderr", path)
+        # Not raised: a log file that cannot be opened must not stop the program. Records still
+        # reach stderr, and with it the journal; _log_file stays None.
+        _logger.warning("Cannot write the log file %s, logging to stderr only", path)
     return _logger
 
 
@@ -139,7 +151,8 @@ def new_request_id() -> str:
 
 
 def bind_request_id(rid: str | None = None) -> str:
-    """为当前上下文绑定一个请求 ID（webui 在每个请求入口调用）。返回绑定后的 ID。"""
+    """Bind a request ID to the current context and return it. The panel calls this once per
+    request, in Handler._safe."""
     rid = rid or new_request_id()
     _reqid.set(rid)
     return rid
@@ -150,16 +163,18 @@ def get_request_id() -> str:
 
 
 def read_logs(lines: int = 200, level: str = "", grep: str = "") -> list:
-    """读取并过滤日志文件尾部，供 `exitwarden logs` 与 /api/logs 复用。
+    """Lines of the log file, filtered, for `exitwarden logs`, /api/syslogs and the self-test.
 
-    level/grep 都是对“格式化后整行”做子串过滤（level 匹配形如 " WARNING "，grep 大小写不敏感）。
-    文件不存在/不可读时返回一条提示行，绝不抛——日志查看本身不该再制造异常。"""
+    `level` and `grep` are substring filters on the formatted line: `level` matches the level
+    name between spaces (" WARNING "), `grep` ignores case. The last `lines` lines that pass are
+    returned, or all of them when `lines` is 0. When the file cannot be read the result is one
+    line that says so; nothing is raised, because looking at the log must not fail in turn."""
     path = _log_file or DEFAULT_LOG_FILE
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             buf = f.readlines()
     except OSError as e:
-        return [f"（无法读取日志 {path}：{e}）\n"]
+        return [f"Cannot read the log file {path}: {e}\n"]
     if level:
         token = f" {level.upper()} "
         buf = [ln for ln in buf if token in ln]

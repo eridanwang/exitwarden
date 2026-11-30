@@ -8,7 +8,7 @@
 </head>
 <body>
 
-<!-- 登录遮罩 -->
+<!-- Login overlay -->
 <div id="login" class="overlay hidden">
   <form class="login-card" onsubmit="doLogin(event)">
     <h2>🛡️ exitwarden 管理面板</h2>
@@ -20,7 +20,7 @@
 </div>
 
 <div id="app" class="hidden">
-  <!-- 顶部状态栏 -->
+  <!-- Status bar at the top -->
   <header>
     <div class="brand">🛡️ exitwarden <span class="muted">mihomo 透明代理网关</span></div>
     <div class="status">
@@ -33,10 +33,10 @@
     </div>
   </header>
 
-  <!-- 主机冲突告警（DNS 抢占 / 既有 VPN），由 /api/status 下发 -->
+  <!-- Host conflict warnings (a DNS service on port 53, an existing VPN), sent by /api/status -->
   <div id="warn-banner" class="warn-banner hidden"></div>
 
-  <!-- 标签页 -->
+  <!-- Tabs -->
   <nav class="tabs">
     <button class="tab active" data-tab="nodes" onclick="switchTab('nodes')">节点</button>
     <button class="tab" data-tab="rules" onclick="switchTab('rules')">路由分流</button>
@@ -46,7 +46,7 @@
   </nav>
 
   <main>
-    <!-- 节点 -->
+    <!-- Nodes -->
     <section id="tab-nodes" class="tab-pane">
       <fieldset style="margin-bottom:16px">
         <legend>订阅 <span class="muted small">（会定时自动更新）</span></legend>
@@ -73,7 +73,7 @@
       <p class="muted small">点击节点名前的圆点设为当前出口；拖动或 ↑↓ 调整顺序（顺序即测速/选择优先级）。订阅节点带有来源标记。</p>
     </section>
 
-    <!-- 路由 -->
+    <!-- Routing rules -->
     <section id="tab-rules" class="tab-pane hidden">
       <fieldset style="margin-bottom:16px">
         <legend>一键分流预设</legend>
@@ -102,7 +102,7 @@
       </div>
     </section>
 
-    <!-- 流量 -->
+    <!-- Traffic -->
     <section id="tab-traffic" class="tab-pane hidden">
       <div class="bar">
         <div class="speed">
@@ -123,7 +123,7 @@
         <pre id="log-box" class="codebox" style="margin-top:8px">点“刷新日志”加载…</pre></details>
     </section>
 
-    <!-- 设置 -->
+    <!-- Settings -->
     <section id="tab-settings" class="tab-pane hidden">
       <div class="grid">
         <fieldset>
@@ -138,7 +138,7 @@
           <label>AUTO 测速间隔 (秒) <input id="set-autointerval" type="number" min="30"></label>
           <label>AUTO 容差 (ms) <input id="set-autotol" type="number" min="0"></label>
           <label>TCP keep-alive 间隔 (秒，0=默认) <input id="set-keepalive" type="number" min="0"></label>
-          <label>TCP keep-alive idle time (seconds, 0 = mihomo's default) <input id="set-keepidle" type="number" min="0"></label>
+          <label>TCP keep-alive 空闲时间 (秒，0=mihomo 默认) <input id="set-keepidle" type="number" min="0"></label>
           <label class="row"><input id="set-tcpconc" type="checkbox"> tcp-concurrent（并发建连）</label>
           <label class="row"><input id="set-mux" type="checkbox"> mux 多路复用（vmess/vless/trojan 复用连接，减少握手；部分站点兼容性差）</label>
           <label class="row"><input id="set-noudp" type="checkbox"> 强制 TCP（禁用代理 UDP，浏览器不走 QUIC；hy2/tuic 不受影响）</label>
@@ -164,21 +164,20 @@
         <fieldset>
           <legend>全屋网关</legend>
           <label class="row"><input id="set-gateway" type="checkbox"> 开启全屋网关模式</label>
-          <label class="row"><input id="set-allowlan" type="checkbox"> Open only the proxy port to the local network (devices set this host as their HTTP/SOCKS proxy; no gateway routing)</label>
+          <label class="row"><input id="set-allowlan" type="checkbox"> 只把代理端口开放给局域网（设备把本机设为 HTTP/SOCKS 代理；不做网关转发）</label>
           <p class="muted small">开启后两种用法：<br>
             <b>① 最稳（推荐）</b>：在设备上把 HTTP/SOCKS 代理填成 <code><span id="gw-ip">树莓派IP</span>:<span id="gw-port">7890</span></code>，即开即用。<br>
             <b>② 进阶</b>：把设备的<b>网关指向树莓派</b>做透明代理（已自动配置 IP 转发与宽松反向路径过滤；依赖 TUN 转发能力，设好后请用该设备打开测 IP 网站确认走了代理）。<br>
             改完点“应用配置并重启”。</p>
         </fieldset>
         <fieldset>
-          <legend>Kill switch</legend>
-          <label class="row"><input id="set-killswitch" type="checkbox"> Block internet traffic while the exit node is unreachable</label>
-          <label>Check interval (seconds) <input id="set-ksinterval" type="number" min="5" max="3600"></label>
-          <label class="row"><input id="set-ksfirewall" type="checkbox"> Also block direct traffic while mihomo itself is not running (needs nftables)</label>
-          <p class="muted small">The exit node is tested at this interval. After two failed tests in a row, every connection
-            that is not local-network traffic is rejected, including traffic your rules send direct; the first successful test
-            lifts the block. This panel, SSH and other devices on the local network stay reachable throughout.
-            Save, then use “应用配置并重启”.</p>
+          <legend>断网保护</legend>
+          <label class="row"><input id="set-killswitch" type="checkbox"> 出口节点不可达时阻断外网流量</label>
+          <label>检测间隔 (秒) <input id="set-ksinterval" type="number" min="5" max="3600"></label>
+          <label class="row"><input id="set-ksfirewall" type="checkbox"> mihomo 自身未运行时也阻断直连流量（需要 nftables）</label>
+          <p class="muted small">按上述间隔检测出口节点。连续两次检测失败后，除局域网流量外的所有连接都会被拒绝，包括规则里设为直连的流量；之后第一次检测成功即解除阻断。
+            阻断期间，本面板、SSH 以及局域网内的其它设备仍可访问。
+            保存后点“应用配置并重启”。</p>
         </fieldset>
         <fieldset>
           <legend>DNS</legend>
@@ -198,7 +197,7 @@
             <input id="set-mirror" type="text" placeholder="如 https://ghproxy.com/"></label>
           <label>clash 外部控制器 <input id="set-ctrl" type="text"></label>
           <label>告警 Webhook（可空，公网 http(s)）<input id="set-webhook" type="text" placeholder="https://example.com/hook"></label>
-          <label class="row"><input id="set-cloudflared" type="checkbox"> Cloudflare Tunnel on this host: keep cloudflared connected next to the TUN (its edge addresses go direct)</label>
+          <label class="row"><input id="set-cloudflared" type="checkbox"> Cloudflare Tunnel 共存（让本机的 cloudflared 与 TUN 并存、保持连接；其边缘地址直连）</label>
           <p class="muted small">镜像用于 mihomo 二进制下载加速；外部控制器供面板做免重启切换与测速；Webhook 在订阅更新失败等事件触发（POST JSON）。</p>
         </fieldset>
       </div>
@@ -218,7 +217,7 @@
       </fieldset>
     </section>
 
-    <!-- 工具 -->
+    <!-- Tools -->
     <section id="tab-tools" class="tab-pane hidden">
       <div class="bar"><h3>实用工具</h3></div>
       <div class="bar">
@@ -230,7 +229,7 @@
       </div>
       <pre id="tools-out" class="codebox hidden"></pre>
 
-      <!-- 维护与自检 -->
+      <!-- Maintenance and self-test -->
       <fieldset style="margin-top:18px">
         <legend>维护与自检</legend>
         <div class="bar">
@@ -242,13 +241,13 @@
           <label class="btn">从文件恢复<input id="restore-file" type="file" accept="application/json,.json" style="display:none" onchange="restoreUpload(event)"></label>
         </div>
         <p class="muted small">备份含全部节点/订阅/规则/设置（含明文密码，妥善保管）。恢复会覆盖当前状态（经清洗后写入），恢复后需点右上角“应用配置并重启”。
-          Restoring leaves this panel's own port, address and password as they are; a file that is not an exitwarden backup is refused.</p>
+          已设面板密码时，恢复不会改动本面板自身的监听端口、监听地址和密码；不是 exitwarden 备份的文件会被拒绝。</p>
         <div id="selftest-out" class="selftest hidden"></div>
         <p class="muted small">“运行自检”体检当前<b>安装 / 服务 / 配置 / 节点 / 出口</b>是否正常，逐项给出通过/警告/失败。
           “恢复默认设置”把<b>设置页各项与分流预设、兜底策略</b>恢复出厂值（<b>不影响</b>节点、订阅、路由规则、面板密码与 clash 密钥），恢复后需点右上角“应用配置并重启”才生效。</p>
       </fieldset>
 
-      <!-- 危险操作 -->
+      <!-- Dangerous actions -->
       <fieldset style="margin-top:18px" class="danger-zone">
         <legend>危险操作</legend>
         <label class="row"><input id="uninstall-purge" type="checkbox"> 同时删除二进制、配置与 <code>/etc/exitwarden</code> 状态（--purge，<b>不可恢复</b>）</label>
@@ -262,7 +261,7 @@
   </main>
 </div>
 
-<!-- 添加/编辑节点弹窗 -->
+<!-- Dialog for adding and editing nodes -->
 <div id="modal" class="overlay hidden">
   <div class="modal-card" id="modal-card"></div>
 </div>

@@ -1,21 +1,22 @@
 'use strict';
 
-// ----------------------------------------------------------------- 基础
+// ----------------------------------------------------------------- Shared state and helpers
 let TOKEN = localStorage.getItem('exitwarden_token') || '';
 let STATE = { nodes: [], rules: [], settings: {}, webui: {}, active: '' };
 let DELAYS = {};
-let rulesDirty = false;          // 路由有未保存修改时为 true
+let rulesDirty = false;          // true while the routing tab has unsaved changes
 let toastTimer = null;
 
 async function api(method, path, body) {
-  // X-Requested-With：服务端对无 Origin 的请求要求该自定义头（CSRF 纵深防御，见 webui._guard_write）
+  // X-Requested-With: the server requires this custom header on a request that has no Origin or
+  // Referer (defence in depth against CSRF, see webui._guard_write).
   const opt = { method, headers: { 'X-Requested-With': 'exitwarden' } };
   if (TOKEN) opt.headers['Authorization'] = 'Bearer ' + TOKEN;
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   let r;
   try { r = await fetch(path, opt); }
-  catch (e) { return { ok: false, error: '网络错误' }; }   // 不抛：避免各 await 处未捕获的 promise 拒绝
-  if (r.status === 401) {           // token 失效/服务端重启：清掉并回到登录（返回而非抛，调用方按 !ok 处理）
+  catch (e) { return { ok: false, error: '网络错误' }; }   // not thrown, so an await needs no catch
+  if (r.status === 401) {           // token expired or server restarted: show the login, return !ok
     TOKEN = ''; localStorage.removeItem('exitwarden_token'); showLogin();
     return { ok: false, _unauth: true, error: '未登录' };
   }
@@ -31,20 +32,20 @@ function toast(msg, kind) {
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.add('hidden'), 2800);
 }
-// 统一处理“写操作”结果：成功提示 okMsg，失败显示后端 error
+// Reports the result of a write: okMsg on success, the backend's error on failure.
 function done(r, okMsg) {
   const ok = r && r.ok;
   toast(ok ? okMsg : ('失败：' + ((r && (r.error || r.message)) || '请重试')), ok ? 'ok' : 'err');
   return ok;
 }
 
-// ----------------------------------------------------------------- 鉴权
+// ----------------------------------------------------------------- Authentication
 async function boot() {
   const info = await fetch('/api/authinfo').then(r => r.json()).catch(() => ({ need_auth: false }));
   if (info.need_auth && !TOKEN) { showLogin(); return; }
   try {
     if (await loadState()) { showApp(); refreshStatus(); }
-  } catch (e) { /* 401 已弹出登录框 */ }
+  } catch (e) { /* on a 401, api() has already shown the login */ }
 }
 function showLogin() { stopTraffic(); el('login').classList.remove('hidden'); el('app').classList.add('hidden'); }
 function showApp() { el('login').classList.add('hidden'); el('app').classList.remove('hidden'); }
@@ -60,7 +61,7 @@ async function doLogin(e) {
 async function loadState() {
   const s = await api('GET', '/api/state');
   if (!s.ok) return false;
-  // 保住未保存的路由/预设/兜底策略编辑，避免被后台 loadState 覆盖丢失
+  // Unsaved edits to the rules, presets and fallback policy are kept across a reload of the state.
   const keepRules = rulesDirty ? STATE.rules : null;
   const keepPresets = rulesDirty ? ((STATE.settings || {}).presets || []) : null;
   const keepFinal = rulesDirty ? ((STATE.settings || {}).final) : null;
@@ -72,7 +73,7 @@ async function loadState() {
   return true;
 }
 
-// ----------------------------------------------------------------- 订阅
+// ----------------------------------------------------------------- Subscriptions
 function renderSubs() {
   const box = el('sub-list'); if (!box) return;
   const subs = STATE.subscriptions || [];
@@ -91,13 +92,15 @@ async function addSub() {
   const url = el('sub-url').value.trim();
   if (!url) { toast('请填订阅链接', 'err'); return; }
   toast('正在拉取订阅…');
-  const r = await api('POST', '/api/subs', { url, name: el('sub-name').value.trim() });
-  // /api/subs 即便拉取/解析失败也返回 ok:true（仅 count=0）——成功提示须以 count 为准（BUG-8）
+  const r = await api('POST', '/api/subs', { url, name: el('sub-name').value.trim() || '订阅' });
+  // /api/subs answers ok:true even when the fetch or the parse failed (count is 0 then), so the
+  // success message goes by count.
   if (r.ok && r.count) { el('sub-url').value = ''; el('sub-name').value = ''; await loadState(); toast(`订阅已添加，${r.count} 个节点已生效`, 'ok'); }
   else if (r.ok) { await loadState(); toast('订阅已添加，但未解析到节点：' + ((r.errors || []).slice(0, 2).join('；') || '请检查链接或格式'), 'err'); }
   else toast('添加失败：' + (r.error || ''), 'err');
 }
-// /api/subs/update 恒返回 ok:true，逐订阅失败被服务端吞掉——“已生效”只在确有节点更新时才说（FRONT-2）
+// /api/subs/update always answers ok:true, also when a subscription failed, so success is reported
+// only when the answer counts updated nodes.
 function reportSubUpdate(r, prefix) {
   if (r.ok && r.count) toast(`${prefix} ${r.count} 个节点并生效`, 'ok');
   else if (r.ok) toast('未更新到新节点，请检查订阅链接是否可访问', 'err');
@@ -115,7 +118,8 @@ async function updateAllSubs() {
   await loadState(); reportSubUpdate(r, '已更新共');
 }
 async function delSub(id) {
-  // 名字从 STATE 查，不拼进内联事件，避免订阅名里的引号造成存储型 XSS
+  // The name is looked up in STATE instead of being written into the inline handler, where a quote
+  // in a subscription name would be stored XSS.
   const sub = (STATE.subscriptions || []).find(x => x.id === id);
   if (!confirm(`删除订阅「${sub ? sub.name : id}」及其节点？`)) return;
   const r = await api('DELETE', '/api/subs/' + id);
@@ -127,9 +131,9 @@ async function saveSubInterval() {
   done(r, '已保存，自动更新间隔已生效');
 }
 
-// ----------------------------------------------------------------- 标签页
+// ----------------------------------------------------------------- Tabs
 function switchTab(name) {
-  // 离开“路由”页且有未保存修改时提醒，避免静默丢失
+  // Leaving the routing tab with unsaved changes asks first; the changes stay in the page, unsaved.
   const leavingRules = !el('tab-rules').classList.contains('hidden') && name !== 'rules';
   if (leavingRules && rulesDirty) {
     if (!confirm('路由有未保存的修改，切走后仍会保留但不会生效。继续切换？')) return;
@@ -137,10 +141,10 @@ function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
   el('tab-' + name).classList.remove('hidden');
-  if (name === 'traffic') startTraffic(); else stopTraffic();   // 仅在流量页轮询
+  if (name === 'traffic') startTraffic(); else stopTraffic();   // polls only on the traffic tab
 }
 
-// ----------------------------------------------------------------- 状态栏
+// ----------------------------------------------------------------- Status bar
 async function refreshStatus() {
   const s = await api('GET', '/api/status').catch(() => ({}));
   if (!s.ok) return;
@@ -153,11 +157,11 @@ async function refreshStatus() {
   const ks = s.kill_switch || {};                  // shown only while the kill switch is on
   const g = el('st-guard');
   if (g) {
-    g.textContent = 'Kill switch: ' + (ks.gate === 'open' ? 'open' : ks.gate === 'blocked' ? 'BLOCKED' : 'unknown');
+    g.textContent = '断网保护: ' + (ks.gate === 'open' ? '放行' : ks.gate === 'blocked' ? '已断网' : '未知');
     g.className = 'pill ' + (ks.enabled ? (ks.gate === 'open' ? 'ok' : 'bad') : 'hidden');
-    g.title = ks.enabled ? `watchdog ${ks.watchdog}` + (ks.firewall ? `, firewall ${ks.firewall}` : '') : '';
+    g.title = ks.enabled ? `节点监测: ${ks.watchdog}` + (ks.firewall ? `，防火墙: ${ks.firewall}` : '') : '';
   }
-  const wb = el('warn-banner');                    // CONFLICT-5：把 DNS/VPN 冲突告警显示出来（含定时器 apply 检测到的）
+  const wb = el('warn-banner');                    // host conflict warnings (DNS, VPN)
   if (wb) {
     const ws = s.warnings || [];
     wb.innerHTML = ws.map(w => `<div>⚠️ ${esc(w)}</div>`).join('');
@@ -167,7 +171,7 @@ async function refreshStatus() {
 
 let applying = false;
 async function applyConfig() {
-  if (applying) return;            // 防重复点击
+  if (applying) return;            // ignores clicks while an apply runs
   applying = true;
   toast('正在校验并应用…');
   try {
@@ -177,8 +181,8 @@ async function applyConfig() {
   } finally { applying = false; }
 }
 
-// ----------------------------------------------------------------- 节点
-// undefined=未测；null/<=0=测过但超时；其余=毫秒
+// ----------------------------------------------------------------- Nodes
+// undefined: not tested; null or <= 0: tested and timed out; otherwise milliseconds
 function delayClass(d) { return d === undefined ? '' : (d === null || d <= 0) ? 'bad' : d < 300 ? 'good' : d < 800 ? 'mid' : 'bad'; }
 function delayText(d) { return d === undefined ? '' : (d === null || d <= 0) ? '超时' : d + 'ms'; }
 
@@ -188,9 +192,9 @@ function renderNodes() {
   if (!STATE.nodes.length) { list.innerHTML = '<p class="muted">还没有节点，点击右上角“添加节点”，把 hy2 链接粘贴进去即可。</p>'; return; }
   // AUTO is the url-test group of the rendered config; it exists once there are two nodes.
   const autoRow = STATE.nodes.length > 1 ? `<div class="node ${STATE.auto_select ? 'active' : ''}">
-      <div class="dot" title="Use the fastest node" onclick="setActive('AUTO')"></div>
-      <div class="info"><div class="name">AUTO</div>
-        <div class="addr">The fastest node by periodic test; it changes by itself when another node becomes faster.</div></div>
+      <div class="dot" title="自动选用最快的节点" onclick="setActive('AUTO')"></div>
+      <div class="info"><div class="name">自动选择（AUTO）</div>
+        <div class="addr">定时测速选出最快的节点；有其它节点变得更快时会自动切换。</div></div>
     </div>` : '';
   list.innerHTML = autoRow + STATE.nodes.map(n => {
     const active = !STATE.auto_select && n.id === STATE.active;
@@ -223,7 +227,7 @@ function renderNodes() {
   enableDragOrder();
 }
 
-// 上移/下移（触屏也能用，弥补 HTML5 拖拽在移动端不触发）
+// Moves a node up or down. Unlike HTML5 drag and drop, the buttons also work on a touch screen.
 async function moveNode(id, dir) {
   const ids = STATE.nodes.map(n => n.id);
   const i = ids.indexOf(id), j = i + dir;
@@ -232,7 +236,7 @@ async function moveNode(id, dir) {
   STATE.nodes.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
   renderNodes();
   const r = await api('POST', '/api/nodes/order', { order: ids });
-  if (!r.ok) { toast('排序保存失败', 'err'); await loadState(); }   // 失败回滚到服务端真实顺序（FRONT-1）
+  if (!r.ok) { toast('排序保存失败', 'err'); await loadState(); }   // reloads the saved order
 }
 
 async function setActive(id) {
@@ -247,8 +251,8 @@ async function setActive(id) {
 
 async function deleteNode(id) {
   const n = STATE.nodes.find(x => x.id === id);
-  // 该节点若被别的链式出口当前置（dialer_proxy）引用：删除后那些出口在下次应用时会被跳过（不再下发）。
-  // 提前列出，避免用户困惑“我加的出口节点怎么没了”。
+  // Chained exits whose front node (dialer_proxy) is this node are left out of the config once it
+  // is deleted, so the confirmation lists them.
   const deps = STATE.nodes.filter(x => x.dialer_proxy === id);
   let msg = `删除节点「${n ? n.name : id}」？`;
   if (deps.length) {
@@ -268,7 +272,7 @@ async function testDelays() {
   else toast('测速需要 mihomo 正在运行', 'err');
 }
 
-// 添加节点（粘贴链接 -> 预览 -> 确认）
+// Adding nodes: paste links, preview, confirm.
 function openAddNodes() {
   el('modal-card').innerHTML = `
     <h3>添加节点</h3>
@@ -297,12 +301,12 @@ async function commitNodes() {
   closeModal();
   await loadState();
   const errs = (r.errors || []).length;
-  toast(`已添加 ${(r.added || []).length} 个节点${errs ? `（${errs} 行无法解析）` : ''}，记得”应用配置”`, 'ok');
+  toast(`已添加 ${(r.added || []).length} 个节点${errs ? `（${errs} 行无法解析）` : ''}，记得“应用配置”`, 'ok');
 }
 
-// 链式代理：添加 HTTP/SOCKS5 住宅 IP 代理作为「出口」。这类代理国内不可直连，
-// 须挂在某个国内可达的普通节点（前置代理）后面经 dialer-proxy 出网。
-// 前置下拉只列「自身非链式（无 dialer_proxy）」的节点——既是国内可达的中继，又天然防循环链。
+// Chained exit: an HTTP/SOCKS5 residential exit that cannot be reached directly from mainland
+// China, so it dials through an ordinary node that can (the front node, mihomo's dialer-proxy).
+// Only nodes that are not chained themselves (no dialer_proxy) are offered, which rules out loops.
 function frontOptions(excludeId, selectedId) {
   const fronts = STATE.nodes.filter(n => n.id !== excludeId && !n.dialer_proxy && n.server);
   if (!fronts.length) return '<option value="">（请先添加一个国内可达的节点作为前置）</option>';
@@ -354,10 +358,10 @@ async function commitChain() {
   const r = await api('POST', '/api/nodes', { node });
   if (!r.ok) { toast('添加失败：' + (r.error || ''), 'err'); return; }
   closeModal(); await loadState();
-  toast('已添加链式代理，记得”应用配置”', 'ok');
+  toast('已添加链式代理，记得“应用配置”', 'ok');
 }
 
-// 编辑节点：按协议显示对应字段
+// Editing a node: the fields shown depend on its protocol.
 const COMMON = [['name', '名称'], ['server', '服务器'], ['port', '端口', 'number']];
 const NET = [['network', '传输(tcp/ws/grpc)'], ['ws_path', 'ws 路径'], ['ws_host', 'ws Host'], ['grpc_service_name', 'grpc 服务名']];
 const ALPN = ['alpn', 'ALPN(逗号分隔,如 h3,h2)'];
@@ -376,7 +380,8 @@ const FIELDS_BY_TYPE = {
 };
 const TLS_TYPES = ['vless', 'vmess', 'trojan', 'http', 'socks5'];
 const CHAIN_TYPES = ['http', 'socks5'];
-// hy2/tuic 是 UDP 原生协议，无此开关. A chained exit (http/socks5) never carries UDP, so it has none either.
+// hy2 and tuic are UDP-native and have no UDP relay switch. A chained exit (http/socks5) never
+// carries UDP, so it has none either.
 const UDP_TYPES = ['vless', 'vmess', 'trojan', 'ss'];
 function editNode(id) {
   const n = STATE.nodes.find(x => x.id === id); if (!n) return;
@@ -404,7 +409,8 @@ const SUPPORTED_NET = ['', 'tcp', 'ws', 'grpc', 'httpupgrade'];
 async function saveNode(id) {
   const patch = {};
   const inputs = [...el('modal-card').querySelectorAll('input[data-k]')];
-  // 传输类型只支持这些；h2/http/quic 写进去会被静默当 tcp 连而失败，提前拦下并提示
+  // Only these transports are supported. h2, http or quic would be dialled as plain tcp and fail,
+  // so the value is refused here with a message.
   const netI = inputs.find(i => i.dataset.k === 'network');
   if (netI && !SUPPORTED_NET.includes(netI.value.trim().toLowerCase())) {
     toast('传输只支持 tcp/ws/grpc/httpupgrade', 'err'); return;
@@ -414,7 +420,8 @@ async function saveNode(id) {
     const v = i.value;
     if (k === 'port' || k === 'alter_id') { patch[k] = parseInt(v) || (k === 'port' ? 443 : 0); return; }
     if (k === 'alpn') { patch.alpn = v.split(',').map(x => x.trim()).filter(Boolean); return; }
-    // 表单内渲染的字段一律回写（含空串），让用户能清空某字段；服务端各 builder 对空值有兜底
+    // Every field in the form is sent back, an empty one included, so a field can be cleared; the
+    // server's builders have a default for an empty value.
     patch[k] = v;
   });
   patch.skip_cert_verify = el('ed-skip').checked;
@@ -431,7 +438,7 @@ async function saveNode(id) {
 }
 function closeModal() { el('modal').classList.add('hidden'); }
 
-// 拖动排序
+// Reordering by drag and drop
 let dragId = null;
 function enableDragOrder() {
   el('node-list').querySelectorAll('.node').forEach(row => {
@@ -446,44 +453,45 @@ function enableDragOrder() {
       STATE.nodes.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
       renderNodes();
       const r = await api('POST', '/api/nodes/order', { order: ids });
-      if (!r.ok) { toast('排序保存失败', 'err'); await loadState(); }   // 失败回滚（FRONT-1）
+      if (!r.ok) { toast('排序保存失败', 'err'); await loadState(); }   // reloads the saved order
     });
   });
 }
 
-// ----------------------------------------------------------------- 路由规则
+// ----------------------------------------------------------------- Routing rules
 const RULE_TYPES = [['auto', '自动判别'], ['domain-suffix', '域名后缀'], ['domain', '精确域名'],
   ['domain-keyword', '关键词'], ['domain-wildcard', '通配符'], ['ip-cidr', 'IP段'], ['geoip', 'GEOIP'],
   ['geosite', 'GEOSITE'], ['process-name', '进程名']];
 
-// 与服务端 config_gen.classify_rule 保持一致，确保“生成规则”预览即最终结果
-// 前导零（如 010.0.0.1）被 Python ipaddress 视为非法，前端也一并拒绝以对齐判别
-// 校验 IPv4(/掩码)：4 段 0-255、无前导零；掩码 0-32。与 Python ipaddress 边界对齐
+// These checks mirror the server's config_gen.classify_rule, so the "生成规则" preview shows the
+// rule the server writes. IPv4 with an optional /prefix: four octets 0-255 with no leading zero
+// (Python's ipaddress rejects 010.0.0.1) and a prefix of 0-32.
 function isIPv4(v) {
   const parts = v.split('/'); if (parts.length > 2) return false;
   const p = parts[0].split('.');
   if (!(p.length === 4 && p.every(o => /^\d+$/.test(o) && +o <= 255 && (o === '0' || o[0] !== '0')))) return false;
   return parts[1] === undefined || (/^\d+$/.test(parts[1]) && +parts[1] <= 32);
 }
-// 校验 IPv6(/掩码)：最多一个 '::'，否则需正好 8 段；掩码 0-128。拒绝 dead:beef 这类不完整地址
+// IPv6 with an optional /prefix: at most one '::', and exactly 8 groups without it; prefix 0-128.
+// An incomplete address such as dead:beef is rejected.
 function isIPv6(v) {
   const parts = v.split('/'); if (parts.length > 2) return false;
   if (parts[1] !== undefined && !(/^\d+$/.test(parts[1]) && +parts[1] <= 128)) return false;
   const h = parts[0];
-  // 允许 '.'：覆盖 IPv4-mapped/嵌入式 IPv6（如 ::ffff:1.2.3.4），与服务端 ipaddress 一致
+  // '.' is allowed for an embedded IPv4 address (::ffff:1.2.3.4), as in the server's ipaddress.
   if (!h.includes(':') || !/^[0-9a-fA-F:.]+$/.test(h)) return false;
   if (h.split('::').length > 2) return false;
-  // DC-8：每个 hextet 必须是 1-4 位十六进制；嵌入式 IPv4 只允许出现在最后一段。
-  // 否则 12345::1 / 1.2.3.4.5::1 这类会被前端判为合法、预览成 IP-CIDR，但服务端 ipaddress 拒绝、整条规则被悄悄丢弃。
+  // Each group is 1-4 hex digits and an embedded IPv4 address may only be the last group; otherwise
+  // 12345::1 or 1.2.3.4.5::1 would preview as IP-CIDR although the server's ipaddress rejects them.
   const segs = h.split(':');
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
-    if (s === '') continue;                       // '::' 产生的空段
+    if (s === '') continue;                       // the empty group that '::' produces
     if (s.includes('.')) { if (i !== segs.length - 1 || !isIPv4(s)) return false; }
     else if (!/^[0-9a-fA-F]{1,4}$/.test(s)) return false;
   }
-  // 嵌入式 IPv4 段计 2 个 hextet：完整形式 0:0:0:0:0:ffff:1.2.3.4 共 8 个 hextet（与服务端 ipaddress 一致，
-  // 不再因无 '::' 的内嵌 IPv4 形式被前端误判为非法）
+  // An embedded IPv4 address counts as two groups, so the full form 0:0:0:0:0:ffff:1.2.3.4 has 8,
+  // as in the server's ipaddress.
   const hextets = segs.reduce((n, s) => n + (s === '' ? 0 : (s.includes('.') ? 2 : 1)), 0);
   return h.includes('::') ? hextets <= 7 : hextets === 8;
 }
@@ -491,33 +499,37 @@ function classifyRule(value, rtype) {
   value = (value || '').trim(); rtype = (rtype || 'auto').toLowerCase();
   // The server refuses a comma anywhere, and whitespace outside a process name: mihomo splits a
   // rule line on commas.
-  if (value.includes(',') || (rtype !== 'process-name' && /\s/.test(value))) return ['(invalid value · not accepted)', value];
-  const mb = value.match(/^\[([0-9a-fA-F:]+)\](\/\d+)?$/);   // 先剥 [..] IPv6 字面量（与服务端一致）
+  if (value.includes(',') || (rtype !== 'process-name' && /\s/.test(value))) return ['(非法取值 · 保存会被拒绝)', value];
+  // As on the server: the brackets of an IPv6 literal are stripped, and a zone id (%eth0) is
+  // dropped only when the rest is an IP, because a domain or keyword may contain '%'.
+  const mb = value.match(/^\[([0-9a-fA-F:]+)\](\/\d+)?$/);
   if (mb) value = mb[1] + (mb[2] || '');
-  if (value.includes('%')) {                                 // 去 IPv6 zone-id（%eth0）——仅当剥后确为 IP 才剥，
-    const z = value.replace(/%[^/]+/, '');                   // 与服务端 classify_rule 一致，避免误伤含 '%' 的域名/关键词
+  if (value.includes('%')) {
+    const z = value.replace(/%[^/]+/, '');
     if (isIPv4(z) || isIPv6(z)) value = z;
   }
   const map = { domain: 'DOMAIN', 'domain-suffix': 'DOMAIN-SUFFIX', suffix: 'DOMAIN-SUFFIX', 'domain-keyword': 'DOMAIN-KEYWORD', keyword: 'DOMAIN-KEYWORD', 'domain-wildcard': 'DOMAIN-WILDCARD', wildcard: 'DOMAIN-WILDCARD', 'ip-cidr': 'IP-CIDR', ip: 'IP-CIDR', geoip: 'GEOIP', geosite: 'GEOSITE', 'process-name': 'PROCESS-NAME' };
-  if (rtype !== 'auto' && map[rtype]) {       // 已知显式类型
+  if (rtype !== 'auto' && map[rtype]) {       // a known explicit type
     let kind = map[rtype];
     if (kind === 'IP-CIDR') {
-      // 显式 IP 但取值非法：服务端会直接丢弃该规则，预览如实提示而非伪装成有效 IP-CIDR
-      if (!(isIPv4(value) || isIPv6(value))) return ['(非法 IP/CIDR · 会被忽略)', value];
+      // An explicit IP type whose value is not an IP or CIDR: the server makes no rule of it, and
+      // the preview says so instead of showing an IP-CIDR line.
+      if (!(isIPv4(value) || isIPv6(value))) return ['(非法 IP/CIDR · 保存会被拒绝)', value];
       if (!value.includes('/')) value += isIPv6(value) ? '/128' : '/32';
     }
     return [kind, value];
   }
-  // auto（未知显式类型也回退到此，和服务端一致）
+  // auto (an unknown explicit type also ends up here, as on the server)
   if (isIPv4(value) || isIPv6(value)) { if (!value.includes('/')) value += isIPv6(value) ? '/128' : '/32'; return ['IP-CIDR', value]; }
-  // 与服务端 classify_rule 对齐（STYLE-1）：*.cn -> DOMAIN-SUFFIX,cn；剥前缀后为空(*.)或仍含通配(*.*) -> 通配字面量
+  // As in the server's classify_rule: *.cn becomes DOMAIN-SUFFIX,cn; when nothing is left after the
+  // prefix (*.) or a wildcard remains (*.*), the whole value is a DOMAIN-WILDCARD.
   if (value.startsWith('*.')) {
     const sub = value.slice(2);
     if (sub && !sub.includes('*') && !sub.includes('?')) return ['DOMAIN-SUFFIX', sub];
     return ['DOMAIN-WILDCARD', value];
   }
   if (value.includes('*') || value.includes('?')) return ['DOMAIN-WILDCARD', value];
-  if (value.startsWith('.')) { const sub = value.slice(1); return sub ? ['DOMAIN-SUFFIX', sub] : ['(空值·会被忽略)', value]; }
+  if (value.startsWith('.')) { const sub = value.slice(1); return sub ? ['DOMAIN-SUFFIX', sub] : ['(非法取值 · 保存会被拒绝)', value]; }
   if (!value) return ['(空值·会被忽略)', value];
   if (value.includes('.')) return ['DOMAIN-SUFFIX', value];
   return ['DOMAIN-KEYWORD', value];
@@ -525,10 +537,10 @@ function classifyRule(value, rtype) {
 function genRule(r) {
   if (!(r.value || '').trim()) return '';
   const [kind, val] = classifyRule(r.value, r.type);
-  if (kind.startsWith('(')) return kind;        // 标记类（非法 IP / 空值·会被忽略）直接显示，不拼成假规则
+  if (kind.startsWith('(')) return kind;        // a "(...)" marker is shown as it is, not as a rule
   const nosuf = kind === 'IP-CIDR' ? ',no-resolve' : '';
-  // 指定节点（高级分流：该域名走某节点，如住宅/前置）。前端预览用原始 name；
-  // 实际配置用去重后的显示名（重名时可能略有不同，以"预览生成的配置"为准）。
+  // A rule can name one node (a residential exit, a front node). The preview shows the node's name
+  // as entered; the config uses its deduplicated display name, which "预览生成的配置" shows.
   if ((r.policy || '').toUpperCase() === 'NODE' || r.node) {
     const n = (STATE.nodes || []).find(x => x.id === r.node);
     return n ? `${kind},${val},${n.name}${nosuf}` : `${kind},${val},(节点缺失·会被忽略)${nosuf}`;
@@ -570,19 +582,32 @@ function renderRules() {
   el('final-policy').value = (STATE.settings.final || 'PROXY');
   renderPresets();
 }
+// The panel's own labels for the rule presets, by key. A key without an entry here is shown with
+// the name and description that the backend sends in preset_catalog.
+const PRESET_LABELS = new Map([
+  ['ads', { name: '广告拦截', desc: '拦截广告与追踪域名' }],
+  ['streaming', { name: '流媒体走代理', desc: 'Netflix/YouTube/Disney 等强制走节点' }],
+  ['google', { name: 'Google 走代理', desc: 'Google 全系走节点' }],
+  ['telegram', { name: 'Telegram 走代理', desc: 'Telegram 域名与 IP 走节点' }],
+  ['apple_cn', { name: 'Apple 国内直连', desc: 'Apple 中国区资源直连' }],
+  ['cn_direct', { name: '大陆直连(IP+域名)', desc: '中国大陆 IP 与域名直连（比默认更全）' }],
+]);
 function renderPresets() {
   const box = el('preset-list'); if (!box) return;
   const on = new Set((STATE.settings || {}).presets || []);
-  box.innerHTML = (STATE.preset_catalog || []).map(p =>
-    `<label class="row" title="${esc(p.desc)}"><input type="checkbox" class="preset-cb" value="${esc(p.key)}" onchange="presetChanged()" ${on.has(p.key) ? 'checked' : ''}> ${esc(p.name)}</label>`).join('');
+  box.innerHTML = (STATE.preset_catalog || []).map(p => {
+    const label = PRESET_LABELS.get(p.key) || p;
+    return `<label class="row" title="${esc(label.desc)}"><input type="checkbox" class="preset-cb" value="${esc(p.key)}" onchange="presetChanged()" ${on.has(p.key) ? 'checked' : ''}> ${esc(label.name)}</label>`;
+  }).join('');
 }
-// 勾选预设即标记“未保存”并同步进 STATE，避免后续 loadState 把勾选覆盖丢失
+// Ticking a preset marks the rules as unsaved and copies the selection into STATE, so that a later
+// loadState keeps it.
 function presetChanged() {
   rulesDirty = true;
   if (!STATE.settings) STATE.settings = {};
   STATE.settings.presets = [...document.querySelectorAll('.preset-cb:checked')].map(c => c.value);
 }
-// 兜底策略改动也纳入 dirty 保护，避免后台 loadState 静默丢弃未保存的 final
+// A changed fallback policy is kept across loadState in the same way, until it is saved.
 function finalChanged() {
   rulesDirty = true;
   if (!STATE.settings) STATE.settings = {};
@@ -592,14 +617,15 @@ function ruleEdited(i, key, val) {
   STATE.rules[i][key] = val;
   rulesDirty = true;
   if (key === 'policy') {
-    // 切到/离开“指定节点”要增删节点下拉，整行重渲染（下拉切换不涉及文本输入焦点）
+    // Switching to or from "指定节点" adds or removes the node select, so the rows are rendered
+    // again; no text input has the focus during a select change.
     // A node target belongs to policy NODE only; any other policy drops it.
     if ((val || '').toUpperCase() !== 'NODE') delete STATE.rules[i].node;
     else if (!STATE.rules[i].node) STATE.rules[i].node = '';
     renderRules();
     return;
   }
-  // 仅刷新该行的“生成规则”预览，避免输入时文本输入框丢焦
+  // Only this row's "生成规则" preview is refreshed, so the text input keeps the focus.
   const row = el('rule-list').querySelector(`.rule-row[data-i="${i}"] .gen`);
   if (row) row.textContent = genRule(STATE.rules[i]);
 }
@@ -608,7 +634,8 @@ function delRule(i) { STATE.rules.splice(i, 1); rulesDirty = true; renderRules()
 async function saveRules() {
   const rules = STATE.rules.filter(r => (r.value || '').trim()).map(r => {
     const out = { value: r.value, type: r.type || 'auto', policy: (r.policy || 'PROXY') };
-    // 指定节点：带有效 node id 才下发；空/缺则回落 policy（服务端 rule_to_mihomo 也以 node 为准）
+    // The node id is sent only for policy NODE with a node chosen. The server's rule_to_mihomo goes
+    // by the node when a rule has one, and by the policy otherwise.
     if ((r.policy || '').toUpperCase() === 'NODE' && r.node) out.node = r.node;
     return out;
   });
@@ -619,7 +646,7 @@ async function saveRules() {
   else toast('保存失败：' + ((r1.error || r2.error) || ''), 'err');
 }
 
-// ----------------------------------------------------------------- 设置
+// ----------------------------------------------------------------- Settings
 function renderSettings() {
   const s = STATE.settings;
   el('set-up').value = parseInt(s.default_up) || 20;
@@ -646,7 +673,7 @@ function renderSettings() {
   el('set-fakeip').value = s.fake_ip_range || '198.18.0.1/16';
   el('set-dns').value = (s.dns_nameservers || []).join('\n');
   el('set-dnscn').value = (s.dns_china || []).join('\n');
-  if (el('set-hijack')) el('set-hijack').value = (s.tun_dns_hijack || []).join('\n');     // FEAT-1
+  if (el('set-hijack')) el('set-hijack').value = (s.tun_dns_hijack || []).join('\n');
   if (el('set-autoredirect')) el('set-autoredirect').checked = s.tun_auto_redirect !== false;
   if (el('set-respectrules')) el('set-respectrules').checked = !!s.dns_respect_rules;
   el('set-mirror').value = s.github_mirror || '';
@@ -655,7 +682,8 @@ function renderSettings() {
   el('web-port').value = (STATE.webui || {}).port || 8088;
   el('web-bind').value = (STATE.webui || {}).bind || '0.0.0.0';
   el('web-pw').value = '';
-  if (el('web-pw-clear')) el('web-pw-clear').checked = false;   // FRONT-3：渲染时复位“取消密码”勾选，避免粘连误清密码
+  // Unticked on every render, so that a tick left in place cannot clear the password by mistake.
+  if (el('web-pw-clear')) el('web-pw-clear').checked = false;
   const hint = el('web-pw-hint');
   if (hint) hint.textContent = (STATE.webui || {}).has_password ? '当前已设密码' : '当前未设密码（仅本机可访问）';
 }
@@ -684,7 +712,7 @@ async function saveSettings() {
     fake_ip_range: el('set-fakeip').value.trim(),
     dns_nameservers: lines(el('set-dns').value),
     dns_china: lines(el('set-dnscn').value),
-    // FEAT-1：TUN DNS 劫持目标与 nftables auto-redirect 现可在面板改（清空 hijack=不劫持，与 Pi-hole 共存）
+    // An empty hijack list means no DNS hijacking, for a host that runs its own resolver (Pi-hole).
     tun_dns_hijack: el('set-hijack') ? lines(el('set-hijack').value) : (STATE.settings.tun_dns_hijack || ['any:53']),
     tun_auto_redirect: el('set-autoredirect') ? el('set-autoredirect').checked : true,
     dns_respect_rules: el('set-respectrules') ? el('set-respectrules').checked : false,
@@ -699,8 +727,8 @@ async function saveSettings() {
 async function saveWebui() {
   const body = { port: parseInt(el('web-port').value) || 8088, bind: el('web-bind').value.trim() };
   const pw = el('web-pw').value;
-  if (el('web-pw-clear').checked) body.password = '';   // 勾选=取消密码
-  else if (pw !== '') body.password = pw;                // 否则非空才修改
+  if (el('web-pw-clear').checked) body.password = '';   // ticked: the password is removed
+  else if (pw !== '') body.password = pw;                // otherwise changed only when not empty
   const r = await api('PUT', '/api/webui', body);
   if (done(r, '面板设置已保存（端口/地址改动需重启面板服务）')) { el('web-pw').value = ''; el('web-pw-clear').checked = false; await loadState(); }
 }
@@ -709,7 +737,7 @@ async function logout() {
   TOKEN = ''; localStorage.removeItem('exitwarden_token'); showLogin();
 }
 
-// ----------------------------------------------------------------- 工具
+// ----------------------------------------------------------------- Tools
 async function showConfig() {
   const r = await api('GET', '/api/config');
   const box = el('tools-out'); box.classList.remove('hidden'); box.textContent = r.config || r.error || '';
@@ -718,19 +746,20 @@ async function exportLinks() {
   const r = await api('GET', '/api/export');
   const box = el('tools-out'); box.classList.remove('hidden'); box.textContent = (r.links || []).join('\n') || '（无节点）';
 }
-// exitwarden 自身系统日志（异常/错误追溯，区别于流量页的 mihomo journal）
+// exitwarden's own log, for tracing errors (the traffic tab shows mihomo's journal).
 async function showSysLogs() {
   const r = await api('GET', '/api/syslogs?n=300');
   const box = el('tools-out'); box.classList.remove('hidden');
   box.textContent = (r.logs || []).join('') || r.error || '（无日志）';
 }
 async function serviceAction(action) {
-  if (action !== 'restart' && !confirm(`确定 ${action} mihomo 服务？`)) return;
+  const verb = { restart: '重启', stop: '停止', start: '启动' }[action] || action;
+  if (action !== 'restart' && !confirm(`确定${verb} mihomo 服务？`)) return;
   const r = await api('POST', '/api/service', { action });
-  if (done(r, '已执行 ' + action)) setTimeout(refreshStatus, 1200);
+  if (done(r, `已${verb} mihomo`)) setTimeout(refreshStatus, 1200);
 }
 
-// ----------------------------------------------------------------- 维护 / 自检 / 卸载（FEAT-2/3/4）
+// ----------------------------------------------------------------- Maintenance, self-test, uninstall
 const ST_SYM = { ok: '✓', warn: '!', fail: '✗', skip: '–' };
 async function runSelfTest() {
   const box = el('selftest-out'); box.classList.remove('hidden');
@@ -750,7 +779,7 @@ async function restoreDefaults() {
   const r = await api('POST', '/api/restore-defaults');
   if (done(r, r.message || '已恢复默认设置')) await loadState();
 }
-// 完整状态备份/恢复（含节点凭据，妥善保管）
+// Backup and restore of the whole state. The backup contains node credentials.
 async function backupDownload() {
   const r = await api('GET', '/api/backup');
   if (!r.ok || !r.state) { if (!r._unauth) toast('失败：' + (r.error || '请重试'), 'err'); return; }
@@ -782,14 +811,15 @@ async function doUninstall() {
   const r = await api('POST', '/api/uninstall', { confirm: true, purge: purge });
   if (!r || !r.ok) { toast('失败：' + ((r && (r.error || r.message)) || '请重试'), 'err'); return; }
   stopTraffic();
-  // 卸载会停掉面板服务，本页面随即失联——直接替换为终态提示，避免后续请求一片红错
+  // Uninstalling stops the panel service, so this page loses its backend: it is replaced by a final
+  // notice instead of showing one failed request after another.
   el('app').innerHTML = '<div style="max-width:560px;margin:80px auto;text-align:center;line-height:1.7" class="muted">' +
     '<h2>exitwarden 正在卸载</h2><p>卸载已在后台独立进程执行，本面板随即下线。</p><p>' +
     (purge ? '已选择 <b>purge</b>：二进制、配置与全部状态将一并删除。' : '已保留 <code>/etc/exitwarden</code> 状态，可重装恢复。') +
     '</p><p class="small">如需确认结果，可在树莓派上运行 <code>systemctl status mihomo exitwarden-web</code>。</p></div>';
 }
 
-// ----------------------------------------------------------------- 流量面板
+// ----------------------------------------------------------------- Traffic
 function humanBytes(n) {
   n = n || 0; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
@@ -804,7 +834,7 @@ async function pollTraffic() {
   el('traffic-hint').textContent = '数据每 2 秒刷新。';
   if (prevTraffic) {
     const dt = (now - prevTraffic.t) / 1000 || 1;
-    // Math.max(0,…)：mihomo 重启后累计值归零，差值会变负，钳到 0 避免显示负速度
+    // Math.max(0, …): a restart of mihomo resets the totals, which would give a negative speed.
     el('sp-up').textContent = humanBytes(Math.max(0, r.up_total - prevTraffic.up) / dt);
     el('sp-down').textContent = humanBytes(Math.max(0, r.down_total - prevTraffic.down) / dt);
   }
@@ -829,7 +859,7 @@ async function closeAllConns() {
   done(r, '已断开'); pollTraffic();
 }
 
-// 离开页面时若有未保存的路由修改则提醒
+// Leaving the page with unsaved routing changes asks first.
 window.addEventListener('beforeunload', (e) => {
   if (rulesDirty) { e.preventDefault(); e.returnValue = ''; }
 });

@@ -1,18 +1,24 @@
-"""exitwarden 命令行入口： python3 -m exitwarden <命令>
+"""The exitwarden command line: python3 -m exitwarden <command>
 
-  install / wizard   交互式一键部署向导
-  web                启动 WebUI 管理面板（--port / --bind）
-  apply              重新生成并应用配置（校验 + 重启 mihomo）
-  status             查看服务状态与当前出口 IP
-  restart/start/stop 控制 mihomo 服务
-  config             打印将会生成的 mihomo 配置
-  add                从链接快速添加节点并应用（--apply）
-  selftest           运行期健康自检（安装/服务/配置/出口是否正常）
-  restore-defaults   把设置恢复出厂默认（不动节点/订阅/规则/面板密码）
-  uninstall          卸载（--purge 同时删除二进制与配置）
-  guard              kill switch watchdog (run as a service; --once checks a single time)
+  install / wizard   interactive deployment wizard
+  web                run the management panel (--port, --bind)
+  apply              generate the config again and apply it (check it, then restart mihomo)
+  status             service status and the selected exit (--ip also probes the exit IP)
+  restart/start/stop control the mihomo service
+  config             print the mihomo config that would be generated
+  add                add nodes from links (--apply applies them)
+  sub                subscriptions: list, add, update, del
+  selftest           self-test of the running deployment (installation, services, config, exit)
+  restore-defaults   restore the default settings (nodes, subscriptions, rules and the panel
+                     password stay)
+  uninstall          uninstall (--purge also deletes the binary, the config and the state)
+  version            print the version
+  logs               show exitwarden's own log
+  backup             print the whole state as JSON, for a backup
+  restore            restore the state from a backup file (--apply applies it)
+  update             make sure a working mihomo binary is installed (--code also updates the code)
   import-pihy2       take over the state of a pi-hy2 installation (--apply applies it)
-  version            版本
+  guard              kill switch watchdog (run as a service; --once checks a single time)
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ def cmd_web(args):
 
 
 def cmd_apply(args):
-    with state_lock():                       # 与 WebUI/订阅定时更新互斥，读到一致快照
+    with state_lock():                       # excludes panel and subscription-timer writes
         store = Store()
         ok, msg = manager.apply_config(store, restart=not args.no_restart)
     print(msg)
@@ -47,31 +53,33 @@ def cmd_apply(args):
 def cmd_status(args):
     st = manager.service_status("mihomo")
     web = manager.service_status("exitwarden-web")
-    print(f"mihomo        : {st['active']} / 开机自启 {st['enabled']}")
-    print(f"exitwarden-web: {web['active']} / 开机自启 {web['enabled']}")
+    print(f"mihomo        : {st['active']} / start at boot: {st['enabled']}")
+    print(f"exitwarden-web: {web['active']} / start at boot: {web['enabled']}")
     store = Store()
-    current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "无")
-    print(f"节点数        : {len(store.data['nodes'])}  当前: {current}")
+    current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "none")
+    print(f"Nodes         : {len(store.data['nodes'])}  selected exit: {current}")
     ks = manager.kill_switch_status(store.data["settings"])
     if ks["enabled"]:
-        print(f"kill switch: gate {ks['gate']}, watchdog {ks['watchdog']}"
+        print(f"Kill switch   : gate {ks['gate']}, watchdog {ks['watchdog']}"
               + (f", firewall {ks['firewall']}" if "firewall" in ks else ""))
     if args.ip:
-        print(f"出口 IP       : {manager.current_ip(timeout=6, retries=2)}")  # 限定重试/超时，避免出口失败时阻塞太久
-    print("\n最近日志：")
+        # The timeout and the retries are bounded, so that a dead exit does not hold the command up.
+        print(f"Exit IP       : {manager.current_ip(timeout=6, retries=2)}")
+    print("\nRecent mihomo log:")
     print(manager.journal("mihomo", 15))
 
 
 def cmd_service(args):
     manager.service_action("mihomo", args.action)
-    print(f"已对 mihomo 执行 {args.action}")
+    print(f"Asked systemd to {args.action} mihomo")
 
 
 def cmd_config(args):
     store = Store()
     cfg = store.render_config()
-    # 默认脱敏节点密码/UUID/混淆密码与 clash 密钥（与 WebUI 的 /api/config 一致），
-    # 避免 `exitwarden config | tee` 等把凭据泄露到日志/滚屏。--with-secrets 显示全部明文。
+    # Node credentials and the controller secret are redacted unless --with-secrets is given, as
+    # in the panel's /api/config, so that `exitwarden config | tee` and the like do not put them
+    # into a log or the scrollback.
     if not getattr(args, "with_secrets", False):
         cfg = config_gen.redact_secrets(cfg)
     print(cfg)
@@ -84,18 +92,18 @@ def cmd_add(args):
     for e in errs:
         print("  " + e)
     if not nodes:
-        print("没有解析到节点")
+        print("No nodes were found in the input")
         sys.exit(1)
     with state_lock():
         store = Store()
         added = store.add_nodes(nodes)
         store.save()
         for n in added:
-            print(f"已添加：{n['name']}  {n['server']}:{n['port']}")
+            print(f"Added node {n['name']} ({n['server']}:{n['port']})")
         if args.apply:
             ok, msg = manager.apply_config(store)
             print(msg)
-            if not ok:                       # 应用失败要反映到退出码，便于脚本/CI 感知（CLI-3）
+            if not ok:                       # a failed apply shows in the exit code
                 sys.exit(1)
 
 
@@ -105,30 +113,32 @@ def cmd_uninstall(args):
 
 def cmd_selftest(args):
     result = manager.self_test(Store(), probe_ip=not args.quick)
-    sym = {"ok": "✓", "warn": "!", "fail": "✗", "skip": "–"}
+    sym = {"ok": "ok", "warn": "warn", "fail": "FAIL", "skip": "skip"}
     for c in result["checks"]:
-        line = f"  {sym.get(c['status'], '?')} {c['label']}"
+        line = f"  {sym.get(c['status'], '?'):<4} {c['label']}"
         if c["detail"]:
-            line += f"：{c['detail']}"
+            line += f": {c['detail']}"
         print(line)
     s = result["summary"]
-    print(f"\n自检完成：通过 {s['ok']} / 警告 {s['warn']} / 失败 {s['fail']} / 跳过 {s['skip']}")
-    sys.exit(0 if result["ok"] else 1)   # 有失败项即非零退出，便于脚本/CI 感知
+    print(f"\nSelf-test finished: {s['ok']} passed, {s['warn']} with warnings, "
+          f"{s['fail']} failed, {s['skip']} skipped")
+    sys.exit(0 if result["ok"] else 1)   # non-zero when a check failed, for scripts and CI
 
 
 def cmd_restore_defaults(args):
-    with state_lock():                   # 与面板/订阅定时器互斥，避免半写状态
+    with state_lock():                   # excludes panel and subscription-timer writes
         store = Store()
         store.restore_default_settings()
         store.save()
-    print("已把设置恢复为出厂默认（保留节点 / 订阅 / 路由规则 / 面板密码 / clash 密钥）。")
+    print("Settings restored to their defaults; nodes, subscriptions, routing rules, the panel "
+          "password and the controller secret are kept")
     if args.apply:
-        ok, msg = manager.apply_config(Store())   # 慢 IO 放锁外
+        ok, msg = manager.apply_config(Store())   # slow I/O, outside the lock
         print(msg)
         if not ok:
             sys.exit(1)
     else:
-        print("提示：运行 `exitwarden apply` 或在面板点“应用配置并重启”后生效。")
+        print("Run `exitwarden apply`, or apply the config in the panel, for this to take effect")
 
 
 def cmd_sub(args):
@@ -137,12 +147,14 @@ def cmd_sub(args):
         store = Store()
         subs = store.data.get("subscriptions", [])
         if not subs:
-            print("（无订阅）")
+            print("No subscriptions")
         for s in subs:
-            print(f"  {s['id']}  {s['name']}  节点{s['count']}  更新于 {s['updated'] or '从未'}\n      {s['url']}")
+            print(f"  {s['id']}  {s['name']}  nodes: {s['count']}  "
+                  f"updated: {s['updated'] or 'never'}\n      {s['url']}")
         return
-    # 与 webui 一致：网络抓取/apply 等慢 IO 放锁外，state_lock 只罩内存读改写+存盘，
-    # 避免订阅定时器在锁内做长时间抓取而阻塞面板（跨进程 fcntl 锁）。
+    # As in the panel, slow I/O (fetching, applying) stays outside state_lock, which covers only
+    # reading, changing and saving the state. The lock is shared between processes (fcntl), so a
+    # subscription timer that fetched while holding it would block the panel.
     _cmd_sub_mutate(args, action)
 
 
@@ -154,63 +166,65 @@ def _apply_outside_lock() -> bool:
 
 def _cmd_sub_mutate(args, action):
     if action == "add":
-        nodes, errs = manager.fetch_sub_nodes(args.url) if args.url else ([], ["缺少订阅 URL"])
+        nodes, errs = manager.fetch_sub_nodes(args.url) if args.url else (
+            [], ["No subscription URL was given"])
         with state_lock():
             store = Store()
-            sub = store.add_subscription(args.name or "订阅", args.url)
+            sub = store.add_subscription(args.name or "Subscription", args.url)
             if nodes:
                 cnt = store.set_subscription_nodes(sub["id"], nodes)
-            else:                       # 拉取/解析失败：把原因落进订阅记录，便于面板追溯
-                store.mark_subscription_error(sub["id"], "; ".join(errs[:2]) or "未取到节点")
+            else:                       # the reason is stored, for the panel to show
+                store.mark_subscription_error(sub["id"], "; ".join(errs[:2]) or "No nodes found")
                 cnt = 0
             store.save()
         for e in errs[:3]:
             print("  " + e)
         if not nodes:
-            manager.notify(Store().data["settings"], "订阅更新失败",
-                           f"{sub['name']}：{'; '.join(errs[:2]) or '未取到节点'}")
-        print(f"已添加订阅 {sub['id']}（{cnt} 个节点）")
+            manager.notify(Store().data["settings"], "Subscription update failed",
+                           f"{sub['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
+        print(f"Added subscription {sub['id']} with {cnt} node(s)")
         if args.apply and not _apply_outside_lock():
-            sys.exit(1)                      # 应用失败反映到退出码（CLI-3）
+            sys.exit(1)                      # a failed apply shows in the exit code
         return
     if action == "update":
         target = args.id or "all"
-        subs = Store().data.get("subscriptions", [])     # 锁外读快照
+        subs = Store().data.get("subscriptions", [])     # a snapshot, read without the lock
         targets = subs if target == "all" else [s for s in subs if s["id"] == target]
         total = 0
         for s in targets:
-            nodes, errs = manager.fetch_sub_nodes(s["url"])   # 锁外抓取
+            nodes, errs = manager.fetch_sub_nodes(s["url"])   # fetched without the lock
             if not nodes:
                 for e in errs[:2]:
                     print("  " + e)
-                with state_lock():                        # 失败原因也落盘，便于面板追溯
+                with state_lock():                        # a failure is stored with its reason
                     store = Store()
                     if store.get_subscription(s["id"]):
-                        store.mark_subscription_error(s["id"], "; ".join(errs[:2]) or "未取到节点")
+                        store.mark_subscription_error(
+                            s["id"], "; ".join(errs[:2]) or "No nodes found")
                         store.save()
-                manager.notify(Store().data["settings"], "订阅更新失败",
-                               f"{s['name']}：{'; '.join(errs[:2]) or '未取到节点'}")
+                manager.notify(Store().data["settings"], "Subscription update failed",
+                               f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
                 continue
-            with state_lock():                            # 锁内仅写回
+            with state_lock():                            # the lock covers the write-back only
                 store = Store()
                 if store.get_subscription(s["id"]):
                     total += store.set_subscription_nodes(s["id"], nodes)
                     store.save()
         if target == "all":
-            print(f"已更新 {len(targets)} 个订阅，共 {total} 个节点")
+            print(f"Processed {len(targets)} subscription(s) and updated {total} node(s)")
         else:
-            print(f"已更新 {total} 个节点" if targets else "订阅不存在")
+            print(f"Updated {total} node(s)" if targets else "The subscription does not exist")
         if args.apply and not _apply_outside_lock():
-            sys.exit(1)                      # 应用失败反映到退出码（CLI-3）
+            sys.exit(1)                      # a failed apply shows in the exit code
         return
     if action == "del":
         with state_lock():
             store = Store()
             ok = store.delete_subscription(args.id, remove_nodes=not args.keep_nodes)
             store.save()
-        print("已删除" if ok else "订阅不存在")
+        print("Subscription deleted" if ok else "The subscription does not exist")
         if ok and args.apply and not _apply_outside_lock():
-            sys.exit(1)                      # 应用失败反映到退出码（CLI-3）
+            sys.exit(1)                      # a failed apply shows in the exit code
 
 
 def cmd_version(args):
@@ -234,7 +248,7 @@ def cmd_restore(args):
         with open(args.file, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
-        print(f"读取备份失败：{e}")
+        print(f"Cannot read the backup: {e}")
         sys.exit(1)
     ok, msg = manager.restore_state(data)
     print(msg)
@@ -256,10 +270,10 @@ def cmd_import_pihy2(args):
     if conflict:
         print(conflict)
     if not args.apply:
-        print("Deploy it with `exitwarden install`, or use `exitwarden apply` where exitwarden is deployed.")
+        print("Deploy it with `exitwarden install`, or use `exitwarden apply` where exitwarden is deployed")
         return
     if conflict:
-        print("The imported state was not applied.")
+        print("The imported state was not applied")
         sys.exit(1)
     ok, msg = manager.apply_config(Store())
     print(msg)
@@ -292,78 +306,90 @@ def build_parser():
                                 description="Deploy and manage a mihomo transparent proxy gateway")
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("install", help="交互式一键部署向导").set_defaults(func=cmd_install)
-    sub.add_parser("wizard", help="同 install").set_defaults(func=cmd_install)
+    sub.add_parser("install", help="interactive deployment wizard").set_defaults(func=cmd_install)
+    sub.add_parser("wizard", help="same as install").set_defaults(func=cmd_install)
 
-    w = sub.add_parser("web", help="启动 WebUI 管理面板")
+    w = sub.add_parser("web", help="run the management panel")
     w.add_argument("--port", type=int, default=None)
     w.add_argument("--bind", default=None)
     w.set_defaults(func=cmd_web)
 
-    a = sub.add_parser("apply", help="重新生成并应用配置")
-    a.add_argument("--no-restart", action="store_true", help="只写配置不重启")
+    a = sub.add_parser("apply", help="generate the config again and apply it")
+    a.add_argument("--no-restart", action="store_true",
+                   help="write the config without restarting mihomo")
     a.set_defaults(func=cmd_apply)
 
-    s = sub.add_parser("status", help="查看状态")
-    s.add_argument("--ip", action="store_true", help="同时探测出口 IP")
+    s = sub.add_parser("status", help="show service status and the selected exit")
+    s.add_argument("--ip", action="store_true", help="also probe the exit IP")
     s.set_defaults(func=cmd_status)
 
     for act in ("restart", "start", "stop"):
-        sp = sub.add_parser(act, help=f"{act} mihomo 服务")
+        sp = sub.add_parser(act, help=f"{act} the mihomo service")
         sp.set_defaults(func=cmd_service, action=act)
 
-    cfgp = sub.add_parser("config", help="打印将生成的配置")
-    cfgp.add_argument("--with-secrets", action="store_true", help="不脱敏（显示节点密码与 clash 密钥明文）")
+    cfgp = sub.add_parser("config", help="print the config that would be generated")
+    cfgp.add_argument("--with-secrets", action="store_true",
+                      help="do not redact node credentials and the controller secret")
     cfgp.set_defaults(func=cmd_config)
 
-    ad = sub.add_parser("add", help="从链接添加节点")
-    ad.add_argument("link", nargs="?", help="hy2 链接（省略则从标准输入读取）")
-    ad.add_argument("--apply", action="store_true", help="添加后立即应用")
+    ad = sub.add_parser("add", help="add nodes from links")
+    ad.add_argument("link", nargs="?", help="node link (read from standard input when omitted)")
+    ad.add_argument("--apply", action="store_true", help="apply right after adding")
     ad.set_defaults(func=cmd_add)
 
-    sb = sub.add_parser("sub", help="订阅管理")
+    sb = sub.add_parser("sub", help="manage subscriptions")
     sbs = sb.add_subparsers(dest="sub_action", required=True)
-    sbs.add_parser("list", help="列出订阅").set_defaults(func=cmd_sub)
-    sba = sbs.add_parser("add", help="添加订阅")
+    sbs.add_parser("list", help="list the subscriptions").set_defaults(func=cmd_sub)
+    sba = sbs.add_parser("add", help="add a subscription")
     sba.add_argument("url"); sba.add_argument("--name", default="")
     sba.add_argument("--apply", action="store_true"); sba.set_defaults(func=cmd_sub)
-    sbu = sbs.add_parser("update", help="更新订阅（id 或 all）")
+    sbu = sbs.add_parser("update", help="update one subscription (by id) or all of them")
     sbu.add_argument("id", nargs="?", default="all")
     sbu.add_argument("--apply", action="store_true"); sbu.set_defaults(func=cmd_sub)
-    sbd = sbs.add_parser("del", help="删除订阅")
+    sbd = sbs.add_parser("del", help="delete a subscription")
     sbd.add_argument("id"); sbd.add_argument("--keep-nodes", action="store_true")
     sbd.add_argument("--apply", action="store_true"); sbd.set_defaults(func=cmd_sub)
 
-    stp = sub.add_parser("selftest", help="运行期健康自检")
-    stp.add_argument("--quick", action="store_true", help="跳过较慢的出口 IP 探测")
+    stp = sub.add_parser("selftest", help="self-test of the running deployment")
+    stp.add_argument("--quick", action="store_true", help="skip the exit IP probe, which is slow")
     stp.set_defaults(func=cmd_selftest)
 
-    rd = sub.add_parser("restore-defaults", help="把设置恢复出厂默认（不动节点/订阅/规则）")
-    rd.add_argument("--apply", action="store_true", help="恢复后立即应用")
+    rd = sub.add_parser("restore-defaults",
+                        help="restore the default settings (nodes, subscriptions and rules stay)")
+    rd.add_argument("--apply", action="store_true", help="apply right after restoring")
     rd.set_defaults(func=cmd_restore_defaults)
 
-    un = sub.add_parser("uninstall", help="卸载")
-    un.add_argument("--purge", action="store_true", help="同时删除二进制与配置")
+    un = sub.add_parser("uninstall", help="uninstall")
+    un.add_argument("--purge", action="store_true",
+                    help="also delete the binary, the config and the state")
     un.set_defaults(func=cmd_uninstall)
 
-    sub.add_parser("version", help="版本").set_defaults(func=cmd_version)
+    sub.add_parser("version", help="print the version").set_defaults(func=cmd_version)
 
-    lg = sub.add_parser("logs", help="查看 exitwarden 系统日志（异常/错误追溯）")
-    lg.add_argument("-n", type=int, default=200, help="显示尾部行数（默认 200，0=全部）")
-    lg.add_argument("--grep", default="", help="关键字过滤（大小写不敏感）")
-    lg.add_argument("--level", default="", help="级别过滤（DEBUG/INFO/WARNING/ERROR/CRITICAL）")
+    lg = sub.add_parser("logs", help="show exitwarden's own log (for tracing errors)")
+    lg.add_argument("-n", type=int, default=200,
+                    help="number of lines from the end (default 200, 0 for all)")
+    lg.add_argument("--grep", default="",
+                    help="keep lines that contain this text (case-insensitive)")
+    lg.add_argument("--level", default="",
+                    help="keep lines of this level (DEBUG, INFO, WARNING, ERROR or CRITICAL)")
     lg.set_defaults(func=cmd_logs)
 
-    sub.add_parser("backup", help="导出完整状态到标准输出（节点/订阅/规则/设置，重定向到文件即可备份）") \
+    sub.add_parser("backup", help="print the whole state (nodes, subscriptions, rules, settings) "
+                                  "to standard output; redirect it to a file for a backup") \
        .set_defaults(func=cmd_backup)
-    rs = sub.add_parser("restore", help="从备份文件恢复状态")
-    rs.add_argument("file", help="备份 JSON 文件路径")
-    rs.add_argument("--apply", action="store_true", help="恢复后立即应用配置")
+    rs = sub.add_parser("restore", help="restore the state from a backup file")
+    rs.add_argument("file", help="path of the backup JSON file")
+    rs.add_argument("--apply", action="store_true", help="apply the config right after restoring")
     rs.set_defaults(func=cmd_restore)
 
-    up = sub.add_parser("update", help="更新（默认刷新 mihomo 二进制；--code 同时更新代码）")
-    up.add_argument("--code", action="store_true", help="同时更新 exitwarden 代码（仅 /opt/exitwarden 为 git 仓库时）")
-    up.add_argument("--code-only", action="store_true", help="只更新代码，不刷新 mihomo")
+    up = sub.add_parser("update", help="make sure a working mihomo binary is installed "
+                                       "(--code also updates the code)")
+    up.add_argument("--code", action="store_true",
+                    help="also update the exitwarden code with git pull (only when /opt/exitwarden "
+                         "is a git checkout)")
+    up.add_argument("--code-only", action="store_true",
+                    help="update the code only, leave the mihomo binary alone")
     up.set_defaults(func=cmd_update)
 
     imp = sub.add_parser("import-pihy2", help="take over the state of a pi-hy2 installation")
@@ -380,8 +406,9 @@ def build_parser():
 
 
 def main(argv=None):
-    # 任何子命令入口先铺日志基座：异常/失败全部进 /var/log/exitwarden/exitwarden.log（+stderr->journald），
-    # EXITWARDEN_LOG_LEVEL=debug 可开详细。CLI 各命令里 manager 等的 get_logger 调用由此生效。
+    # Logging is set up before any command runs, so that what manager and the other modules log
+    # reaches /var/log/exitwarden/exitwarden.log and stderr. EXITWARDEN_LOG_LEVEL=debug gives
+    # more detail.
     setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))
     parser = build_parser()
     args = parser.parse_args(argv)

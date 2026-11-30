@@ -5,142 +5,207 @@ transparent proxy gateway on a Raspberry Pi or another Linux host: the traffic o
 optionally of the devices behind it, leaves through a proxy node. It is derived from pi-hy2; see
 [Origin and license](#origin-and-license).
 
-> 把树莓派整机流量透明走代理节点（hysteria2 / vless / vmess / trojan / ss / tuic）。**不用手敲命令、不用手写配置**——
-> 跟着向导填几项、把节点链接粘进去，就能一键装好；之后用中文 **WebUI** 可视化管理节点和分流。
+A node can be hysteria2, vless, vmess, trojan, shadowsocks or tuic. You do not carry out the setup
+steps or write a config file by hand: a wizard asks a few questions, takes the node links you
+paste, and deploys everything. After that, nodes and routing rules are managed in a web panel. The
+panel's interface is in Chinese; where this README names a tab, a button or a setting, it gives
+the on-screen text in parentheses the first time.
 
-底层用 **mihomo（Clash Meta）TUN + fake-ip**：DNS 在本地解析掉，不依赖节点 UDP 转发，
-稳定不卡（原理与逐步手动做法见 [`docs/手动配置指南.md`](docs/手动配置指南.md)，已逐条实测验证）。
+Underneath, mihomo runs in TUN mode with fake-ip DNS: names are answered on the host, so DNS does
+not depend on the node forwarding UDP and does not stall when that forwarding is unreliable.
+[`docs/manual-setup.md`](docs/manual-setup.md) explains the mechanism and goes through the same
+setup by hand, step by step.
 
 ---
 
-## ✨ 功能
+## Features
 
-- **一键部署向导**：准备 TUN → 下载 mihomo → 生成并校验配置 → 建服务开机自启 → 验证出口 IP，全程提示式。
-- **多协议 · 粘贴即解析**：支持 **hysteria2 / vless / vmess / trojan / ss / tuic**，直接贴分享链接
-  （或 base64 订阅）即自动识别协议并提取所有字段（含 reality / ws / grpc 传输、混淆、端口跳跃等）。
-- **订阅自动更新**：填订阅链接（支持**链接列表 / base64 / Clash YAML** 三种格式），systemd timer **定时拉取更新**（走代理）；面板可手动“全部更新”，更新即生效。
-- **一键分流预设**：勾选即用 **广告拦截 / 大陆直连 / 流媒体走代理 / Telegram / Google / Apple国内直连** 等（基于 GEOSITE/GEOIP）。
-- **全屋网关模式**：一键让局域网里的手机/电视/电脑也走代理——填代理 `树莓派IP:7890`，或把设备网关/DNS 指向树莓派（自动开 IP 转发）。
-- **实时流量面板**：WebUI 实时显示上/下行速度、活动连接列表与最近日志，可一键断开全部连接。
-- **多节点管理**：可视化增/删/改、拖动排序、一键测速、点选切换当前出口（尽量免重启）。
-- **路由分流**：指定哪些域名/IP 走直连、哪些走代理，**支持通配符**（`*.cn`、`github.com`、`1.2.3.0/24`），
-  自动判别规则类型；私有网段始终直连，**保证 SSH 永不掉线**。
-- **链式代理（住宅 IP 出口）**：在「节点」页点「+ 链式代理」，手填 HTTP/SOCKS5 住宅 IP 代理并指定一个
-  国内可达的「前置代理」，流量即 `前置节点 → 住宅 IP 出口` 链式出网，用更干净的 IP 上网
-  （这类住宅代理国内不可直连，故只能挂在前置节点后面作出口；底层用 mihomo 的 `dialer-proxy`）。
-- **完整设置**：默认带宽、TUN 协议栈、日志级别、DNS、fake-ip 网段、下载镜像等，界面里改。
-- **一键自检 / 恢复默认 / 卸载**：面板「工具」页或命令行即可——**自检**逐项体检安装/服务/配置/节点/出口是否正常；**恢复默认设置**把设置一键回出厂值（不动节点/订阅/规则/面板密码）；**一键卸载**停服务、撤开机自启与网关转发（可选 `--purge` 连二进制/配置/状态一并清除）。
-- **WebUI 面板**：部署后自带中文管理面板（强制访问密码、登录限速、token 时效），手机/电脑浏览器即可打开。
-- **稳与安全**：首次部署不依赖联网下载地理库（开箱即用）；二进制校验 SHA-256 后原子安装；密钥/密码文件 `600`。
-- **零依赖**：纯 Python 标准库 + 单个 mihomo 二进制，不用 pip、不用 docker。
+- **Deployment wizard**: prepares the TUN device, downloads mihomo, generates and validates the
+  config, installs the services and enables them at boot, and verifies the exit IP, prompting you
+  at each step.
+- **Several protocols, read from what you paste**: hysteria2, vless, vmess, trojan, shadowsocks
+  and tuic. Paste share links, or the base64 content of a subscription; the protocol is detected
+  and the fields are extracted, including REALITY, the WebSocket and gRPC transports, obfuscation
+  and port hopping.
+- **Subscriptions that update themselves**: enter a subscription URL; its content can be a list
+  of links, base64 or Clash YAML. A systemd timer fetches the subscriptions on a schedule, and
+  the request is routed by mihomo like the rest of the host's traffic. "Update all" (全部更新) in
+  the panel fetches them on demand. An update takes effect as soon as it is fetched.
+- **Routing presets**: ready-made rules that a tick switches on: ad blocking; mainland China
+  direct; streaming, Telegram and Google through the proxy; Apple's China services direct. They
+  are built on GEOSITE and GEOIP.
+- **Gateway mode**: one switch (开启全屋网关模式) lets the phones, TVs and computers on the local
+  network use the proxy as well. Enter `<host-ip>:7890` as the proxy on a device, or point the
+  device's gateway and DNS at the host (IP forwarding is switched on automatically).
+- **Traffic view**: the panel shows the current up and down speed, the active connections and the
+  recent log, and can close all connections at once.
+- **Node management**: add, edit and delete nodes in the panel, reorder them by dragging, test
+  their latency, and click a node to make it the selected exit, without a restart where possible.
+- **Routing rules**: choose which domains and IP addresses go direct and which go through the
+  proxy. **Wildcards are supported** (`*.cn`, `github.com`, `1.2.3.0/24`), and the rule type is
+  detected from the value. Private ranges are always direct, **so SSH from the local network
+  keeps working**.
+- **Chained exit (residential exit)**: on the Nodes tab (节点), "+ Chained exit" (+ 链式代理)
+  opens a form for an HTTP or SOCKS5 residential proxy and a front node that is reachable from
+  mainland China. Traffic then leaves along `front node -> residential exit`, with a cleaner IP
+  address. A residential proxy of this kind cannot be reached directly from mainland China, so it
+  can only serve as an exit behind a front node. Underneath this is mihomo's `dialer-proxy`.
+- **Settings in the panel**: default bandwidth, TUN stack, log level, DNS, fake-ip range, download
+  mirror and more.
+- **Self-test, restore defaults, uninstall**: on the panel's Tools tab (工具) or from the command
+  line. The **self-test** checks installation, services, config, nodes and exit one by one.
+  **Restore defaults** puts the settings back to their defaults and leaves nodes, subscriptions,
+  rules and the panel password as they are. **Uninstall** stops the services and removes their
+  start at boot and the gateway forwarding setting; with `--purge` it also removes the binary,
+  the config and the state.
+- **Panel**: the management panel (its interface is in Chinese) is installed with the deployment
+  and opens in the browser of a phone or a computer. It is protected by an access password, which
+  the wizard always sets, by a limit on failed logins, and by login tokens that expire.
+- **Robust and safe**: the first deployment does not depend on downloading geodata, so it works
+  out of the box. A download of the pinned mihomo release (arm64 and amd64) is verified against
+  its SHA-256, and the binary is put in place atomically. The files that hold secrets and
+  passwords have mode `600`.
+- **No dependencies**: the Python standard library and the single mihomo binary; no pip, no
+  Docker.
 - **Kill switch** (optional): blocks all traffic except local-network traffic while the exit node
   does not answer or mihomo is not running, and lifts the block by itself when the node is back.
   See the "Kill switch" section below.
 
 ---
 
-## 🚀 快速开始（树莓派上，root）
+## Quick start
+
+On the host, as root:
 
 ```bash
 # in a copy of this repository (cloned, or unpacked from an archive)
 sudo bash install.sh
 ```
 
-向导会让你：
+The wizard takes you through these steps:
 
-1. **粘贴节点链接**（一行一个，支持多个）→ 自动解析并预览确认；
-2. 填 **默认带宽**（接近你实际宽带即可）；
-3. （可选）加几条 **直连/代理规则**；
-4. 设 **WebUI 端口与访问密码**；
-5. 自动完成安装与验证，打印出口 IP 和面板地址。
+1. **Paste node links**, one per line and as many as you like. They are parsed and shown for you
+   to confirm.
+2. Enter the **default bandwidth** (close to the real speed of your line).
+3. Optionally add a few **direct or proxy rules**.
+4. Choose the **panel's port and access password**.
+5. The wizard then installs and verifies everything by itself, and prints the exit IP and the
+   panel's address.
 
-完成后浏览器打开 `http://<树莓派IP>:8088` 即可进入管理面板。
-此时 Docker、apt、curl、Claude Code 等全部自动走节点，无需再单独配置。
+When it has finished, open `http://<host-ip>:8088` in a browser to reach the panel (8088 is the
+default port). From then on Docker, apt, curl, Claude Code and the other programs on the host all
+go through the node, with no proxy settings of their own.
 
-> 首次会直连 GitHub 下载 mihomo，可能较慢；失败会自动回退到已知可用版本，也可在设置里填下载镜像。
-
----
-
-## 🖥️ WebUI 面板
-
-| 标签页 | 能做什么 |
-|--------|----------|
-| **节点** | 订阅管理（增删/更新/自动间隔）、粘贴多协议链接批量添加、表单编辑、删除、拖动/↑↓排序、测速、切换当前出口 |
-| **路由分流** | 一键分流预设勾选、增删改规则（值 + 类型 + 直连/代理/拦截）、实时预览生成的 mihomo 规则、设兜底策略 |
-| **流量** | 实时上/下行速度、活动连接列表、最近日志、一键断开全部连接 |
-| **设置** | 默认带宽、混合端口、TUN 协议栈、日志级别、IPv6、全屋网关、DNS、fake-ip 网段、下载镜像、面板端口/密码 |
-| **工具** | 预览将生成的配置、导出节点链接、重启/停止 mihomo、**一键自检**、**恢复默认设置**、**一键卸载**（可选 purge） |
-
-改完任何东西，点右上角 **「应用配置并重启」** 即生效（应用前会用 `mihomo -t` 校验，**校验不过不会覆盖**线上配置）。
+> The first run downloads mihomo straight from GitHub, which can be slow. If the latest release
+> cannot be fetched, the pinned release is used instead. A download mirror can be given to the
+> wizard, and later in the panel's settings.
 
 ---
 
-## ⌨️ 命令行（装好后可用 `exitwarden`）
+## Management panel
+
+| Tab | What you can do there |
+|-----|-----------------------|
+| **Nodes** (节点) | Manage subscriptions (add, delete, update, automatic update interval); add nodes of any supported protocol in bulk by pasting links; edit a node in a form; delete; reorder by dragging or with the up and down buttons; test latency; choose the selected exit |
+| **Routing rules** (路由分流) | Tick routing presets; add, edit and delete rules (value, type, and direct, proxy or reject); see a live preview of the mihomo rule each one generates; set the fallback policy |
+| **Traffic** (流量) | Current up and down speed, the list of active connections, the recent log, a button that closes all connections |
+| **Settings** (设置) | Default bandwidth, mixed port, TUN stack, log level, IPv6, gateway mode, DNS, fake-ip range, download mirror, the panel's port and password |
+| **Tools** (工具) | Preview the config that would be generated, export the node links, restart or stop mihomo, **self-test**, **restore defaults**, **uninstall** (optionally with purge) |
+
+After changing anything, press **"Apply and restart"** (应用配置并重启) at the top right to put it
+into effect. The config is checked with `mihomo -t` first, and one that fails the check **does not
+replace** the config in use.
+
+---
+
+## Command line
+
+After installation the `exitwarden` command is available:
 
 ```bash
-exitwarden install            # 部署向导；已部署时会先弹管理菜单（继续向导/自检/状态/恢复默认/卸载）
-exitwarden add 'hy2://...'    # 快速加节点（也可管道：echo 链接 | exitwarden add）
-exitwarden add 'hy2://...' --apply   # 加完直接应用
-exitwarden sub add 'https://订阅URL' --name 机场 --apply   # 添加订阅（定时自动更新）
-exitwarden sub update all --apply    # 立即更新全部订阅
-exitwarden sub list                  # 查看订阅
-exitwarden status --ip        # 查看服务状态 + 出口 IP
-exitwarden apply              # 重新生成并应用配置
-exitwarden config             # 打印将生成的 mihomo 配置
-exitwarden restart            # 重启 mihomo
-exitwarden web --port 8088    # 前台启动 WebUI（一般由 systemd 托管）
-exitwarden selftest           # 运行期健康自检（安装/服务/配置/出口；--quick 跳过出口探测）
-exitwarden logs -n 200        # 查看 exitwarden 系统日志（异常/错误追溯；--grep/--level 过滤）
-exitwarden restore-defaults   # 把设置恢复出厂默认（不动节点/订阅/规则/面板密码，--apply 立即生效）
-exitwarden backup > bak.json  # 导出完整状态（节点/订阅/规则/设置，含明文密码，妥善保管）
-exitwarden restore bak.json --apply   # 从备份恢复（经清洗后覆盖），--apply 立即生效
-exitwarden update             # 刷新 mihomo 二进制（--code 同时更新 exitwarden 代码，需 /opt/exitwarden 为 git 仓库）
-exitwarden uninstall          # 卸载（--purge 同时删二进制、配置与 /etc/exitwarden 状态）
+exitwarden install            # deployment wizard; on a deployed host it starts with a menu (wizard, self-test, status, restore defaults, uninstall)
+exitwarden add 'hy2://...'    # add a node from a link (or from a pipe: echo LINK | exitwarden add)
+exitwarden add 'hy2://...' --apply   # add it and apply right away
+exitwarden sub add 'https://...' --name NAME --apply   # add a subscription (updated on a schedule)
+exitwarden sub update all --apply    # update every subscription right away
+exitwarden sub list                  # list the subscriptions
+exitwarden status --ip        # service status and the exit IP
+exitwarden apply              # generate the config again and apply it
+exitwarden config             # print the mihomo config that would be generated (secrets redacted)
+exitwarden restart            # restart mihomo
+exitwarden web --port 8088    # run the panel in the foreground (systemd normally runs it)
+exitwarden selftest           # self-test of the deployment: installation, services, config, exit (--quick skips the exit IP probe)
+exitwarden logs -n 200        # show exitwarden's own log, for tracing errors (filters: --grep, --level)
+exitwarden restore-defaults   # settings back to their defaults; nodes, subscriptions, rules and the panel password stay (--apply applies at once)
+exitwarden backup > bak.json  # export the whole state: nodes, subscriptions, rules, settings (node passwords in plain text, keep it safe)
+exitwarden restore bak.json --apply   # restore from a backup (cleaned, then written over the state); --apply applies at once
+exitwarden update             # install mihomo again if its binary is missing or does not run (--code also updates exitwarden's code; /opt/exitwarden must be a git checkout)
+exitwarden uninstall          # uninstall (--purge also deletes the binary, the config and the state in /etc/exitwarden)
 exitwarden guard --once       # kill switch: check the exit node once and print the gate's position
 exitwarden import-pihy2       # take over the state of a pi-hy2 installation (--apply applies it)
 ```
 
 ---
 
-## 🔀 路由规则怎么写
+## Writing routing rules
 
-在“路由分流”里每条规则填一个**值**并选**策略**（直连/代理/拦截），类型留“自动判别”即可：
+On the Routing rules tab, each rule takes a **value** (值) and a **policy** (策略): proxy (代理),
+direct (直连) or reject (拦截). The type (类型) can stay on "detect automatically" (自动判别):
 
-| 你填的值 | 自动识别为 | 含义 |
-|----------|-----------|------|
-| `*.cn` 或 `.cn` | `DOMAIN-SUFFIX,cn` | 所有 `.cn` 域名 |
-| `github.com` | `DOMAIN-SUFFIX,github.com` | github.com 及其子域 |
-| `netflix` | `DOMAIN-KEYWORD,netflix` | 含该关键词的域名 |
-| `ex*ple.com` | `DOMAIN-WILDCARD,ex*ple.com` | 通配符匹配 |
-| `1.2.3.0/24` | `IP-CIDR,1.2.3.0/24` | IP 段 |
-| `CN`（类型选 GEOIP） | `GEOIP,CN` | 中国大陆 IP（需地理库，见下） |
+| What you enter | Detected as | Meaning |
+|----------------|-------------|---------|
+| `*.cn` or `.cn` | `DOMAIN-SUFFIX,cn` | Every `.cn` domain |
+| `github.com` | `DOMAIN-SUFFIX,github.com` | github.com and its subdomains |
+| `netflix` | `DOMAIN-KEYWORD,netflix` | Domains that contain the keyword |
+| `ex*ple.com` | `DOMAIN-WILDCARD,ex*ple.com` | Wildcard match |
+| `1.2.3.0/24` | `IP-CIDR,1.2.3.0/24` | An IP range |
+| `CN` (with the type GEOIP) | `GEOIP,CN` | Mainland China IP addresses (needs geodata, see below) |
 
-默认已内置：**`.cn` 域名直连，其余走代理**（刻意不含 GEOIP，做到“开箱即用、首次部署不依赖联网下载地理库”）。
-想要更全面的“大陆 IP 直连”，**部署完成后**在面板加一条 `GEOIP,CN → 直连` 即可——此时 mihomo 已在运行，
-会自动通过代理下载地理库。私有网段（`192.168/16`、`10/8`、`172.16/12` 等）始终强制直连，确保 SSH/局域网访问不受影响。
-
----
-
-## 🔗 链式代理（住宅 IP 出口）
-
-想让出口用上**其他国家家庭原生 IP**（更干净、不易被风控），但这类住宅 HTTP/SOCKS5 代理**从国内不能直连**——
-在「节点」页点 **「+ 链式代理」** 手填表单即可：
-
-1. 选 **类型**（SOCKS5 / HTTP），填住宅代理的 **服务器 / 端口 / 用户名 / 密码**（无鉴权可留空）；
-2. **前置代理（必选）**：选一个国内可达的普通节点（hy2/vless/…），住宅代理会挂在它后面出网；
-3. 添加后，节点列表里会显示 `链式→<前置节点名>` 标记，点圆点把它设为当前出口即可。
-
-流量路径：`树莓派 → 前置节点(国内可达) → 住宅 IP 出口(国外家宽) → 互联网`。前置只能选「非链式」节点，
-天然避免循环链；前置节点被删时，该链式出口会自动跳过、不会下发坏配置。
-
-> 链式出口节点没有分享链接格式，**「导出节点链接」会自动跳过它们**——增删改请通过面板表单。
-> 底层即 mihomo 的 [`dialer-proxy`](https://wiki.metacubex.one/en/config/proxies/dialer-proxy/)。
+The built-in default is that **`.cn` domains go direct and everything else goes through the
+proxy**. It deliberately has no GEOIP rule, so that the first deployment works out of the box
+without downloading geodata. For fuller coverage of mainland China addresses, add a rule with the
+value `CN`, the type GEOIP and the policy direct in the panel **once the deployment is finished**:
+mihomo is running by then, and the geodata is downloaded through the proxy automatically. Private
+ranges (`192.168/16`, `10/8`, `172.16/12` and others) are always direct, so SSH and access from
+the local network are not affected.
 
 ---
 
-## 🛡️ Kill switch
+## Chained exit (residential exit)
 
-Off by default. Switch it on under 设置 → Kill switch, save, then use “应用配置并重启”.
+A chained exit gives you an exit with **a residential IP address in another country**, which is
+cleaner and less likely to trip risk controls. A residential HTTP or SOCKS5 proxy of this kind
+**cannot be reached directly from mainland China**, so it is used behind another node. On the
+Nodes tab, press **"+ Chained exit"** and fill in the form:
+
+1. Choose the **type** (类型), SOCKS5 or HTTP, and enter the residential proxy's **server**
+   (服务器), **port** (端口), **user name** (用户名) and **password** (密码). The last two can
+   stay empty when the proxy needs no authentication.
+2. Choose the **front node** (前置代理), which is required: an ordinary node (hy2, vless, ...)
+   that is reachable from mainland China. The residential proxy is reached through it.
+3. Once it is added, its entry in the node list carries a tag with the front node's name
+   (链式→ and the name). Click the dot in front of the entry to make it the selected exit.
+
+The traffic path is:
+
+```
+host -> front node (reachable from mainland China) -> residential exit (abroad) -> internet
+```
+
+Only a node that is not itself chained can be chosen as the front node, which rules out loops.
+When the front node is deleted, the chained exit is left out of the config, so no broken config
+is written.
+
+> A chained exit has no share-link format, so **"Export node links" (导出节点链接) skips it**; add,
+> edit and delete chained exits in the panel's forms. Underneath this is mihomo's
+> [`dialer-proxy`](https://wiki.metacubex.one/en/config/proxies/dialer-proxy/).
+
+---
+
+## Kill switch
+
+Off by default. Switch it on in the kill switch group (断网保护) of the Settings tab, save the
+settings, then use "Apply and restart".
 
 It covers three situations in which traffic could otherwise leave with the host's own address:
 
@@ -185,68 +250,82 @@ Things to know:
 
 ---
 
-## 📂 项目结构
+## Project layout
 
 ```
 LICENSE               MIT License
-install.sh            一键引导脚本（复制到 /opt/exitwarden 并启动向导）
+install.sh            bootstrap script: copies the project to /opt/exitwarden and starts the wizard
 exitwarden/
-  parser.py           节点链接解析（hysteria2/hy2/base64 订阅）
-  config_gen.py       生成 mihomo config.yaml（自带零依赖 YAML 序列化）
-  store.py            状态持久化（/etc/exitwarden/state.json）
-  manager.py          TUN/下载/systemd/应用/状态/clash API
+  parser.py           share links and subscriptions to nodes, and nodes back to share links
+  config_gen.py       generates mihomo's config.yaml (with its own dependency-free YAML serializer)
+  store.py            the persisted state (/etc/exitwarden/state.json)
+  manager.py          the host side: TUN, download, systemd, applying, status, mihomo's controller
   guard.py            kill switch watchdog (checks the exit node, opens and closes the gate)
-  wizard.py           交互式命令行向导
-  webui.py            WebUI 服务 + REST API
-  __main__.py         命令行入口（python3 -m exitwarden）
-web/                  WebUI 前端（原生 HTML/CSS/JS，无框架）
+  wizard.py           interactive command-line wizard
+  webui.py            the panel's HTTP server and REST API
+  log.py              logging shared by the command line, the panel and the services
+  yaml_lite.py        reader for the YAML of Clash subscriptions
+  __main__.py         command-line entry point (python3 -m exitwarden)
+web/                  the panel's front end (plain HTML, CSS and JavaScript, no framework)
 test_smoke.py         offline regression suite
 tests/netlab/         network lab: exitwarden against a real mihomo in network namespaces
-docs/手动配置指南.md   原始逐步手动配置指南（原理参考）
+docs/manual-setup.md  the same setup done by hand, step by step, with the mechanism explained
 ```
 
-运行期文件：mihomo 在 `/usr/local/bin/mihomo`，配置在 `/etc/mihomo/config.yaml`，
-exitwarden 状态在 `/etc/exitwarden/state.json`（所有节点/规则/设置的唯一来源，配置由它生成）。
+At run time, mihomo is at `/usr/local/bin/mihomo`, its config at `/etc/mihomo/config.yaml`, and
+exitwarden's state at `/etc/exitwarden/state.json`. The state is the single source of all nodes,
+rules and settings; the config is generated from it.
 
 ---
 
-## 🛠️ 排错
+## Troubleshooting
 
-| 现象 | 处理 |
-|------|------|
-| 出口 IP 不是节点地区 | 在“工具”里看配置、`exitwarden status` 看日志；确认节点本身可用 |
-| 日志报证书错误 | 编辑节点勾选“跳过证书校验”，应用配置 |
-| TUN 起不来 / operation not supported | 设置里把 TUN 协议栈改成 `gvisor`，应用配置 |
-| 下载 mihomo 太慢/失败 | 设置里填“GitHub 下载镜像前缀”，或手动放二进制到 `/usr/local/bin/mihomo` 后重跑 `exitwarden install` |
-| 忘记/想改面板密码 | 设置→面板访问→输入新密码保存；要取消密码勾选“取消密码保护”（取消后只能本机访问） |
-| 面板打不开 | `systemctl status exitwarden-web`；确认端口与 `<树莓派IP>` 正确 |
+| Symptom | What to do |
+|---------|------------|
+| The exit IP is not in the node's region | Look at the config with "Preview the generated config" (预览生成的配置) on the Tools tab, and at the log with `exitwarden status`; make sure the node itself works |
+| The log reports a certificate error | Edit the node (编辑), tick "Skip certificate verification" (跳过证书校验), and apply the config |
+| TUN does not come up / operation not supported | On the Settings tab, change the TUN stack (TUN 协议栈) to `gvisor`, and apply the config |
+| Downloading mihomo is too slow or fails | Give the wizard a download mirror when it asks (the Settings tab holds the same value as "GitHub download mirror prefix", GitHub 下载镜像前缀), or put the binary at `/usr/local/bin/mihomo` yourself and run `exitwarden install` again |
+| You want to change the panel password, or forgot it | On the Settings tab under "Panel access" (面板访问), type the password you want and save. To remove the password, set the listen address (监听地址) to `127.0.0.1` and tick "Remove password protection" (取消密码保护); the panel then answers on the host itself only. If you are locked out, run `exitwarden install` again, go on with the wizard, and type a password at its panel step |
+| The panel does not open | `systemctl status exitwarden-web`; check the port and `<host-ip>` |
 
-更底层的原理与手动等价操作，见 [`docs/手动配置指南.md`](docs/手动配置指南.md)。
-
----
-
-## ⚠️ 安全提示
-
-WebUI 能修改系统级代理并以 root 运行后台服务，因此：
-
-- 向导**强制设置访问密码**（留空会自动生成并显示）；**未设密码时面板只监听 `127.0.0.1`**，不会暴露到局域网。
-- 登录有失败次数限制与延时（防爆破），token 有有效期；`state.json` / `config.yaml` 仅 root 可读（`600`）。
-- clash 外部控制器被强制限定为本机回环、下载镜像强制 `https`，避免 SSRF 与二进制被替换；固定版本二进制校验 SHA-256。
-
-请只在可信局域网内使用。本工具用于在你自己拥有的设备上配置合法代理。
+For the underlying mechanism and the equivalent steps by hand, see
+[`docs/manual-setup.md`](docs/manual-setup.md).
 
 ---
 
-## 🧪 开发 / 测试
+## Security notes
 
-零运行时依赖；回归自检只用标准库（装有 PyYAML 时再额外与其交叉校验，没有则自动跳过那部分）：
+The panel can change the host's proxy setup and runs as a root service. For that reason:
+
+- The wizard **always sets an access password**: leave the prompt empty and one is generated and
+  shown. **Without a password the panel listens on `127.0.0.1` only** and is not exposed to the
+  local network.
+- Failed logins are limited in number and delayed, which hinders password guessing, and login
+  tokens expire. `state.json` and `config.yaml` are readable by root only (mode `600`).
+- mihomo's controller is restricted to the loopback address, and a download mirror must use
+  `https`; this guards against SSRF and against a replaced binary. The pinned mihomo release
+  (arm64 and amd64) is verified by its SHA-256.
+
+Use exitwarden on a trusted local network only. It is meant for setting up a lawful proxy on
+devices that you own.
+
+---
+
+## Development and testing
+
+There are no runtime dependencies. The regression suite uses only the standard library; when
+PyYAML is installed it also cross-checks against PyYAML, and it skips that part otherwise:
 
 ```bash
-python3 test_smoke.py        # 开发期回归自检：协议解析 / 配置生成 / 脱敏 / YAML / 状态迁移 / 维护功能
-pip install pyyaml           # 可选：开启与 PyYAML 的交叉校验（仅测试用，非运行时依赖）
+python3 test_smoke.py        # regression suite: protocol parsing, config generation, redaction, YAML, state migration, maintenance functions
+pip install pyyaml           # optional, tests only: enables the cross-checks against PyYAML
 ```
 
-> `test_smoke.py` 是**离线开发期**回归（不碰系统）；`exitwarden selftest` 是**运行期**体检（查这台机器此刻装好没、跑起来没、配置合不合法），两者互补。
+> `test_smoke.py` is the **offline** regression suite for development and does not touch the
+> system. `exitwarden selftest` examines a deployment **at run time**: whether this machine has
+> everything installed, whether it is running, and whether its config is valid. The two
+> complement each other.
 
 `tests/netlab/run.py` is the network lab: it runs exitwarden against the pinned mihomo release
 inside network namespaces. The lab is a home network with the machine under test, a second device
@@ -268,11 +347,8 @@ in namespaces of its own and is gone when it ends; the host's network, firewall 
 touched. A weakness that the lab demonstrates and the code does not close yet is printed as a
 `gap` line.
 
-CI 见 [`.github/workflows/test.yml`](.github/workflows/test.yml)（在 3.8 与 3.12 上跑上面的自检；并运行网络实验环境）。
-
-代码注释里形如 `SEC-*/BUG-*/CONFLICT-*/DC-*/ROBUST-*/FRONT-*/FEAT-*` 的编号，是历次代码审查
-发现项的稳定标签：每条注释自带完整说明、用作回归记忆，改动相关逻辑时勿无意回退（对应的逐轮
-审查报告未随生产版仓库一起发布）。
+CI is defined in [`.github/workflows/test.yml`](.github/workflows/test.yml): it runs the
+regression suite on Python 3.8 and 3.12, and the network lab.
 
 ---
 
@@ -305,7 +381,7 @@ author's permission, and is released under the [MIT License](LICENSE).
 
 ---
 
-## 📋 更新日志
+## Changelog
 
 ### 0.2.0
 

@@ -1,9 +1,11 @@
-"""系统层操作：TUN、下载 mihomo、systemd 服务、应用配置、状态、clash API。
+"""System-level operations: the TUN device, the mihomo download, systemd services, applying the
+config, subscriptions, the kill switch, status and self-test, backup and restore, and mihomo's
+controller API.
 
-约定路径：
-    /usr/local/bin/mihomo          mihomo 二进制
-    /etc/mihomo/config.yaml        由 exitwarden 渲染出的配置
-    /etc/exitwarden/state.json     exitwarden 状态（节点/规则/设置）
+Default paths:
+    /usr/local/bin/mihomo          the mihomo binary
+    /etc/mihomo/config.yaml        the config rendered by exitwarden
+    /etc/exitwarden/state.json     the exitwarden state (nodes, subscriptions, rules, settings)
     /etc/systemd/system/mihomo.service
     /etc/systemd/system/exitwarden-web.service
     /etc/systemd/system/exitwarden-guard.service        kill switch watchdog (only while the kill switch is on)
@@ -47,70 +49,82 @@ WEBUI_SERVICE = "/etc/systemd/system/exitwarden-web.service"
 INSTALL_DIR = "/opt/exitwarden"
 CLI_WRAPPER = "/usr/local/bin/exitwarden"      # the `exitwarden` command, written by install.sh
 USER_AGENT = "exitwarden/" + __version__
-# exitwarden 专属的开机加载 tun 文件名：绝不与主机自带的 /etc/modules-load.d/tun.conf 重名，
-# 这样卸载时只删 exitwarden 自己的、不会误删别的 VPN 依赖的 tun 加载指令（CONFLICT-6）。
+# exitwarden's own file for loading the tun module at boot. Its name never collides with the
+# host's /etc/modules-load.d/tun.conf, so uninstalling removes only this file and not a tun entry
+# that another VPN depends on.
 TUN_MODULE_CONF = "/etc/modules-load.d/exitwarden-tun.conf"
 
-# 串行化 apply：渲染->写盘->重启 是对共享 OS 资源（config.yaml / mihomo 服务 / 转发）的非原子操作，
-# 多线程（面板多请求）并发 apply 会互相打架。进程内一把锁覆盖 WebUI 的并发；CLI 各为独立短进程，竞争极小。
+# Serializes apply_config. Render, write and restart act on shared host resources (config.yaml,
+# the mihomo service, IP forwarding) and are not atomic, so applies running at the same time
+# would interfere. One lock per process covers the panel's concurrent requests; each CLI call is a
+# short process of its own, where such a race is unlikely.
 _APPLY_LOCK = threading.Lock()
 
-# 在线获取失败时退回到这个已知可用版本（与 README 验证一致）
+# The version installed when the latest release cannot be looked up or downloaded, and whenever a
+# download mirror is used.
 PINNED_VERSION = "v1.19.27"
-# 固定版本各架构 .gz 的 SHA-256，用于校验下载完整性（离线/镜像场景的信任锚）
+# SHA-256 of the pinned version's .gz for each architecture. A download of that version is
+# verified against it; through a mirror it is all that the binary's integrity rests on.
 PINNED_SHA256 = {
     "arm64": "87db0c6660a9557a901b5750f997967e71d8c0af07ea1d1dd4d04c28da7f7e6f",
     "amd64": "fb3e34c55844f389ff54679e5a3aec331d5ec38006c20f8dcc476fb47768a58f",
 }
 
 
-# ---------------------------------------------------------------- 基础工具
+# ---------------------------------------------------------------- basics
 def is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def run(cmd: list[str], check: bool = False, timeout: int = 60) -> subprocess.CompletedProcess:
-    """运行命令；命令不存在或超时时返回一个非零的合成结果而不是抛异常，
-    这样调用方（状态查询、配置校验等）在非 systemd 环境或卡顿时也不会崩。
+    """Run a command. One that does not exist, times out or cannot be executed gives a made-up
+    result with a non-zero return code instead of an exception, so callers such as the status
+    queries and the config check keep working on a host without systemd or under heavy load.
 
-    各失败分支同时写一条 WARNING 日志（带 reqid），把“合成返回码”背后的真实原因
-    留下追溯痕迹——原先只压成 127/124/126，出错时无从查起。"""
+    Each of those cases also logs a WARNING, which carries the request ID: the return codes 127,
+    124 and 126 alone do not say what went wrong."""
     try:
         return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout)
     except FileNotFoundError:
-        _log.warning("命令不存在: %s", cmd[0])
-        return subprocess.CompletedProcess(cmd, 127, "", f"命令不存在: {cmd[0]}")
+        _log.warning("Command not found: %s", cmd[0])
+        return subprocess.CompletedProcess(cmd, 127, "", f"Command not found: {cmd[0]}")
     except subprocess.TimeoutExpired:
-        _log.warning("命令超时(%ss): %s", timeout, " ".join(cmd))
-        return subprocess.CompletedProcess(cmd, 124, "", f"命令超时({timeout}s): {' '.join(cmd)}")
-    except OSError as e:  # 例如架构不符的二进制 Exec format error
-        _log.warning("无法执行 %s: %s", cmd[0], e)
-        return subprocess.CompletedProcess(cmd, 126, "", f"无法执行 {cmd[0]}: {e}")
+        _log.warning("Command timed out after %ss: %s", timeout, " ".join(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}")
+    except OSError as e:  # for example "Exec format error" from a binary for another architecture
+        _log.warning("Cannot execute %s: %s", cmd[0], e)
+        return subprocess.CompletedProcess(cmd, 126, "", f"Cannot execute {cmd[0]}: {e}")
 
 
 def detect_arch() -> str:
-    """返回 mihomo 资源命名用的架构：arm64 / amd64 / armv7 / armv6 / 386。"""
+    """The architecture as mihomo's release assets name it: arm64, amd64, armv7, armv6 or 386."""
     m = platform.machine().lower()
     if m in ("aarch64", "arm64"):
         return "arm64"
     if m in ("x86_64", "amd64"):
         return "amd64"
     if m.startswith("armv6"):
-        # Pi Zero / Zero W / Pi 1 是 ARMv6：armv7 二进制含 ARMv7 指令会 SIGILL（非法指令），须用 armv6 资源
+        # Pi Zero, Zero W and Pi 1 are ARMv6. An armv7 binary contains ARMv7 instructions and dies
+        # there with SIGILL (illegal instruction), so they need the armv6 asset.
         return "armv6"
     if m.startswith("armv7") or m in ("armv8l", "armhf", "arm"):
-        # armv8l = 64 位内核上的 32 位用户态（Pi4/CM4 跑 32 位系统）；armhf = Debian armv7 基线
+        # armv8l is a 32-bit userland on a 64-bit kernel (a Pi 4 or CM4 running a 32-bit system);
+        # armhf is Debian's ARMv7 baseline.
         return "armv7"
     if m in ("i386", "i486", "i586", "i686", "x86"):
         return "386"
-    return "arm64"  # 目标是树莓派，未知架构默认 arm64（_binary_ok 的 -v 校验会拦下不匹配的二进制）
+    # The target is the Raspberry Pi, so an unknown machine type is taken for arm64; the `-v` run
+    # in _binary_ok stops a binary that does not match.
+    return "arm64"
 
 
-# ---------------------------------------------------------------- 下载 mihomo
+# ---------------------------------------------------------------- mihomo download
 def resolve_download_url(arch: str | None = None, timeout: int = 20) -> tuple[str, str]:
-    """通过 GitHub API 解析最新版下载地址。返回 (url, version)。
+    """Look up the download URL of the latest mihomo release through the GitHub API.
+    Returns (url, version).
 
-    过滤逻辑与 README 一致：取 mihomo-linux-<arch>-vX.X.X.gz，排除 compatible/go12 变体。
+    The asset taken is mihomo-linux-<arch>-vX.X.X.gz; the compatible and go12 variants are skipped.
     """
     arch = arch or detect_arch()
     api = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
@@ -123,7 +137,7 @@ def resolve_download_url(arch: str | None = None, timeout: int = 20) -> tuple[st
         if (name.startswith(prefix) and name.endswith(".gz")
                 and "compatible" not in name and "go12" not in name):
             return asset["browser_download_url"], data.get("tag_name", "")
-    raise RuntimeError(f"未在最新发行版中找到 {prefix}*.gz 资源")
+    raise RuntimeError(f"The latest release has no {prefix}*.gz asset")
 
 
 def fallback_url(arch: str | None = None) -> tuple[str, str]:
@@ -134,36 +148,44 @@ def fallback_url(arch: str | None = None) -> tuple[str, str]:
 
 
 def _apply_mirror(url: str, mirror: str) -> str:
-    """套用下载镜像前缀；只允许 https 镜像、且镜像主机不得指向内网/本机（防 SSRF），
-    避免明文下载被替换二进制（会以 root 运行）、或被借道探测/打内网服务。"""
+    """Put the download mirror's prefix in front of `url`. Only an https mirror whose host does
+    not point to a private or local address is accepted: over plain http the binary, which runs
+    as root, could be swapped on the way, and a mirror inside the local network would turn the
+    download into a probe of, or a request to, internal services (SSRF)."""
     if not mirror:
         return url
     if not mirror.lower().startswith("https://"):
-        raise ValueError("下载镜像必须是 https:// 开头")
+        raise ValueError("The download mirror must start with https://")
     mhost = urllib.parse.urlparse(mirror).hostname or ""
     try:
-        _resolve_public(mhost)                 # 解析并校验所有返回地址，命中内网即拒绝
+        _resolve_public(mhost)                 # raises unless the host has a public address
     except ValueError as e:
-        raise ValueError(f"下载镜像主机不能指向内网/本机地址（{e}）")
+        raise ValueError(
+            f"The download mirror's host must not point to a private or local address ({e})")
     return mirror.rstrip("/") + "/" + url
 
 
 def _download_to_file(url: str, dest: str, timeout: int = 600, _max_redirects: int = 5) -> None:
-    """下载到文件，复用 fetch_text 的 SSRF 加固：每一跳都先解析+校验域名、再把连接钉死到该
-    公网 IP（消除二次解析的 TOCTOU/DNS rebinding），有限跟随跳转且逐跳复检，超大小即报错。
+    """Download `url` to the file `dest` with the SSRF protection of fetch_text: at every hop the
+    host is resolved and checked and the connection is pinned to the public addresses that passed
+    (no second lookup, so no DNS rebinding), redirects are followed up to a limit and checked the
+    same way, and a body over the size limit is an error.
 
-    原先用 urllib.urlopen 下载会(a)二次解析镜像域名、(b)自动跟随跳转到任意主机且不复检，
-    使 _apply_mirror 的预校验形同虚设——镜像可借此打内网/读元数据或投递任意二进制（以 root 运行）。
+    urllib's urlopen would resolve the mirror's host a second time and follow redirects to any
+    host unchecked. The check in _apply_mirror would then not stop a mirror from reaching internal
+    services or a metadata endpoint, or from delivering a binary of its choice, which runs as root.
     """
-    max_bytes = 2 * _MAX_BIN_BYTES        # 调用时 _MAX_BIN_BYTES 已定义；超此即中止，防超大/压缩炸弹
+    # _MAX_BIN_BYTES is defined further down, before anything calls this. A larger body is
+    # aborted: an oversized file or a compression bomb.
+    max_bytes = 2 * _MAX_BIN_BYTES
     for _ in range(_max_redirects + 1):
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme.lower()
         if scheme not in ("http", "https"):
-            raise ValueError("下载地址必须以 http(s):// 开头")
+            raise ValueError("The download URL must start with http(s)://")
         host = parts.hostname or ""
         if not host:
-            raise ValueError("下载地址缺少主机名")
+            raise ValueError("The download URL has no host name")
         port = parts.port or (443 if scheme == "https" else 80)
         ips = _resolve_public(host)
         path = parts.path or "/"
@@ -181,11 +203,11 @@ def _download_to_file(url: str, dest: str, timeout: int = 600, _max_redirects: i
             if resp.status in (301, 302, 303, 307, 308):
                 loc = resp.getheader("Location")
                 if not loc:
-                    raise ValueError("下载地址跳转缺少 Location")
+                    raise ValueError("The download redirect has no Location header")
                 url = urllib.parse.urljoin(url, loc)
-                continue                  # 下一跳重新解析+校验+钉死
+                continue                  # the next hop is resolved, checked and pinned again
             if resp.status != 200:
-                raise ValueError(f"下载返回 HTTP {resp.status}")
+                raise ValueError(f"The download returned HTTP {resp.status}")
             total = 0
             with open(dest, "wb") as f:
                 while True:
@@ -194,12 +216,12 @@ def _download_to_file(url: str, dest: str, timeout: int = 600, _max_redirects: i
                         break
                     total += len(chunk)
                     if total > max_bytes:
-                        raise ValueError("下载体积超过上限，已中止")
+                        raise ValueError("The download exceeds the size limit and was aborted")
                     f.write(chunk)
             return
         finally:
             conn.close()
-    raise ValueError("下载地址跳转次数过多")
+    raise ValueError("The download URL redirects too many times")
 
 
 def _download(url: str, dest: str, mirror: str = "", timeout: int = 600) -> None:
@@ -217,72 +239,83 @@ def _sha256(path: str) -> str:
 
 
 def _binary_ok(path: str) -> bool:
-    """二进制能正常 `-v` 即视为可用（可识别截断/架构不符/损坏）。"""
+    """Whether the binary works: `-v` runs and prints mihomo's version. A truncated or damaged
+    file, or one built for another architecture, does not pass."""
     r = run([path, "-v"], timeout=15)
     return r.returncode == 0 and ("Mihomo" in r.stdout or "Meta" in r.stdout)
 
 
-_MAX_BIN_BYTES = 200 * 1024 * 1024     # 解压体积上限，防压缩炸弹耗尽磁盘
+_MAX_BIN_BYTES = 200 * 1024 * 1024     # unpacked size limit; keeps a compression bomb off the disk
 
 
 def install_mihomo(mirror: str = "", log=print) -> str:
-    """下载校验并原子安装 mihomo 到 MIHOMO_BIN。返回版本号或 'existing'。
+    """Download mihomo, verify it and install it atomically as MIHOMO_BIN. Returns the version, or
+    'existing' when a working binary is already in place.
 
-    安全要点：
-      * 只允许 https 镜像；且镜像不可信，使用镜像时强制走「内置 SHA-256 的固定版本」，
-        无内置校验和的架构（如 armv7）配镜像直接拒绝，避免投递任意可运行二进制。
-      * 固定版本校验 SHA-256；不可校验时明确告警仅依赖 TLS + `-v`。
-      * 下载落到 mkstemp 的唯一文件（O_EXCL），避开 /tmp 固定名 symlink 攻击与多实例竞争。
-      * 解压设体积上限防压缩炸弹；先落临时文件再 os.replace 原子替换。
+    Safeguards:
+      * A mirror must be https and is not trusted: through a mirror only the pinned version, the
+        one with a built-in SHA-256, is installed. On an architecture without a built-in checksum
+        (armv7, for example) a mirror is refused, so it cannot deliver a binary of its choice.
+      * The pinned version is checked against its SHA-256. A download that cannot be checked is
+        reported as relying on TLS and the `-v` run alone.
+      * The download goes to a unique file made by mkstemp (O_EXCL), which rules out a symlink
+        planted under a fixed name in /tmp and a collision between two runs.
+      * Unpacking stops at a size limit (compression bomb), and the binary is written to a
+        temporary file that os.replace then moves into place.
     """
     if os.path.exists(MIHOMO_BIN):
         if _binary_ok(MIHOMO_BIN):
-            log(f"已存在可用的 {MIHOMO_BIN}，跳过下载。")
+            log(f"{MIHOMO_BIN} is already installed and works, skipping the download")
             return "existing"
-        log(f"{MIHOMO_BIN} 无法运行（可能损坏），重新下载。")
+        log(f"{MIHOMO_BIN} does not run (it may be damaged), downloading it again")
 
     arch = detect_arch()
-    log(f"检测到架构：{arch}")
+    log(f"Detected architecture: {arch}")
 
     if mirror:
         if arch not in PINNED_SHA256:
             raise RuntimeError(
-                f"{arch} 架构未内置校验和，使用下载镜像时无法保证完整性；"
-                "请清除镜像改用 GitHub 直链，或手动安装 mihomo 到 /usr/local/bin/mihomo。")
+                f"There is no built-in checksum for the {arch} architecture, so a download through "
+                "a mirror cannot be verified. Clear the download mirror to download from GitHub "
+                "directly, or install mihomo by hand as /usr/local/bin/mihomo.")
         url, ver = fallback_url(arch)
-        log(f"使用下载镜像 + 固定版本 {ver}（将校验 SHA-256）")
+        log(f"Using the download mirror with the pinned version {ver} "
+            "(its SHA-256 will be verified)")
     else:
         try:
             url, ver = resolve_download_url(arch)
-            log(f"最新版本：{ver}")
+            log(f"Latest version: {ver}")
         except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, OSError) as e:
-            log(f"在线解析失败（{e}），回退到已知版本 {PINNED_VERSION}")
+            log(f"Could not look up the latest version ({e}), "
+                f"falling back to the pinned version {PINNED_VERSION}")
             url, ver = fallback_url(arch)
 
     fd, gz = tempfile.mkstemp(prefix="mihomo-", suffix=".gz")
     os.close(fd)
     tmp_bin = MIHOMO_BIN + ".new"
     try:
-        log(f"下载：{url}")
+        log(f"Downloading {url}")
         try:
             _download(url, gz, mirror=mirror)
         except Exception as e:
             if mirror:
-                raise                              # 镜像路径不静默回退到未校验直链
-            log(f"下载失败（{e}），改用固定版本 {PINNED_VERSION}")
+                raise                              # a failing mirror is not silently bypassed
+            log(f"Download failed ({e}), trying the pinned version {PINNED_VERSION}")
             url, ver = fallback_url(arch)
             _download(url, gz, mirror=mirror)
 
         if ver == PINNED_VERSION and arch in PINNED_SHA256:
             got = _sha256(gz)
             if got != PINNED_SHA256[arch]:
-                raise RuntimeError(f"下载校验失败：SHA-256 不匹配（期望 {PINNED_SHA256[arch][:12]}…，"
-                                   f"实际 {got[:12]}…），已中止以防被替换。")
-            log("SHA-256 校验通过")
+                raise RuntimeError("Download verification failed: SHA-256 mismatch (expected "
+                                   f"{PINNED_SHA256[arch][:12]}..., got {got[:12]}...). Aborted, "
+                                   "because the file may have been replaced.")
+            log("SHA-256 verified")
         else:
-            log("注意：该下载未做 SHA-256 比对，仅依赖 GitHub TLS 与下面的可运行性校验。")
+            log("Note: this download was not compared against a SHA-256; it relies on GitHub's TLS "
+                "and on the check that the binary runs")
 
-        log("解压并安装…")
+        log("Unpacking and installing")
         total = 0
         with gzip.open(gz, "rb") as fin, open(tmp_bin, "wb") as fout:
             while True:
@@ -291,7 +324,8 @@ def install_mihomo(mirror: str = "", log=print) -> str:
                     break
                 total += len(chunk)
                 if total > _MAX_BIN_BYTES:
-                    raise RuntimeError("解压体积超过上限，疑似异常文件，已中止。")
+                    raise RuntimeError("Unpacking aborted: the unpacked size exceeds the limit, "
+                                       "so the file looks abnormal")
                 fout.write(chunk)
     except Exception:
         if os.path.exists(tmp_bin):
@@ -305,8 +339,9 @@ def install_mihomo(mirror: str = "", log=print) -> str:
     if not _binary_ok(tmp_bin):
         r = run([tmp_bin, "-v"], timeout=15)
         os.remove(tmp_bin)
-        raise RuntimeError(f"下载的二进制无法运行（可能损坏或架构不符）：{r.stderr.strip()}")
-    os.replace(tmp_bin, MIHOMO_BIN)       # 原子替换
+        raise RuntimeError("The downloaded binary does not run (it may be damaged or built for "
+                           f"another architecture): {r.stderr.strip()}")
+    os.replace(tmp_bin, MIHOMO_BIN)       # atomic
     log(run([MIHOMO_BIN, "-v"]).stdout.strip())
     return ver
 
@@ -318,16 +353,18 @@ def ensure_tun(log=print) -> bool:
         with open(TUN_MODULE_CONF, "w") as f:
             f.write("tun\n")
     except OSError as e:
-        log(f"写入开机加载 tun 失败：{e}")
+        log(f"Could not write the file that loads the tun module at boot: {e}")
     ok = os.path.exists("/dev/net/tun")
-    log("TUN 设备就绪" if ok else "未发现 /dev/net/tun（容器内可能不支持）")
+    log("The TUN device is ready" if ok
+        else "/dev/net/tun was not found (a container may not provide it)")
     return ok
 
 
-# ---------------------------------------------------------------- 配置
+# ---------------------------------------------------------------- config
 def write_config(text: str) -> None:
     os.makedirs(MIHOMO_DIR, exist_ok=True)
-    # 首次接管：已存在且非 exitwarden 生成的 config.yaml（用户/发行版手管）先备份一次，避免静默覆盖丢失（CONFLICT-1）
+    # A config.yaml that exitwarden did not generate (kept by the user or the distribution) is
+    # copied to config.yaml.exitwarden-bak once, so that overwriting it does not lose it.
     if os.path.exists(MIHOMO_CONFIG):
         bak = MIHOMO_CONFIG + ".exitwarden-bak"
         try:
@@ -337,15 +374,16 @@ def write_config(text: str) -> None:
                 shutil.copy2(MIHOMO_CONFIG, bak)
         except OSError:
             pass
-    # 落到 MIHOMO_DIR 内的唯一临时文件再原子替换：避免多写入方（面板 vs 订阅定时器，不同进程）
-    # 抢同一个固定 .tmp 名互相踩（ROBUST-3）；同目录保证 os.replace 原子（不跨文件系统）。
+    # Written to a unique temporary file inside MIHOMO_DIR and then moved into place. The panel
+    # and the subscription timer are separate processes and would overwrite each other's file
+    # under one fixed .tmp name; the same directory keeps os.replace atomic (one file system).
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=MIHOMO_DIR)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)          # 含节点密码与 clash 密钥，仅 root 可读
+        os.chmod(tmp, 0o600)          # node passwords and the controller secret: root only
         os.replace(tmp, MIHOMO_CONFIG)
     except Exception:
         if os.path.exists(tmp):
@@ -380,7 +418,7 @@ def test_config(text: str | None = None) -> tuple[bool, str]:
     """Check a config with `mihomo -t`: the given text, or the config on disk when there is none.
     Returns (accepted, what mihomo said)."""
     if not os.path.exists(MIHOMO_BIN):
-        return False, "mihomo 尚未安装"
+        return False, "mihomo is not installed"
     tmp = None
     try:
         # mihomo's home directory is always MIHOMO_DIR, so the geodata already downloaded there is
@@ -410,23 +448,25 @@ def _write(path: str, content: str) -> None:
 
 
 def package_dir() -> str:
-    """运行中的 exitwarden 包所在父目录（含 exitwarden/ 与 web/）。用于 systemd 单元的
-    WorkingDirectory/PYTHONPATH——从任意目录跑 `python3 -m exitwarden install` 时，
-    web / sub-update 服务也能正确导入 exitwarden，而非写死 /opt/exitwarden 导致 'No module named exitwarden'。"""
+    """The directory that contains the running exitwarden package (exitwarden/ and web/ are in
+    it). The systemd units take it as WorkingDirectory and PYTHONPATH, so that the services import
+    exitwarden from wherever `python3 -m exitwarden install` was run, not only /opt/exitwarden."""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def install_services(log=print) -> None:
-    """写入并启用 mihomo 与 exitwarden-web 两个 systemd 服务。"""
-    # 若已存在非 exitwarden 的 mihomo.service（用户/发行版自带），先备份再覆盖（CONFLICT-2）；
-    # 卸载时只删 exitwarden 自己写的那份并恢复此备份。exitwarden 的单元含 "Description=mihomo (exitwarden)" 标记。
+    """Write the systemd units of mihomo and of the panel (exitwarden-web), and reload systemd."""
+    # A mihomo.service that is not exitwarden's (the user's or the distribution's) is copied to
+    # mihomo.service.exitwarden-bak before it is overwritten; uninstall removes only the unit
+    # written here and, unless it purges, puts that copy back. The unit written here is told
+    # apart by the word "exitwarden", which its line "Description=mihomo (exitwarden)" carries.
     if os.path.exists(MIHOMO_SERVICE):
         try:
             existing = open(MIHOMO_SERVICE, encoding="utf-8", errors="ignore").read()
             bak = MIHOMO_SERVICE + ".exitwarden-bak"
             if "exitwarden" not in existing and not os.path.exists(bak):
                 shutil.copy2(MIHOMO_SERVICE, bak)
-                log(f"已备份原有 mihomo.service -> {bak}")
+                log(f"Backed up the existing mihomo.service to {bak}")
         except OSError:
             pass
     _write(MIHOMO_SERVICE, f"""[Unit]
@@ -447,15 +487,19 @@ WantedBy=multi-user.target
 
     py = sys.executable or "/usr/bin/python3"
     pkg = package_dir()
-    # 不写死端口：web 子命令会从 state.json 读取端口/监听地址，
-    # 这样在面板里改端口后 `systemctl restart exitwarden-web` 即可生效。
-    # After=mihomo.service 让启动次序确定（面板在路由就绪后再起）。面板端口处于
-    # 始终直连的私有网段，局域网访问不受 TUN 影响；即使 mihomo 没起来面板也能用于排错。
-    # 适度加固：面板以 root + 局域网暴露，但仍需 systemctl/sysctl/写 /etc，故只加不影响这些
-    # 操作的项（NoNewPrivileges 防提权扩张、PrivateTmp 隔离临时文件）。不加 ProtectHome/
-    # ProtectKernelTunables——前者会挡住从 /home 跑的开发部署、后者会让 sysctl -w 失败。
+    # No port in the unit: the web subcommand reads port and listen address from state.json, so
+    # a port changed in the panel takes effect with `systemctl restart exitwarden-web`.
+    # After=mihomo.service fixes the start order (routing first, then the panel). The panel is
+    # reached at a private address, and private ranges always go direct, so access from the LAN
+    # does not depend on the TUN device and the panel stays usable for troubleshooting while
+    # mihomo is down.
+    # Hardening is moderate. The panel runs as root and is exposed to the LAN, but it has to call
+    # systemctl and sysctl and write under /etc, so only options that leave those alone are set:
+    # NoNewPrivileges (no gaining of privileges) and PrivateTmp (temporary files of its own).
+    # ProtectHome would block a development deployment run from /home, and
+    # ProtectKernelTunables would make sysctl -w fail.
     _write(WEBUI_SERVICE, f"""[Unit]
-Description=exitwarden WebUI 管理面板
+Description=exitwarden management panel
 After=network.target mihomo.service
 
 [Service]
@@ -472,7 +516,7 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 """)
     run(["systemctl", "daemon-reload"])
-    log("systemd 服务已写入")
+    log("Wrote the systemd units")
 
 
 def install_services_with_timer(hours: int = 12, log=print) -> None:
@@ -492,22 +536,26 @@ def enable_start(name: str, log=print) -> None:
     service_action(name, "restart", log)
 
 
-# ---------------------------------------------------------------- 应用配置
+# ---------------------------------------------------------------- applying the config
 SYSCTL_FILE = "/etc/sysctl.d/99-exitwarden.conf"
 
 
 def set_ip_forward(on: bool, log=print) -> None:
-    """开/关全屋网关所需内核参数（IP 转发 + 宽松反向路径过滤）。
-    rp_filter=2(loose) 是透明网关常见的关键项：TUN 代理下进出路径不对称，
-    严格 rp_filter 会丢回程包。
+    """Set or release the kernel parameters gateway mode needs: IP forwarding, loose reverse-path
+    filtering and no ICMP redirects.
+    rp_filter=2 (loose) is essential for a transparent gateway: with the TUN proxy the path in
+    and the path out differ, and strict filtering would drop the replies.
 
-    重要：ip_forward / rp_filter 是**全局**内核参数，Docker、K8s、其它 VPN、软路由
-    都依赖它们。因此 exitwarden 只在开启网关时主动置位；关闭网关时**只撤销自己的持久化文件、
-    绝不把运行期值强制改回 0**——否则每次 apply（含订阅定时器自动 apply）都会把别人开启的
-    转发踩掉，断开容器/下游设备网络。关闭即"不再由 exitwarden 持有"，运行期值留给系统/其它软件。"""
-    # 只设 conf.all.rp_filter=2：内核对每个接口取 max(all, iface)，all=2 已让所有接口
-    # （含将来 Docker veth / 其它 VPN）走 loose。原先额外写 conf.default 是冗余的，且更易让人
-    # 误以为只影响 exitwarden；去掉它。注意 all=2 本身就是系统级放宽，这是透明网关非对称路由所必需。
+    ip_forward and rp_filter are global kernel parameters that Docker, Kubernetes, other VPNs and
+    software routers depend on too, so they are set only when gateway mode is switched on.
+    Switching it off removes exitwarden's own sysctl file and leaves the running values to the
+    system and other software. Forcing them back to 0 on every apply, the subscription timer's
+    included, would undo forwarding that something else had switched on and cut off containers
+    and downstream devices."""
+    # Only conf.all.rp_filter is set. The kernel takes max(all, interface) for each interface, so
+    # all=2 makes every interface loose, including later ones such as a Docker veth or another
+    # VPN. This loosens the whole host, which the asymmetric routing of a transparent gateway
+    # requires.
     # No ICMP redirects. While mihomo is not running, a packet from a LAN device is forwarded
     # back out of the interface it arrived on, and the kernel would tell the device to use the
     # real router itself. Devices keep such a redirect for minutes and send that traffic past
@@ -524,14 +572,15 @@ def set_ip_forward(on: bool, log=print) -> None:
             if os.path.exists(SYSCTL_FILE):
                 with open(SYSCTL_FILE) as f:
                     cur = f.read()
-            if cur != desired:                 # 内容无变化则不写盘，避免每次 apply churn
+            if cur != desired:                 # written only when it differs, not on every apply
                 with open(SYSCTL_FILE, "w") as f:
                     f.write(desired)
         elif os.path.exists(SYSCTL_FILE):
-            os.remove(SYSCTL_FILE)             # 关闭网关：仅移除 exitwarden 的持久化，不动运行期全局值
+            os.remove(SYSCTL_FILE)             # only exitwarden's own file; the running values stay
     except OSError as e:
-        log(f"持久化网关内核参数失败：{e}")
-    # 仅在开启网关时主动应用运行期值；关闭时不调用 sysctl -w，避免踩 Docker 等其它转发用户
+        log(f"Could not persist the kernel parameters for gateway mode: {e}")
+    # The running values are set only when gateway mode is switched on. Switching it off calls no
+    # sysctl -w, which would break forwarding for Docker and whatever else relies on it.
     if on:
         run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
         run(["sysctl", "-w", "net.ipv4.conf.all.rp_filter=2"])
@@ -541,7 +590,8 @@ def set_ip_forward(on: bool, log=print) -> None:
 
 
 def wait_active(name: str, timeout: float = 6.0, settle: float = 1.5) -> bool:
-    """轮询 systemctl is-active，等待服务进入 active（重启后绑定端口需要一点时间）。
+    """Poll `systemctl is-active` until the unit is active or `timeout` seconds have passed
+    (binding its ports after a restart takes a moment).
     A unit of Type=simple reports active as soon as its process exists, also when that process is
     about to exit (a port already in use, for instance). The unit therefore counts as started only
     if it is still active `settle` seconds after it first was."""
@@ -557,9 +607,12 @@ def wait_active(name: str, timeout: float = 6.0, settle: float = 1.5) -> bool:
 
 
 def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
-    """渲染 -> 校验 -> 落盘 -> 重启并确认 mihomo 真起来了 -> 仅在确认运行后才动系统转发。
-    校验失败则不落盘、也不改系统转发。与现有配置完全一致时跳过落盘与重启。
-    多线程/多进程并发 apply 用 _APPLY_LOCK 串行化，避免两次 render/写盘/重启互相打架。
+    """Render the config, check it, write it, restart mihomo and confirm that it really runs, and
+    only then touch the host's IP forwarding.
+    A config that fails the check is not written, and forwarding is left as it is. A config
+    identical to the one on disk is not written again and mihomo is not restarted.
+    _APPLY_LOCK serializes the applies of this process, so that two of them cannot interleave
+    their render, write and restart.
     A node or user rule that mihomo rejects is left out and named in the returned message (see
     validated_render). The kill switch's watchdog and firewall are brought in line last."""
     with _APPLY_LOCK:
@@ -573,54 +626,63 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
                 pass
         gw = bool(store.data["settings"].get("gateway_mode"))
         for w in host_conflict_warnings(store.data["settings"]):
-            log("⚠️  " + w)
+            log("Warning: " + w)
 
         def _commit_forward():
-            # 提交网关 IP 转发前必须确认 mihomo 真在运行：否则网关模式下 LAN 流量会被转发进一个
-            # 未运行的死代理而裸奔/黑洞（BUG-9：restart=False / 向导首次 apply 时尤甚）。
-            # 关闭网关（gw=False）只撤销 exitwarden 自己的持久化、不动全局运行期值，任何时候都安全。
+            # IP forwarding for gateway mode is switched on only once mihomo is confirmed to run.
+            # Otherwise LAN traffic would be forwarded while no proxy takes it, and leave
+            # unproxied or go nowhere. That matters most with restart=False, as in the wizard's
+            # first apply. Switching gateway mode off (gw=False) only removes exitwarden's own
+            # sysctl file, leaves the running values alone and is safe at any time.
             if not gw:
                 set_ip_forward(False, log)
             elif run(["systemctl", "is-active", "mihomo"]).stdout.strip() == "active":
                 set_ip_forward(True, log)
             else:
-                log("注意：mihomo 未在运行，暂不开启网关 IP 转发（待其启动后再 apply 即生效）。")
+                log("Note: mihomo is not running, so IP forwarding for gateway mode is not "
+                    "switched on yet. Apply again once mihomo runs.")
 
         settings = store.data["settings"]
         if text == current:
-            _commit_forward()                # 无配置变化也把网关内核参数对齐到期望（幂等），但不重启
+            # No restart, but the kernel parameters for gateway mode are still brought in line.
+            _commit_forward()
             sync_kill_switch(settings, log)
-            return True, "配置无变化，未重启"
+            return True, "The config has not changed, so mihomo was not restarted"
         ok, text, skipped, out = validated_render(store)
         if not ok:
-            # 校验失败：不写配置、也不动系统转发，保持原状——避免开了转发却没应用网关配置导致流量裸奔
-            _log.warning("配置校验失败，未落盘：\n%s", (out or "")[-500:])
-            return False, f"配置校验失败，已保留原配置：\n{out}"
+            # Check failed: the config is not written and forwarding stays as it is, so that
+            # forwarding is never on without the gateway config in effect.
+            _log.warning("The config check failed and nothing was written:\n%s", (out or "")[-500:])
+            return False, f"The config check failed and the existing config was kept:\n{out}"
         note = skipped_note(skipped)
         if skipped:
             _log.warning("mihomo rejected %d item(s), applied without them%s", len(skipped), note)
-        if text == current:                  # the same items were left out last time: nothing new to apply
+        if text == current:                  # the config on disk already leaves these items out
             _commit_forward()
             sync_kill_switch(settings, log)
-            return True, "配置无变化，未重启" + note
+            return True, "The config has not changed, so mihomo was not restarted" + note
         if not firewall_wanted(settings):
             remove_firewall(log)             # before the restart: mihomo comes back without its firewall mark
         write_config(text)
         if restart and os.path.exists(MIHOMO_SERVICE):
             r = service_action("mihomo", "restart", log)
-            # -t 不绑定端口，真启动才会暴露端口占用（9090/7890/1053）等问题
+            # -t binds no ports: only a real start shows a problem such as a port that is in use
+            # (9090, 7890 or 1053).
             if not (r.returncode == 0 and wait_active("mihomo")):
-                # mihomo 没真正起来：不要开 IP 转发，否则网关模式下流量会经一个死代理裸奔/黑洞
-                _log.warning("mihomo 重启后未进入 active；配置已落盘")
-                return False, ("配置已写入，但 mihomo 未能启动（常见原因：控制器/代理/DNS 端口被占用，"
-                               "如 9090/7890/1053）。最近日志：\n" + journal("mihomo", 12))
+                # mihomo did not come up, so forwarding is not switched on: in gateway mode the
+                # traffic would have no running proxy to go through.
+                _log.warning("mihomo did not become active after the restart; "
+                             "the config has been written")
+                return False, ("The config was written, but mihomo did not start. A common cause "
+                               "is that the controller, proxy or DNS port is in use (9090, 7890 "
+                               "or 1053, for example). Recent log:\n" + journal("mihomo", 12))
             if store.data["nodes"] and not select_exit(settings):
-                _log.warning("could not confirm the selected exit with the mihomo controller")
-        _commit_forward()                    # 内含 mihomo 运行自检，restart=False 时也不会盲目开转发
+                _log.warning("Could not confirm the selected exit with the mihomo controller")
+        _commit_forward()                    # checks that mihomo runs, so restart=False is safe
         # Without a restart the running mihomo still has the previous config, which may lack the
         # mark the firewall rules look for; they are then loaded by a later apply.
         sync_kill_switch(settings, log, load_firewall_now=bool(restart and os.path.exists(MIHOMO_SERVICE)))
-        return True, "配置已应用" + ("（mihomo 已重启）" if restart else "") + note
+        return True, "Config applied" + (" (mihomo restarted)" if restart else "") + note
 
 
 _MAX_REJECTED = 25
@@ -676,24 +738,26 @@ def skipped_note(skipped: list) -> str:
     return f" — skipped {len(skipped)} item(s) that mihomo rejected: {items}"
 
 
-# ---------------------------------------------------------------- 订阅
+# ---------------------------------------------------------------- subscriptions
 SUB_SERVICE = "/etc/systemd/system/exitwarden-sub-update.service"
 SUB_TIMER = "/etc/systemd/system/exitwarden-sub-update.timer"
 
 
-# 运营商级 NAT(CGNAT, RFC6598)：is_private 等标志不覆盖，需显式拦截
+# Carrier-grade NAT (CGNAT, RFC 6598). Flags such as is_private do not cover this range, so it is
+# refused explicitly.
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 
 def _validate_ip(ipstr: str) -> str:
-    """校验解析出的 IP 不指向内网/本机/保留/CGNAT 地址；IPv4-mapped 先还原。"""
+    """Check that a resolved address is not private, local, reserved or CGNAT, and return it; an
+    IPv4-mapped IPv6 address is judged and returned as the IPv4 address in it."""
     ip = ipaddress.ip_address(ipstr)
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
     if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
             or ip.is_multicast or ip.is_unspecified or ip in _CGNAT):
-        raise ValueError("订阅地址不能指向内网/本机/保留地址")
+        raise ValueError("The host must not point to a private, local or reserved address")
     return str(ip)
 
 
@@ -745,19 +809,22 @@ def _real_addresses(host: str, settings: dict) -> list:
             if isinstance(answer, dict) and answer.get("type") == code and answer.get("data"):
                 found.append((family, str(answer["data"]).strip()))
     if not found and len(errors) == len(wanted):
-        raise ValueError(f"cannot look up the real address of {host} through mihomo: {errors[0]}")
+        raise ValueError(f"Cannot look up the real address of {host} through mihomo: {errors[0]}")
     return found
 
 
 def _resolve_public(host: str, settings: dict | None = None) -> list[str]:
-    """解析域名并校验所有返回地址；返回钉死用的公网 IP 列表（IPv4 优先，去重保序）。
-    **过滤**掉内网/保留地址、只钉死到通过校验的公网地址（反 DNS-rebinding 防御不变——绝不连内网）；
-    仅当一个公网地址都不剩时才整体拒绝。这样双栈主机（公网 A + 占位/ULA 的 AAAA，常见于分屏 CDN）
-    不会因单个内网地址被整体误拒，又能在首选地址不可达时回退到其它公网地址。"""
+    """Resolve `host` and return the public addresses to pin a connection to: IPv4 first, without
+    duplicates, in the order they were returned.
+    Private and reserved addresses are filtered out and never connected to, which is the defence
+    against DNS rebinding. The host is refused only when no public address is left. A dual-stack
+    host with a public A record and a placeholder or ULA AAAA record (as some CDNs return) is
+    therefore not refused over that one address, and the connection can fall back to another
+    public address when the first one cannot be reached."""
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
-        raise ValueError("无法解析订阅域名")
+        raise ValueError("The host name cannot be resolved")
     addrs = [(fam, sa[0]) for fam, _, _, _, sa in infos]
     settings = _load_settings(settings)
     if any(_is_fake_ip(addr, settings) for _, addr in addrs):
@@ -769,31 +836,35 @@ def _resolve_public(host: str, settings: dict | None = None) -> list[str]:
     rejected = 0
     for fam, addr in addrs:
         try:
-            ok = _validate_ip(addr)           # 内网/保留地址在此抛错 -> 跳过该地址（不连），但不否决整个主机
+            ok = _validate_ip(addr)           # a private or reserved address raises and is skipped
         except ValueError:
             rejected += 1
             continue
         (v4 if fam == socket.AF_INET else v6).append(ok)
     ips = list(dict.fromkeys(v4 + v6))
     if not ips:
-        # 一个公网地址都没有：要么全是内网（真正的 rebinding/打内网，拒绝），要么根本没解析到
-        raise ValueError("订阅地址不能指向内网/本机/保留地址" if rejected else "订阅域名无解析结果")
+        # No public address at all: either every address is private or reserved (rebinding, or a
+        # target inside the network; refused), or the name resolved to nothing.
+        raise ValueError("The host must not point to a private, local or reserved address"
+                         if rejected else "The host name did not resolve to any address")
     return ips
 
 
 def _create_pinned_sock(ips, port, timeout):
-    """按序尝试已校验的多个 IP，返回首个连上的 socket；全失败则抛最后一个错误。"""
+    """Try the validated addresses in order and return the first socket that connects; when none
+    does, raise the last error."""
     last = None
     for ip in ips:
         try:
             return socket.create_connection((ip, port), timeout)
         except OSError as e:
             last = e
-    raise last or OSError("无可用地址")
+    raise last or OSError("No address to connect to")
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """连接到已校验并钉死的 IP（列表，按序回退），杜绝 getaddrinfo 二次解析（DNS rebinding/TOCTOU）。"""
+    """Connects to the validated addresses it was given (a list, tried in order) and never
+    resolves the host again, which shuts out DNS rebinding between the check and the connect."""
 
     def __init__(self, host, ips, **kw):
         super().__init__(host, **kw)
@@ -810,14 +881,16 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self):
         sock = _create_pinned_sock(self._ips, self.port, self.timeout)
-        # SNI/证书校验仍用真实域名 host，连接目标却是钉死的已校验 IP
+        # SNI and certificate verification use the real host name, while the connection goes to
+        # the pinned, validated address.
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def _decode_body(data: bytes) -> str:
-    """解码订阅响应：优先 UTF-8，其次 GB18030（覆盖 GBK/GB2312，常见于国内机场），
-    最后用 replace 兜底——让损坏可见（出现 �），而非 'ignore' 静默丢字节、把可恢复的
-    编码问题变成悄悄出错/截断（如截断 base64、改坏节点名）。"""
+    """Decode a subscription response: UTF-8 first, then GB18030 (it covers GBK and GB2312,
+    which providers in China often use), and last UTF-8 with replacement characters. Replacing
+    keeps damage visible (U+FFFD in the text), where 'ignore' would drop bytes silently and turn
+    an encoding problem into a truncated base64 block or a mangled node name."""
     for enc in ("utf-8", "gb18030"):
         try:
             return data.decode(enc)
@@ -828,19 +901,22 @@ def _decode_body(data: bytes) -> str:
 
 def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
                _max_redirects: int = 5) -> str:
-    """拉取订阅内容。订阅是 root 进程发起的服务端请求，须防 SSRF：
+    """Fetch the content of a subscription. This is a server-side request made by a root process,
+    so it is guarded against SSRF:
 
-    每一跳都先解析+校验域名、再把连接钉死到该公网 IP（消除校验与连接之间的二次解析
-    TOCTOU / DNS rebinding）；跳转有限跟随且逐跳复检；超大小直接报错而非静默截断。
+    at every hop the host is resolved and checked, and the connection is pinned to the public
+    addresses that passed, so nothing can be resolved differently between the check and the
+    connect (DNS rebinding). Redirects are followed up to a limit and each target is checked
+    again. A body over the size limit is an error; it is not cut off silently.
     """
     for _ in range(_max_redirects + 1):
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme.lower()
         if scheme not in ("http", "https"):
-            raise ValueError("订阅地址必须以 http(s):// 开头")
+            raise ValueError("The subscription URL must start with http(s)://")
         host = parts.hostname or ""
         if not host:
-            raise ValueError("订阅地址缺少主机名")
+            raise ValueError("The subscription URL has no host name")
         port = parts.port or (443 if scheme == "https" else 80)
         ips = _resolve_public(host)
         path = parts.path or "/"
@@ -858,58 +934,64 @@ def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
             if resp.status in (301, 302, 303, 307, 308):
                 loc = resp.getheader("Location")
                 if not loc:
-                    raise ValueError("订阅地址跳转缺少 Location")
+                    raise ValueError("The subscription redirect has no Location header")
                 url = urllib.parse.urljoin(url, loc)
-                continue                       # 下一跳重新解析+校验+钉死
+                continue                       # the next hop is resolved, checked and pinned again
             if resp.status != 200:
-                raise ValueError(f"订阅返回 HTTP {resp.status}")
+                raise ValueError(f"The subscription returned HTTP {resp.status}")
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
-                raise ValueError("订阅内容超过大小限制")
+                raise ValueError("The subscription content exceeds the size limit")
             return _decode_body(data)
         finally:
             conn.close()
-    raise ValueError("订阅地址跳转次数过多")
+    raise ValueError("The subscription URL redirects too many times")
 
 
 def fetch_sub_nodes(url: str) -> tuple[list, list]:
-    """仅拉取 + 解析订阅内容为节点列表（不触碰 store）。返回 (节点列表, 错误列表)。
+    """Fetch a subscription and parse it into nodes, without touching the store.
+    Returns (nodes, errors).
 
-    把“网络 IO”与“改 store”分开，便于 WebUI 在不持有进程锁/状态锁的情况下做拉取，
-    避免一个慢/卡住的订阅把整个面板的写操作冻住。
+    Network I/O is kept apart from changing the store, so the panel can fetch while holding
+    neither its process lock nor the state lock, and a slow or hanging subscription does not
+    freeze every write the panel makes.
     """
     from . import parser
     try:
         text = fetch_text(url)
     except Exception as e:
-        _log.warning("订阅拉取失败 %s: %s", url, e)
-        return [], [f"拉取失败：{e}"]
+        _log.warning("Could not fetch the subscription %s: %s", url, e)
+        return [], [f"Fetch failed: {e}"]
     try:
         return parser.parse_many(text)
-    except Exception as e:                    # 解析器兜底，任何脏数据都不该拖垮定时更新
-        _log.exception("订阅解析异常 %s", url)
-        return [], [f"解析失败：{e}"]
+    except Exception as e:                    # no bad data may bring down the scheduled update
+        _log.exception("Could not parse the subscription %s", url)
+        return [], [f"Parse failed: {e}"]
 
 
 def refresh_subscription(store, sid: str, log=print) -> tuple[int, list]:
-    """拉取并解析一个订阅，替换其名下节点。返回 (节点数, 错误列表)。"""
+    """Fetch and parse one subscription and replace the nodes that belong to it.
+    Returns (number of nodes, errors)."""
     sub = store.get_subscription(sid)
     if not sub:
-        return 0, ["订阅不存在"]
+        return 0, ["The subscription does not exist"]
     nodes, errors = fetch_sub_nodes(sub["url"])
     if not nodes:
-        return 0, (errors or ["订阅里没有可解析的节点（可能是返回了登录页/空内容，或全是暂不支持的协议）"])
+        return 0, (errors or ["The subscription has no node that can be parsed (it may have "
+                              "returned a login page or nothing, or only protocols that are not "
+                              "supported)"])
     n = store.set_subscription_nodes(sid, nodes)
-    log(f"订阅「{sub['name']}」更新 {n} 个节点")
+    log(f"Subscription '{sub['name']}' updated with {n} node(s)")
     return n, errors
 
 
 def install_sub_timer(hours: int = 12, log=print) -> None:
-    """写入并启用订阅定时更新 timer。"""
+    """Write the service and the timer that update the subscriptions every `hours` hours, then
+    enable and start the timer."""
     py = sys.executable or "/usr/bin/python3"
     pkg = package_dir()
     _write(SUB_SERVICE, f"""[Unit]
-Description=exitwarden 订阅更新
+Description=exitwarden subscription update
 After=network-online.target mihomo.service
 
 [Service]
@@ -919,7 +1001,7 @@ Environment=PYTHONPATH={pkg}
 ExecStart={py} -m exitwarden sub update all --apply
 """)
     _write(SUB_TIMER, f"""[Unit]
-Description=exitwarden 订阅定时更新
+Description=exitwarden scheduled subscription update
 
 [Timer]
 OnBootSec=10min
@@ -933,52 +1015,59 @@ WantedBy=timers.target
     service_action("exitwarden-sub-update.timer", "start", log)
 
 
-# ---------------------------------------------------------------- 状态/排错
+# ---------------------------------------------------------------- status and troubleshooting
 def dns_conflict_warning(settings: dict | None = None) -> str:
-    """若 TUN 仍以 any:53 宽泛劫持 DNS，且本机已运行占用 :53 的服务（systemd-resolved/
-    dnsmasq/Pi-hole），返回一句中文告警；否则返回 ''。
+    """A warning when the TUN device hijacks DNS broadly (any:53) while a service that uses port
+    53 runs on this host (systemd-resolved, dnsmasq or Pi-hole); '' otherwise.
 
-    若用户已把 tun_dns_hijack 改成仅 TUN 接口或清空（不再宽泛抢 :53），则不再误报。"""
+    With tun_dns_hijack limited to the TUN interface, or empty, port 53 is not taken over and
+    there is no warning."""
     hijack = (settings or {}).get("tun_dns_hijack", ["any:53"])
     if not isinstance(hijack, list):
         hijack = ["any:53"]
     if not any(str(h).strip().lower() == "any:53" for h in hijack):
-        return ""                                  # 未宽泛劫持 :53，不会与本机 DNS 服务冲突
+        return ""                                  # :53 is not hijacked broadly: no conflict
     for svc, label in (("systemd-resolved", "systemd-resolved"),
                        ("dnsmasq", "dnsmasq"),
                        ("pihole-FTL", "Pi-hole")):
         if run(["systemctl", "is-active", svc]).stdout.strip() == "active":
-            return (f"检测到本机正在运行 {label}（占用 53 端口）：TUN 的 dns-hijack=any:53 "
-                    "会劫持本机/局域网的 DNS 查询，可能使其失效（如 Pi-hole 去广告停止）。"
-                    "若需共存，可在设置里把「TUN DNS 劫持」改为仅 TUN 接口或清空。")
+            return (f"{label} is running on this host and uses port 53. The TUN setting "
+                    "dns-hijack=any:53 takes over the DNS queries of this host and of the LAN, "
+                    "which can keep that service from working (Pi-hole would stop blocking ads, "
+                    "for example). To keep both, change the TUN DNS hijack setting to the TUN "
+                    "interface only, or clear it.")
     return ""
 
 
 def vpn_conflict_warning() -> str:
-    """检测本机是否已存在 WireGuard / tailscale 等隧道接口（明确不属于 exitwarden 的 mihomo TUN）。
-    与 exitwarden 的 auto-route TUN 同时存在时可能争抢默认路由/产生黑洞，返回一句中文告警；否则 ''。
-    只匹配 wg*/tailscale*（绝不会是 mihomo 自己的 TUN），避免误报 exitwarden 自身的隧道接口。"""
+    """A warning when this host has a WireGuard or Tailscale tunnel interface; '' otherwise.
+    Next to exitwarden's auto-route TUN device such a tunnel can compete for the default route or
+    end in a black hole. Only wg* and tailscale* are matched: those are never mihomo's own TUN
+    device, so exitwarden's interface cannot set off the warning."""
     r = run(["ip", "-o", "link"], timeout=5)
     if r.returncode != 0:
         return ""
     hits = set()
     for ln in r.stdout.splitlines():
-        parts = ln.split(":", 2)              # 形如 "3: wg0: <...>"
+        parts = ln.split(":", 2)              # a line looks like "3: wg0: <...>"
         if len(parts) < 2:
             continue
         name = parts[1].strip().split("@")[0]
         if name.startswith(("wg", "tailscale")):
             hits.add(name)
     if hits:
-        return ("检测到本机已有隧道接口 " + "、".join(sorted(hits)) +
-                "：exitwarden 的 TUN 开启 auto-route 会抢占默认路由，可能与既有 VPN 互相影响/产生黑洞。"
-                "如遇异常，可在设置里关闭 auto-redirect，或先停掉另一条隧道。")
+        return ("This host already has the tunnel interface(s) " + ", ".join(sorted(hits)) +
+                ". The TUN device of exitwarden uses auto-route and takes over the default route, "
+                "which can interfere with the existing VPN or black-hole traffic. If something "
+                "goes wrong, switch off auto-redirect in the settings, or stop the other tunnel "
+                "first.")
     return ""
 
 
 def host_conflict_warnings(settings: dict | None = None) -> list:
-    """汇总与本机既有配置可能冲突的告警（DNS 抢占 / 既有 VPN-TUN），供 apply 与 /api/status 共享展示，
-    使定时器静默 apply 时检测到的冲突也能在面板里被看到（CONFLICT-5）。"""
+    """The warnings about what may conflict with this host's existing setup (a DNS service on
+    port 53, another VPN tunnel). apply_config logs them and /api/status returns them, so that a
+    conflict found during an unattended apply by the timer also shows in the panel."""
     return [w for w in (dns_conflict_warning(settings), vpn_conflict_warning()) if w]
 
 
@@ -993,7 +1082,8 @@ def journal(name: str, lines: int = 30) -> str:
 
 
 def current_ip(timeout: int = 8, retries: int = 3) -> str:
-    """探测当前出口 IP。刚启动 mihomo 时连接未热，默认多重试几次（带退避）。"""
+    """Look up the exit IP, the public address this host's traffic comes from. Right after mihomo
+    has started its connections are not up yet, so the lookup is retried with a growing pause."""
     import time
     last = ""
     for i in range(max(1, retries)):
@@ -1006,28 +1096,30 @@ def current_ip(timeout: int = 8, retries: int = 3) -> str:
             last = str(e)
             if i + 1 < retries:
                 time.sleep(2 * (i + 1))
-    _log.warning("出口 IP 探测失败（重试 %s 次）: %s", retries, last)
-    return f"(获取失败: {last})"
+    _log.warning("Exit IP lookup failed after %s attempt(s): %s", retries, last)
+    return f"(lookup failed: {last})"
 
 
-# ---------------------------------------------------------------- clash API
+# ---------------------------------------------------------------- mihomo controller API
 def _controller_base(settings: dict) -> str:
-    """返回 clash 外部控制器的 base URL，并强制其为本机回环地址。
+    """Base URL of mihomo's controller, which must be a loopback address.
 
-    external_controller 可被面板修改；若指向非回环地址，带着 secret 发请求会造成
-    SSRF 并把密钥外泄。这里统一拦截，只允许 127.0.0.1/::1/localhost。
+    external_controller can be changed in the panel. A request to an address that is not loopback
+    would be SSRF and would send the controller secret there, so every request passes through
+    this check: only 127.0.0.1, ::1 and localhost are accepted.
     """
     base = settings.get("external_controller") or "127.0.0.1:9090"
     if not base.startswith("http"):
         base = "http://" + base
     host = urllib.parse.urlparse(base).hostname or ""
     if host not in ("127.0.0.1", "::1", "localhost"):
-        raise ValueError("clash 外部控制器必须是本机回环地址（127.0.0.1）")
+        raise ValueError("The mihomo controller must be on a loopback address (127.0.0.1)")
     return base
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """clash 控制器是本机回环、绝不应发生跳转；禁止跟随跳转，避免把 Bearer 密钥重发到跳转目标（SEC-5）。"""
+    """The controller is on loopback and has no reason to redirect. Redirects are not followed, so
+    the Bearer secret is never sent on to a redirect target."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -1042,17 +1134,18 @@ def _clash_request(method: str, path: str, settings: dict, body=None, timeout: i
     req.add_header("Content-Type", "application/json")
     if settings.get("secret"):
         req.add_header("Authorization", "Bearer " + settings["secret"])
-    with _CLASH_OPENER.open(req, timeout=timeout) as resp:   # 不跟随跳转（见 _NoRedirect）
+    with _CLASH_OPENER.open(req, timeout=timeout) as resp:   # no redirects (see _NoRedirect)
         raw = resp.read().decode()
         return json.loads(raw) if raw else {}
 
 
 def clash_select(group: str, name: str, settings: dict) -> tuple[bool, str]:
-    """在 clash API 里把策略组 group 切到 name。成功则无需重启即生效。"""
+    """Switch the proxy group `group` to `name` through the controller. On success the change is
+    in effect without a restart."""
     try:
         _clash_request("PUT", f"/proxies/{urllib.parse.quote(group)}",
                        settings, body={"name": name})
-        return True, "已切换"
+        return True, "Switched"
     except Exception as e:
         return False, str(e)
 
@@ -1085,7 +1178,7 @@ DELAY_TEST_URL = "http://www.gstatic.com/generate_204"
 
 
 def clash_delay(name: str, settings: dict, timeout: int = 5000, url: str = DELAY_TEST_URL) -> int | None:
-    """测某个节点的延迟（毫秒）。失败返回 None。"""
+    """Measure the delay of a node in milliseconds. None on failure."""
     try:
         path = (f"/proxies/{urllib.parse.quote(name, safe='')}/delay"
                 f"?timeout={timeout}&url={urllib.parse.quote(url, safe='')}")
@@ -1096,7 +1189,8 @@ def clash_delay(name: str, settings: dict, timeout: int = 5000, url: str = DELAY
 
 
 def clash_connections(settings: dict, timeout: int = 5) -> dict | None:
-    """取当前连接快照（含累计上下行字节与活动连接列表）。失败返回 None。"""
+    """A snapshot of the current connections, with the total bytes up and down and the list of
+    active connections. None on failure."""
     try:
         return _clash_request("GET", "/connections", settings, timeout=timeout)
     except Exception:
@@ -1197,7 +1291,7 @@ def load_firewall(settings: dict | None = None, log=print) -> bool:
     """Load the firewall table now and have it loaded at every boot before the network is up."""
     nft = shutil.which("nft")
     if not nft:
-        log("kill switch: the nft command is not installed, so direct traffic is not blocked "
+        log("Kill switch: the nft command is not installed, so direct traffic is not blocked "
             "while mihomo is stopped (install nftables, then apply again)")
         return False
     rules = killswitch_rules_file()
@@ -1205,7 +1299,7 @@ def load_firewall(settings: dict | None = None, log=print) -> bool:
     _write_if_changed(rules, killswitch_ruleset(settings))
     r = run([nft, "-f", rules])
     if r.returncode != 0:
-        log(f"kill switch: loading the firewall rules failed: {(r.stderr or r.stdout).strip()}")
+        log(f"Kill switch: loading the firewall rules failed: {(r.stderr or r.stdout).strip()}")
         return False
     # Not stopped at shutdown (no Conflicts=shutdown.target): the table stays until the kernel halts.
     unit = f"""[Unit]
@@ -1288,7 +1382,7 @@ WantedBy=multi-user.target
     elif load_firewall_now:
         load_firewall(settings, log)
     else:
-        log("kill switch: the firewall rules are loaded by the next apply after mihomo has been "
+        log("Kill switch: the firewall rules are loaded by the next apply after mihomo has been "
             "restarted with this config")
 
 
@@ -1305,7 +1399,7 @@ def kill_switch_status(settings: dict) -> dict:
     return info
 
 
-# ---------------------------------------------------------------- 卸载
+# ---------------------------------------------------------------- uninstall
 def uninstall(purge: bool = False, log=print) -> None:
     # The kill switch goes first: a host must not stay blocked by a firewall table whose proxy is gone.
     sync_kill_switch({"kill_switch": False}, log)
@@ -1315,66 +1409,76 @@ def uninstall(purge: bool = False, log=print) -> None:
     for path in (MIHOMO_SERVICE, WEBUI_SERVICE, SUB_SERVICE, SUB_TIMER):
         if not os.path.exists(path):
             continue
-        # mihomo.service 只删 exitwarden 自己写的那份；非 exitwarden（用户/发行版自带）保留不动（CONFLICT-2）
+        # mihomo.service is removed only if exitwarden wrote it; a unit that is the user's or the
+        # distribution's stays in place.
         if path == MIHOMO_SERVICE:
             try:
                 is_ours = "exitwarden" in open(path, encoding="utf-8", errors="ignore").read()
             except OSError:
                 is_ours = True
             if not is_ours:
-                log("检测到 mihomo.service 非 exitwarden 所写，保留不动。")
+                log("mihomo.service was not written by exitwarden and is left in place")
                 continue
         os.remove(path)
         bak = path + ".exitwarden-bak"
         if os.path.exists(bak):
             if purge:
-                # purge=彻底删除：不恢复用户原版单元——其 ExecStart 指向的二进制/配置随后会被删，
-                # 恢复只会留下一个断链的 failed 单元；直接删掉备份。
+                # A purge deletes everything, so the user's own unit is not put back: the binary
+                # and config its ExecStart points to are deleted further down, and the unit would
+                # only be left dangling and failed. Its backup is deleted.
                 try:
                     os.remove(bak)
                 except OSError:
                     pass
             else:
-                try:                         # 非 purge：恢复用户原版单元
+                try:                         # without purge the user's own unit is put back
                     os.replace(bak, path)
-                    log(f"已恢复原有服务：{path}")
+                    log(f"Restored the unit that exitwarden had replaced: {path}")
                 except OSError:
                     pass
-    # 非 purge：恢复被 exitwarden 接管前备份的 config.yaml（否则用户手管配置卸载后仍是 exitwarden 生成的）
+    # Without purge the config.yaml that was backed up when exitwarden took over is put back;
+    # otherwise a config the user keeps by hand would still be the generated one afterwards.
     cfg_bak = MIHOMO_CONFIG + ".exitwarden-bak"
     if not purge and os.path.exists(cfg_bak):
         try:
             os.replace(cfg_bak, MIHOMO_CONFIG)
-            log(f"已恢复原有 mihomo 配置：{MIHOMO_CONFIG}")
+            log(f"Restored the mihomo config that exitwarden had replaced: {MIHOMO_CONFIG}")
         except OSError:
             pass
-    # exitwarden 自己的开机加载 tun 文件：base 卸载即移除，不再每次开机残留加载（CONFLICT-6）
+    # exitwarden's own file that loads tun at boot is removed by an uninstall without purge too,
+    # so that the module is not loaded at every boot on exitwarden's account.
     if os.path.exists(TUN_MODULE_CONF):
         try:
             os.remove(TUN_MODULE_CONF)
         except OSError:
             pass
-    set_ip_forward(False, log)            # 关掉网关模式开的 IP 转发（仅撤销持久化，不动运行期全局值）
+    set_ip_forward(False, log)            # only the sysctl file goes; the running values stay
     run(["systemctl", "daemon-reload"])
     if purge:
         from .store import STATE_DIR
-        # 也删 CLI 包装器，否则 purge 后 `exitwarden` 命令还在、却指向被删空间，与“已彻底删除”不符。
-        # 注意：不删 /etc/modules-load.d/tun.conf（可能是主机自带、别的 VPN 依赖）——exitwarden 用专属文件名。
+        # The CLI wrapper goes too, or the `exitwarden` command would outlive the purge and point
+        # at a deleted installation. /etc/modules-load.d/tun.conf is not removed: it may be the
+        # host's own or needed by another VPN, and exitwarden keeps its entry in its own file.
         for path in (MIHOMO_BIN, CLI_WRAPPER):
             if os.path.exists(path):
                 os.remove(path)
         shutil.rmtree(MIHOMO_DIR, ignore_errors=True)
-        shutil.rmtree(STATE_DIR, ignore_errors=True)  # /etc/exitwarden 状态
-        # 标准安装目录 /opt/exitwarden 一并清理；放最后（模块已加载进内存，删源码不影响本次运行）。
-        # 只删约定的 INSTALL_DIR，不动从 git 检出目录直接运行的源码。
+        shutil.rmtree(STATE_DIR, ignore_errors=True)  # the state in /etc/exitwarden
+        # The standard installation directory /opt/exitwarden goes as well, and last: the modules
+        # are already in memory, so deleting the source does not disturb this run. Only
+        # INSTALL_DIR is removed, never a git checkout that exitwarden is run from directly.
         shutil.rmtree(INSTALL_DIR, ignore_errors=True)
-    log("已卸载" + ("（含二进制、配置、状态与安装目录）" if purge else "（保留 /etc/exitwarden 状态，可重装恢复）") +
-        "。注意：为避免影响 Docker 等，本机运行期的 net.ipv4.ip_forward / rp_filter 不会被改回；"
-        "如需还原请重启或手动 sysctl -w。")
+    log("Uninstalled"
+        + (" (with the binary, the config, the state and the installation directory)" if purge
+           else " (the state in /etc/exitwarden is kept for a later reinstall)")
+        + ". Note: the running values of net.ipv4.ip_forward and rp_filter are not changed back, "
+        "so that Docker and other software are not affected. To reset them, reboot or use "
+        "sysctl -w.")
 
 
 def _uninstall_argv(purge: bool = False) -> list:
-    """构造与 `exitwarden uninstall [--purge]` 等价的子进程命令行。抽出来便于复用与单测。"""
+    """The command line of a subprocess that does what `exitwarden uninstall [--purge]` does. It
+    is a function of its own so that it can be reused and tested."""
     py = sys.executable or "/usr/bin/python3"
     argv = [py, "-m", "exitwarden", "uninstall"]
     if purge:
@@ -1383,42 +1487,52 @@ def _uninstall_argv(purge: bool = False) -> list:
 
 
 def spawn_uninstall(purge: bool = False, delay: int = 1, log=print) -> tuple[bool, str]:
-    """从 WebUI 触发「一键卸载」：必须用脱离 exitwarden-web 自身 cgroup 的独立进程执行（FEAT-2）。
+    """Start the uninstall that the panel asks for. It has to run in a process outside the cgroup
+    of exitwarden-web.
 
-    卸载流程会 `systemctl stop exitwarden-web`——若卸载逻辑跑在面板请求线程或其直接子进程里，
-    systemd 默认 KillMode=control-group 会在停服务时把同 cgroup 的它一并杀掉，使卸载半途而废、
-    服务/文件残留。故优先用 `systemd-run` 起一个瞬态 service（独立 cgroup 与生命周期）执行 CLI
-    卸载，`--collect` 让单元结束后自动回收；延迟 delay 秒启动，给 HTTP 响应先发回浏览器留时间。
-    无 systemd-run 时退回 setsid 后台进程（同 cgroup，KillMode 默认仍可能波及，故仅作兜底）。
-    返回 (是否成功拉起卸载进程, 提示信息)；不在本进程内直接执行卸载，避免自杀式中断。"""
+    Uninstalling runs `systemctl stop exitwarden-web`. In a request thread of the panel, or in a
+    direct child of it, the uninstall would be killed together with the service by systemd's
+    default KillMode=control-group, half way through, leaving services and files behind. So
+    `systemd-run` starts the CLI uninstall as a transient service with a cgroup and a lifetime of
+    its own; `--collect` has the unit cleaned up when it ends, and the start is delayed by `delay`
+    seconds so that the HTTP response reaches the browser first.
+    Without systemd-run a detached background process is used. It stays in the same cgroup, where
+    the default KillMode can still reach it, so it is only a fallback.
+    Returns (whether the uninstall process was started, message)."""
     pkg = package_dir()
     argv = _uninstall_argv(purge)
-    # sleep 给响应回传留窗口；exec 让 sh 被 python 取代，进程树更干净
+    # sleep leaves time for the response to go out; exec replaces sh with python, which keeps the
+    # process tree simple.
     inner = f"sleep {int(max(0, delay))}; exec " + " ".join(shlex.quote(a) for a in argv)
     sr = shutil.which("systemd-run")
     if sr:
-        # 不指定 --unit（瞬态自动命名），避免上一次遗留的同名单元导致 "unit already exists" 冲突
+        # No --unit: the transient unit gets a generated name, so a unit left over from an earlier
+        # run cannot cause a "unit already exists" conflict.
         r = run([sr, "--collect", f"--setenv=PYTHONPATH={pkg}", "/bin/sh", "-c", inner],
                 timeout=20)
         if r.returncode == 0:
-            return True, "卸载已在后台独立进程启动（systemd-run），面板即将下线"
-        log(f"systemd-run 拉起卸载失败：{((r.stderr or r.stdout) or '').strip()}；改用 setsid 兜底")
+            return True, ("The uninstall has started in a separate background process "
+                          "(systemd-run); the panel is about to go offline")
+        log(f"systemd-run could not start the uninstall: {((r.stderr or r.stdout) or '').strip()}; "
+            "falling back to a detached process")
     try:
-        # 兜底：start_new_session 脱离会话；继承 root 的 env 但显式补上 PYTHONPATH，
-        # 保证 `python3 -m exitwarden` 能从安装目录导入（与 web 服务单元的环境一致）。
+        # Fallback: start_new_session detaches the process from this session. It inherits root's
+        # environment, with PYTHONPATH set explicitly so that `python3 -m exitwarden` imports from
+        # the installation directory, as in the unit of the web service.
         subprocess.Popen(
             ["/bin/sh", "-c", inner], cwd=pkg,
             env={**os.environ, "PYTHONPATH": pkg},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)
-        return True, "卸载已在后台启动，面板即将下线"
+        return True, "The uninstall has started in the background; the panel is about to go offline"
     except OSError as e:
-        return False, f"无法启动卸载进程：{e}"
+        return False, f"Could not start the uninstall process: {e}"
 
 
-# ---------------------------------------------------------------- 备份 / 恢复 / 更新 / 告警
+# ---------------------------------------------------------------- backup, restore, update, alerts
 def backup_state(path: str | None = None) -> dict:
-    """导出完整状态（节点/订阅/规则/设置/面板，含明文凭据——备份用途，注意保管）。"""
+    """The complete state: nodes, subscriptions, rules, settings and panel access. It holds node
+    passwords and the controller secret in plain text, so a backup has to be kept safe."""
     from .store import Store
     return Store(path).data if path else Store().data
 
@@ -1431,13 +1545,13 @@ def _replace_state(data, path: str | None, kind: str) -> tuple[dict | None, str]
     if isinstance(data, dict) and isinstance(data.get("state"), dict) and "nodes" not in data:
         data = data["state"]
     if not isinstance(data, dict):
-        return None, f"not {kind}: the content is not a JSON object"
+        return None, f"Not {kind}: the content is not a JSON object"
     if not isinstance(data.get("nodes"), list) or not isinstance(data.get("settings"), dict):
-        return None, f"not {kind}: it has no node list and settings"
+        return None, f"Not {kind}: it has no node list and settings"
     try:
         migrated = migrate_state(copy.deepcopy(data))
     except (ValueError, TypeError, AttributeError) as e:
-        return None, f"the content cannot be used as {kind}: {e}"
+        return None, f"The content cannot be used as {kind}: {e}"
     with state_lock():
         store = Store(path) if path else Store()
         if store.data["webui"].get("password"):
@@ -1470,9 +1584,9 @@ def restore_state(data, path: str | None = None) -> tuple[bool, str]:
     state, why = _replace_state(data, path, "an exitwarden backup")
     if state is None:
         return False, why
-    return True, (f"已恢复：{len(state.get('nodes', []))} 个节点 / "
-                  f"{len(state.get('subscriptions', []))} 个订阅 / "
-                  f"{len(state.get('rules', []))} 条规则")
+    return True, (f"State restored: nodes {len(state.get('nodes', []))}, "
+                  f"subscriptions {len(state.get('subscriptions', []))}, "
+                  f"rules {len(state.get('rules', []))}")
 
 
 # ---------------------------------------------------------------- taking over from pi-hy2
@@ -1509,55 +1623,62 @@ def import_pihy2(source: str | None = None, path: str | None = None) -> tuple[bo
         with open(source, "r", encoding="utf-8") as f:
             data = json.load(f)
     except OSError as e:
-        return False, f"cannot read {source}: {e.strerror or e}"
+        return False, f"Cannot read {source}: {e.strerror or e}"
     except ValueError as e:
         return False, f"{source} is not {kind}: {e}"
     state, why = _replace_state(data, path, kind)
     if state is None:
         return False, f"{source}: {why}"
-    return True, (f"imported from {source}: nodes {len(state.get('nodes', []))}, "
+    return True, (f"State imported from {source}: nodes {len(state.get('nodes', []))}, "
                   f"subscriptions {len(state.get('subscriptions', []))}, "
                   f"rules {len(state.get('rules', []))}")
 
 
 def update_exitwarden(log=print, mihomo: bool = True, code: bool = False) -> tuple[bool, str]:
-    """更新：默认刷新 mihomo 二进制（重跑幂等的 install_mihomo）；code=True 时若 /opt/exitwarden 是 git
-    仓库则**先打包备份**再 git pull。返回 (ok, 提示)。
+    """Update the installation. With `mihomo`, run install_mihomo, which keeps a binary that works
+    and installs one otherwise. With `code`, and only if INSTALL_DIR is a git repository, copy it
+    to INSTALL_DIR + ".bak" and then run `git pull --ff-only`. Returns (ok, message).
 
-    代码自更新有风险（root + 管理系统网络），故仅当安装目录确为 git 仓库时执行，并先备份可回退。"""
+    Updating its own code is risky for a tool that runs as root and manages the host's network,
+    so it is done only in a git repository and only after the copy that allows going back."""
     if mihomo:
         try:
-            ver = install_mihomo(log=log)   # 幂等：已存在可用则跳过；否则下载校验原子安装
-            log(f"mihomo：{ver}")
+            ver = install_mihomo(log=log)   # keeps a working binary; else download, verify, install
+            log(f"mihomo: {ver}")
         except Exception as e:
-            _log.exception("更新 mihomo 失败")
-            return False, f"更新 mihomo 失败：{e}"
+            _log.exception("Updating mihomo failed")
+            return False, f"Updating mihomo failed: {e}"
     if code:
         if not os.path.isdir(os.path.join(INSTALL_DIR, ".git")):
-            return True, "代码更新：安装目录不是 git 仓库，请用新版重跑 install.sh"
-        import shutil
+            return True, ("Code update skipped: the installation directory is not a git "
+                          "repository. To update the code, run install.sh from the version "
+                          "you want.")
         bak = INSTALL_DIR + ".bak"
         try:
             shutil.rmtree(bak, ignore_errors=True)
-            shutil.copytree(INSTALL_DIR, bak)   # 先备份再 pull，pull 失败可从 .bak 回退
+            shutil.copytree(INSTALL_DIR, bak)   # the copy to go back to if the pull goes wrong
             try:
-                os.chmod(bak, 0o700)            # 收紧：备份目录仅 root（防用户放进代码目录的 fixture/凭据被 world-read）
+                # Root only: fixtures or credentials that someone put in the code directory must
+                # not become readable by everyone through the copy.
+                os.chmod(bak, 0o700)
             except OSError:
                 pass
         except OSError as e:
-            return False, f"代码更新备份失败：{e}"
+            return False, f"Could not back up the installation directory for the code update: {e}"
         r = run(["git", "-C", INSTALL_DIR, "pull", "--ff-only"], timeout=120)
         if r.returncode != 0:
-            return False, f"代码更新 git pull 失败：{(r.stderr or r.stdout).strip()}"
-        log("代码已更新；重新部署服务生效：systemctl restart exitwarden-web mihomo")
-    return True, "更新完成"
+            return False, f"The code update failed in git pull: {(r.stderr or r.stdout).strip()}"
+        log("Code updated; restart the services to put it into effect: "
+            "systemctl restart exitwarden-web mihomo")
+    return True, "Update complete"
 
 
 def notify(settings: dict, title: str, msg: str) -> None:
-    """可选告警：始终写一条 WARNING 日志（v1.1 日志基座已让任何异常可追溯）；若配了 webhook_url
-    则 best-effort POST JSON。复用订阅抓取的 SSRF 钉死连接（webhook 地址用户可配，须防打内网），
-    超时短、绝不抛——告警失败不影响主流程。"""
-    _log.warning("告警 %s：%s", title, msg)
+    """Send an alert. It is always logged as a WARNING; when webhook_url is set it is also POSTed
+    there as JSON, best effort. The webhook address is set by the user, so the request uses the
+    pinned, SSRF-checked connection of the subscription fetch. The timeout is short and nothing is
+    raised: a failed alert does not affect the caller."""
+    _log.warning("Alert %s: %s", title, msg)
     url = str((settings or {}).get("webhook_url") or "").strip()
     if not url:
         return
@@ -1566,7 +1687,7 @@ def notify(settings: dict, title: str, msg: str) -> None:
         if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
             return
         scheme = parts.scheme.lower()
-        ips = _resolve_public(parts.hostname, settings)  # SSRF：拒绝内网/本机/保留地址
+        ips = _resolve_public(parts.hostname, settings)  # SSRF check: no private or local target
         port = parts.port or (443 if scheme == "https" else 80)
         path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
         body = json.dumps({"title": title, "message": msg}).encode()
@@ -1580,78 +1701,88 @@ def notify(settings: dict, title: str, msg: str) -> None:
         finally:
             conn.close()
     except Exception as e:
-        _log.debug("webhook 告警发送失败（已忽略）：%s", e)
+        _log.debug("Sending the webhook alert failed (ignored): %s", e)
 
 
-# ---------------------------------------------------------------- 运行期自检
+# ---------------------------------------------------------------- self-test
 def self_test(store, probe_ip: bool = True) -> dict:
-    """运行期健康自检（FEAT-4）：逐项体检 安装 / 二进制 / TUN / 配置可校验 / 节点 / 服务 /
-    clash 控制器 / 出口 IP / 主机冲突 / 状态文件权限，返回结构化结果供 CLI 与面板展示。
+    """The self-test: checks this deployment item by item (mihomo installed and runnable, the TUN
+    device, whether the config passes mihomo's check, nodes, services, the controller, the exit
+    IP, host conflicts, UDP leaks, the kill switch, geodata, state file permissions, the log) and
+    returns the result in a structured form for the CLI and the panel.
 
-    纯只读探测：不改任何状态或配置。与 test_smoke.py 互补——后者是离线“开发期回归自检”
-    （解析/渲染单元测试），本函数体检“这台机器此刻装好没、跑起来没、配置合不合法”。
-    每项独立兜底，单项异常不拖垮整体；probe_ip=False 跳过较慢的出口 IP 探测。
-    返回 {ok, checks:[{key,label,status,detail}], summary:{ok,warn,fail,skip}}，
-    status ∈ ok/warn/fail/skip；ok 仅在无 fail 项时为 True。"""
+    Neither the state nor the config is changed. The offline regression suite is the counterpart
+    for development (parsing and rendering); this function examines whether the deployment on
+    this host is installed, running and validly configured at this moment.
+    Each probe catches its own errors, so one that fails does not take the others down.
+    probe_ip=False skips the exit IP lookup, which is the slow one.
+    Returns {ok, checks: [{key, label, status, detail}], summary: {ok, warn, fail, skip}}; status
+    is one of ok, warn, fail and skip, and ok is True only when nothing failed."""
     checks = []
 
     def add(key, label, status, detail=""):
         checks.append({"key": key, "label": label, "status": status, "detail": str(detail)})
 
-    add("root", "root 权限", "ok" if is_root() else "warn",
-        "" if is_root() else "非 root 运行，部分系统检查结果可能不准")
+    add("root", "Root privileges", "ok" if is_root() else "warn",
+        "" if is_root() else "Not running as root, so some system checks may be inaccurate")
 
     installed = os.path.exists(MIHOMO_BIN)
-    add("binary_installed", "mihomo 已安装", "ok" if installed else "fail",
-        MIHOMO_BIN if installed else f"{MIHOMO_BIN} 不存在，请重跑部署向导 exitwarden install")
+    add("binary_installed", "mihomo is installed", "ok" if installed else "fail",
+        MIHOMO_BIN if installed
+        else f"{MIHOMO_BIN} does not exist; run the deployment wizard again: exitwarden install")
     bin_ok = False
     if installed:
         try:
             bin_ok = _binary_ok(MIHOMO_BIN)
-        except Exception as e:                       # 探测本身异常也不应让自检崩
+        except Exception as e:                       # a failing probe must not end the self-test
             bin_ok = False
-            add("binary_runnable", "mihomo 可运行", "fail", f"探测异常：{e}")
+            add("binary_runnable", "mihomo binary runs", "fail", f"The probe raised an error: {e}")
         else:
-            add("binary_runnable", "mihomo 可运行", "ok" if bin_ok else "fail",
-                "" if bin_ok else "二进制无法 `-v`（可能损坏/架构不符），建议设置里填镜像后重装")
+            add("binary_runnable", "mihomo binary runs", "ok" if bin_ok else "fail",
+                "" if bin_ok else "The binary fails to run `-v` (it may be damaged or built for "
+                                  "another architecture). Consider setting a download mirror in "
+                                  "the settings and installing it again.")
     else:
-        add("binary_runnable", "mihomo 可运行", "skip", "未安装")
+        add("binary_runnable", "mihomo binary runs", "skip", "Not installed")
 
     tun = os.path.exists("/dev/net/tun")
-    add("tun", "TUN 设备", "ok" if tun else "warn",
-        "/dev/net/tun" if tun else "未发现 /dev/net/tun（容器/精简内核可能不支持透明代理）")
+    add("tun", "TUN device", "ok" if tun else "warn",
+        "/dev/net/tun" if tun else "/dev/net/tun was not found (a container or a minimal kernel "
+                                   "may not support transparent proxying)")
 
     if installed and bin_ok:
         skipped = []
         try:
             ok_cfg, _text, skipped, out = validated_render(store)
         except Exception as e:
-            ok_cfg, out = False, f"渲染/校验异常：{e}"
+            ok_cfg, out = False, f"Rendering or checking raised an error: {e}"
         if ok_cfg and skipped:
-            add("config", "配置可通过校验", "warn", "mihomo -t 通过" + skipped_note(skipped))
+            add("config", "Config passes mihomo's check", "warn",
+                "mihomo -t passed" + skipped_note(skipped))
         else:
-            add("config", "配置可通过校验", "ok" if ok_cfg else "fail",
-                "mihomo -t 通过" if ok_cfg else (out or "mihomo -t 未通过")[-400:])
+            add("config", "Config passes mihomo's check", "ok" if ok_cfg else "fail",
+                "mihomo -t passed" if ok_cfg else (out or "mihomo -t failed")[-400:])
     else:
-        add("config", "配置可通过校验", "skip", "mihomo 不可用，跳过")
+        add("config", "Config passes mihomo's check", "skip", "Skipped: mihomo is not usable")
 
     n = len(store.data.get("nodes", []))
-    add("nodes", "已配置节点", "ok" if n else "warn",
-        f"{n} 个节点" if n else "尚无节点，请在面板/向导添加后才能代理")
+    add("nodes", "Configured nodes", "ok" if n else "warn",
+        f"{n} node(s)" if n
+        else "No nodes yet; add one in the panel or the wizard before anything can be proxied")
     act = store.active_node()
-    add("active", "当前出口节点", "ok" if act else "warn",
-        (act or {}).get("name", "") if act else "未选择出口节点")
+    add("active", "Selected exit", "ok" if act else "warn",
+        (act or {}).get("name", "") if act else "No exit selected")
 
     mst = service_status("mihomo")
     running = mst.get("active") == "active"
-    add("service_active", "mihomo 服务运行中", "ok" if running else "fail",
-        f"active={mst.get('active') or '未知'}")
-    add("service_enabled", "mihomo 开机自启",
+    add("service_active", "mihomo service is running", "ok" if running else "fail",
+        f"active={mst.get('active') or 'unknown'}")
+    add("service_enabled", "mihomo starts at boot",
         "ok" if mst.get("enabled") == "enabled" else "warn",
-        f"enabled={mst.get('enabled') or '未知'}")
+        f"enabled={mst.get('enabled') or 'unknown'}")
     wst = service_status("exitwarden-web")
-    add("web_service", "面板服务", "ok" if wst.get("active") == "active" else "warn",
-        f"active={wst.get('active') or '未知'} / 开机自启 {wst.get('enabled') or '未知'}")
+    add("web_service", "Panel service", "ok" if wst.get("active") == "active" else "warn",
+        f"active={wst.get('active') or 'unknown'}, enabled={wst.get('enabled') or 'unknown'}")
 
     settings = store.data.get("settings", {})
     if running:
@@ -1659,31 +1790,34 @@ def self_test(store, probe_ip: bool = True) -> dict:
             reachable = clash_connections(settings) is not None
         except Exception:
             reachable = False
-        add("clash_api", "clash 控制器可达", "ok" if reachable else "warn",
-            "" if reachable else "面板实时切换/测速/流量将不可用；检查 external_controller 与 secret")
+        add("clash_api", "mihomo controller is reachable", "ok" if reachable else "warn",
+            "" if reachable else "Live switching, delay tests and traffic figures in the panel "
+                                 "will not work; check external_controller and secret")
     else:
-        add("clash_api", "clash 控制器可达", "skip", "mihomo 未运行")
+        add("clash_api", "mihomo controller is reachable", "skip", "mihomo is not running")
 
     try:
         warns = host_conflict_warnings(settings)
     except Exception:
         warns = []
-    add("conflicts", "主机环境无冲突", "warn" if warns else "ok",
-        "；".join(warns) if warns else "未发现 DNS/VPN 冲突")
+    add("conflicts", "No host conflicts", "warn" if warns else "ok",
+        " ".join(warns) if warns else "No DNS or VPN conflict found")
 
     if running and probe_ip:
         ip = current_ip(timeout=5, retries=1)
-        good = bool(ip) and not ip.startswith("(")    # current_ip 失败时返回 "(获取失败: ...)"
-        add("egress", "出口 IP 探测", "ok" if good else "warn",
-            ip if good else (ip or "未取得出口 IP"))
+        good = bool(ip) and not ip.startswith("(")    # a failure reads "(lookup failed: ...)"
+        add("egress", "Exit IP lookup", "ok" if good else "warn",
+            ip if good else (ip or "The exit IP could not be determined"))
     else:
-        add("egress", "出口 IP 探测", "skip",
-            "mihomo 未运行" if not running else "已按请求跳过")
+        add("egress", "Exit IP lookup", "skip",
+            "mihomo is not running" if not running else "Skipped as requested")
 
-    # UDP 防泄漏：核对“若存在不支持 UDP 的出口（链式 http/socks5、或 disable_proxy_udp / 节点级
-    # udp:false），配置里是否带了 NETWORK,udp 兜底”。此前只看当前出口的 udp 字段，对 HTTP 链式
-    # 出口报假绿灯（http 出站无 udp 字段→误判为可用），而实际 UDP 漏到 DIRECT 泄露真实公网 IP
-    # （mihomo #2426/#1573）。现改为渲染配置、核对兜底不变量：有不可用出口必须有 NETWORK,udp。
+    # UDP leak protection. When any exit cannot carry UDP (a chained http or socks5 exit, or
+    # udp: false from disable_proxy_udp or the node's own setting), the config must hold the
+    # NETWORK,udp fallback rule: without it UDP falls through to DIRECT and exposes the real public
+    # IP (mihomo issues #2426 and #1573). The udp field of the selected exit alone does not tell,
+    # since an http exit has no such field, so the check renders the config and tests this
+    # invariant.
     if running:
         from . import config_gen
         _uerr = ""
@@ -1697,20 +1831,23 @@ def self_test(store, probe_ip: bool = True) -> dict:
                       if config_gen.proxy_udp_incapable(p)]
         _netudp = [r for r in _ucfg.get("rules", []) if r.startswith("NETWORK,udp,")]
         if not _ucfg:
-            add("udp_guard", "UDP 防泄漏", "warn", f"配置渲染失败，无法核对：{_uerr}")
+            add("udp_guard", "UDP leak protection", "warn",
+                f"Rendering the config failed, so this could not be checked: {_uerr}")
         elif not _incapable:
-            add("udp_guard", "UDP 防泄漏", "ok", "所有出口均支持 UDP，UDP 经代理转发（不泄漏真实 IP）")
+            add("udp_guard", "UDP leak protection", "ok",
+                "Every exit carries UDP, so UDP goes through the proxy and the real IP is not "
+                "exposed")
         elif _netudp:
             _t = _netudp[0].split(",", 2)[2]
-            add("udp_guard", "UDP 防泄漏", "ok",
-                (f"存在不支持 UDP 的出口（{len(_incapable)} 个），已用 NETWORK,udp 把 UDP 引到 "
-                 f"{_t}（不直连泄露真实 IP）"))
+            add("udp_guard", "UDP leak protection", "ok",
+                (f"{len(_incapable)} exit(s) cannot carry UDP; the NETWORK,udp rule sends UDP to "
+                 f"{_t}, so it does not go direct and expose the real IP"))
         else:
-            add("udp_guard", "UDP 防泄漏", "warn",
-                "存在不支持 UDP 的出口但缺少 NETWORK,udp 兜底：UDP 可能直连泄露真实 IP"
-                "（请点“应用配置并重启”以生成兜底规则）")
+            add("udp_guard", "UDP leak protection", "warn",
+                "Some exits cannot carry UDP and the NETWORK,udp fallback rule is missing: UDP may "
+                "go direct and expose the real IP (apply the config to generate the rule)")
     else:
-        add("udp_guard", "UDP 防泄漏", "skip", "mihomo 未运行")
+        add("udp_guard", "UDP leak protection", "skip", "mihomo is not running")
 
     # Kill switch: the selector position, the watchdog that steers it, and the firewall layer.
     try:
@@ -1718,9 +1855,9 @@ def self_test(store, probe_ip: bool = True) -> dict:
     except Exception as e:
         ks = {"enabled": True, "gate": "unknown", "watchdog": f"error: {e}"}
     if not ks["enabled"]:
-        add("kill_switch", "Kill switch", "skip", "off")
+        add("kill_switch", "Kill switch", "skip", "Off")
     else:
-        parts = [f"gate {ks['gate']}", f"watchdog {ks['watchdog']}"]
+        parts = [f"Gate {ks['gate']}", f"watchdog {ks['watchdog']}"]
         if "firewall" in ks:
             parts.append(f"firewall {ks['firewall']}")
         healthy = (ks["gate"] == "open" and ks["watchdog"] == "active"
@@ -1729,49 +1866,57 @@ def self_test(store, probe_ip: bool = True) -> dict:
             ", ".join(parts) + ("" if ks["gate"] != "blocked"
                                 else " — the exit node does not answer, non-LAN traffic is blocked"))
 
-    # 地理库：用了 GEOIP/GEOSITE 规则才需要；mihomo 运行时会自动下载（走代理），首次部署前可能缺失
+    # Geodata is needed only when GEOIP or GEOSITE rules are in use. mihomo downloads it by itself
+    # while it runs (through the proxy), so it can be missing before the first deployment.
     try:
         uses_geo = ("GEOIP," in store.render_config() or "GEOSITE," in store.render_config())
         geo_files = [f for f in ("geoip.metadb", "geosite.dat", "GeoIP.dat", "GeoSite.dat", "country.mmdb")
                      if os.path.exists(os.path.join(MIHOMO_DIR, f))]
         if not uses_geo:
-            add("geodata", "地理库", "skip", "未使用 GEOIP/GEOSITE 规则，无需地理库")
+            add("geodata", "Geodata", "skip",
+                "No GEOIP or GEOSITE rule is in use, so no geodata is needed")
         elif geo_files:
-            add("geodata", "地理库", "ok", "已存在：" + "、".join(geo_files))
+            add("geodata", "Geodata", "ok", "Present: " + ", ".join(geo_files))
         elif running:
-            add("geodata", "地理库", "ok", "mihomo 运行中会自动下载地理库（走代理）")
+            add("geodata", "Geodata", "ok",
+                "mihomo is running and downloads the geodata by itself (through the proxy)")
         else:
-            add("geodata", "地理库", "warn",
-                "用了 GEOIP/GEOSITE 规则但地理库未下载且 mihomo 未运行；首次部署建议先不加 GEO 规则，代理就绪后再加")
+            add("geodata", "Geodata", "warn",
+                "GEOIP or GEOSITE rules are in use, but the geodata has not been downloaded and "
+                "mihomo is not running. On a first deployment, leave such rules out and add them "
+                "once the proxy works.")
     except Exception as e:
-        add("geodata", "地理库", "skip", str(e))
+        add("geodata", "Geodata", "skip", str(e))
 
     from .store import STATE_FILE
     try:
         if os.path.exists(STATE_FILE):
             mode = stat.S_IMODE(os.stat(STATE_FILE).st_mode)
-            tight = (mode & 0o077) == 0               # 组/其它无任何权限
-            add("state_perm", "状态文件权限", "ok" if tight else "warn",
-                f"{STATE_FILE} {oct(mode)}" + ("" if tight else "，含明文密码/密钥，建议 chmod 600"))
+            tight = (mode & 0o077) == 0               # no permission at all for group and others
+            add("state_perm", "State file permissions", "ok" if tight else "warn",
+                f"{STATE_FILE} {oct(mode)}"
+                + ("" if tight else "; it holds node passwords and the controller secret in plain "
+                                    "text, chmod 600 is recommended"))
         else:
-            add("state_perm", "状态文件权限", "skip", "状态文件尚不存在")
+            add("state_perm", "State file permissions", "skip", "The state file does not exist yet")
     except OSError as e:
-        add("state_perm", "状态文件权限", "skip", str(e))
+        add("state_perm", "State file permissions", "skip", str(e))
 
-    # 系统日志：文件是否就位 + 近期是否有 ERROR（任何异常都会落到此文件，可追溯）
+    # The log file: whether it is in place and whether it holds ERROR lines (every unexpected
+    # error is logged there, so that it can be traced).
     try:
         from .log import current_log_file, read_logs
         log_path = current_log_file()
         if log_path and os.path.exists(log_path):
-            errs = [ln for ln in read_logs(500, "ERROR") if "无法读取日志" not in ln]
-            add("logs", "系统日志", "warn" if errs else "ok",
-                f"{log_path}，近 500 行有 {len(errs)} 条 ERROR" if errs
-                else f"{log_path} 正常，近期无 ERROR")
+            errs = [ln for ln in read_logs(500, "ERROR") if "Cannot read the log file" not in ln]
+            add("logs", "Log file", "warn" if errs else "ok",
+                f"{log_path} holds {len(errs)} ERROR line(s) (at most 500 are counted)" if errs
+                else f"{log_path} holds no ERROR lines")
         else:
-            add("logs", "系统日志", "warn",
-                "日志文件尚未就位（首次出错后生成；非 root 运行可能写不进去）")
+            add("logs", "Log file", "warn",
+                "The log file is not in place; when not running as root it may not be writable")
     except OSError as e:
-        add("logs", "系统日志", "skip", str(e))
+        add("logs", "Log file", "skip", str(e))
 
     summary = {"ok": 0, "warn": 0, "fail": 0, "skip": 0}
     for c in checks:

@@ -1,15 +1,17 @@
-"""节点分享链接解析（多协议）。
+"""Share links and subscriptions to node dictionaries, and nodes back to share links.
 
-支持的 scheme：
-  * hysteria2:// , hy2://     —— hysteria2
-  * vless://                  —— VLESS（含 tls / reality / ws / grpc）
-  * vmess://                  —— VMess（base64(JSON) 形式）
-  * trojan://                 —— Trojan
-  * ss://                     —— Shadowsocks（SIP002 与旧式 base64）
-  * tuic://                   —— TUIC v5
+Supported schemes:
+  * hysteria2:// , hy2://     Hysteria 2
+  * vless://                  VLESS (TLS, REALITY, ws, grpc)
+  * vmess://                  VMess (base64 of a JSON object)
+  * trojan://                 Trojan
+  * ss://                     Shadowsocks (SIP002, and the form that is base64 as a whole)
+  * tuic://                   TUIC v5
 
-还支持：百分号编码自动还原、一次粘贴多行、base64 订阅内容自动探测解码。
-解析结果是一个“节点字典”，由 config_gen 映射为 mihomo proxies 条目。
+Percent-encoding is decoded, several links can be given at once (one per line), and a
+subscription that is base64 as a whole is detected and decoded. A Clash YAML subscription is
+read with yaml_lite. The result is a node dictionary, which config_gen maps to an entry of
+mihomo's `proxies` list.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import re
 from urllib.parse import urlsplit, unquote, parse_qs
 
 
-# 解析过程中可能抛出的错误，给用户友好的中文提示。
+# Raised for a link, proxy entry or node that cannot be converted; the message is for the user.
 class ParseError(ValueError):
     pass
 
@@ -31,15 +33,15 @@ _SCHEMES = ("hysteria2://", "hy2://", "vless://", "vmess://",
             "trojan://", "ss://", "tuic://")
 
 
-# ---------------------------------------------------------------- 通用小工具
+# ---------------------------------------------------------------- helpers
 def _truthy(v: str) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _int(v, default: int = 0) -> int:
-    """宽松转 int，兼容 "443"/"1.0"/None/非法值，避免脏数据让整次订阅解析崩掉。
-    'inf'/'1e999' 这类 float() 成功但 int() 抛 OverflowError、以及 nan，一并回落默认
-    （与 config_gen._safe_int 对称，兑现 docstring 承诺的“永不崩”）。"""
+    """Lenient conversion to int that accepts "443", "1.0", None and garbage, so that one bad
+    value does not abort the parsing of a whole subscription. Values that float() takes but
+    int() cannot convert ('inf', '1e999', nan) give the default too, as in config_gen._safe_int."""
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -48,10 +50,11 @@ def _int(v, default: int = 0) -> int:
 
 
 def _normalize_fingerprint(v: str) -> str:
-    """把证书指纹规范化为 mihomo 期望的 64 位小写 hex；不是 hex 则返回 ""。
+    """Normalise a certificate fingerprint to mihomo's 64 lowercase hex digits; "" if it is not hex.
 
-    分享链接里的 pinSHA256 通常是 ``sha256/<base64>`` 公钥固定，与 mihomo 的
-    ``fingerprint``（证书 hex SHA-256）不同，混用会让 mihomo 启动直接报错。
+    The pinSHA256 of a share link is usually a public key pin (``sha256/<base64>``), not the hex
+    SHA-256 of the certificate that mihomo's ``fingerprint`` takes, and mihomo fails to start
+    when it is given one.
     """
     s = v.strip().replace(":", "").lower()
     if len(s) == 64 and all(c in "0123456789abcdef" for c in s):
@@ -60,8 +63,8 @@ def _normalize_fingerprint(v: str) -> str:
 
 
 def _raw_query(query: str, *keys: str) -> str:
-    """从原始 query 串取参数值，用 unquote（而非 parse_qs 的 unquote_plus），
-    避免密码里的 '+' 被误解成空格。"""
+    """Take a parameter value from the raw query string and decode it with unquote. parse_qs
+    uses unquote_plus, which would turn a '+' in a password into a space."""
     wanted = {k.lower() for k in keys}
     for pair in query.split("&"):
         k, _, val = pair.partition("=")
@@ -71,7 +74,7 @@ def _raw_query(query: str, *keys: str) -> str:
 
 
 def _first(qs: dict, *keys: str, default: str = "") -> str:
-    """从 parse_qs 结果里按多个候选键（忽略大小写）取第一个非空值。"""
+    """The first non-empty value in a parse_qs result for several candidate keys, ignoring case."""
     lowered = {k.lower(): v for k, v in qs.items()}
     for k in keys:
         vals = lowered.get(k.lower())
@@ -83,7 +86,7 @@ def _first(qs: dict, *keys: str, default: str = "") -> str:
 
 
 def _port_or_default(port_s: str, default: int = 443) -> int:
-    """端口须为 1..65535 的数字，否则回落默认值。"""
+    """A port must be a number in 1..65535; anything else gives the default."""
     if port_s.isdigit():
         p = int(port_s)
         if 1 <= p <= 65535:
@@ -92,15 +95,15 @@ def _port_or_default(port_s: str, default: int = 443) -> int:
 
 
 def _split_hostport(hostport: str) -> tuple[str, int]:
-    """拆分 host:port，兼容 IPv6 字面量（[::1]:443 与裸 2001:db8::1）与缺省端口。
+    """Split host:port; handles IPv6 literals ([::1]:443, a bare 2001:db8::1) and a missing port.
     Anything from the first "/" on is not part of the address (SIP002 puts "/" after the port)."""
     hostport = hostport.strip().split("/", 1)[0]
-    if hostport.startswith("["):  # 带方括号的 IPv6（可带端口）
+    if hostport.startswith("["):  # IPv6 in square brackets, with or without a port
         m = re.match(r"^\[(?P<host>[^\]]+)\](?::(?P<port>\d+))?$", hostport)
         if not m:
-            raise ParseError(f"无法解析地址：{hostport}")
+            raise ParseError(f"Cannot parse the address: {hostport}")
         return m.group("host"), _port_or_default(m.group("port") or "")
-    # 裸 IPv6 字面量（无方括号、含 ≥2 个冒号）：整体视为地址，端口缺省
+    # A bare IPv6 literal (no brackets, two or more colons) is the address; the port is the default.
     if hostport.count(":") >= 2:
         return hostport, 443
     if ":" in hostport:
@@ -128,14 +131,14 @@ def _alpn(raw: str) -> list[str]:
 
 
 def _b64decode(s: str) -> str:
-    """宽松 base64 解码（兼容 url-safe 与缺省 padding）。"""
+    """Lenient base64 decoding: the url-safe alphabet and missing padding are accepted."""
     s = s.strip()
     for variant in (s, s.replace("-", "+").replace("_", "/")):
         try:
             return base64.b64decode(variant + "=" * (-len(variant) % 4)).decode("utf-8", "ignore")
         except (binascii.Error, ValueError):
             continue
-    raise ParseError("base64 解码失败")
+    raise ParseError("Base64 decoding failed")
 
 
 def _userinfo_hostport(netloc: str) -> tuple[str, str]:
@@ -147,14 +150,15 @@ def _userinfo_hostport(netloc: str) -> tuple[str, str]:
 
 def _base_node(name: str, typ: str, host: str, port: int) -> dict:
     if not host:
-        raise ParseError("缺少服务器地址")
+        raise ParseError("The server address is missing")
     return {"name": name.strip() or host, "type": typ, "server": host, "port": port}
 
 
 def _net_fields(node: dict, network: str, *,
                 ws_path="", ws_host="", grpc_sn=""):
-    """填充传输层相关字段。仅支持会真正下发 opts 的 ws/httpupgrade/grpc，
-    其余（tcp/h2/http）按 tcp 处理，避免出现“有 network 没 opts”的半截配置。"""
+    """Fill in the transport fields of a node. ws, httpupgrade and grpc are the transports whose
+    options config_gen emits; tcp sets nothing, and any other transport is refused, so that no
+    node carries a network without its options."""
     network = (network or "tcp").lower()
     if network in ("ws", "httpupgrade"):
         node["network"] = network
@@ -164,9 +168,11 @@ def _net_fields(node: dict, network: str, *,
         node["network"] = "grpc"
         node["grpc_service_name"] = grpc_sn
     elif network not in ("", "tcp"):
-        # h2/http/quic/xhttp/kcp/mkcp… 需专门 *-opts，本项目不下发，静默按 tcp 连必然失败 ——
-        # 明确报错让用户知道（订阅里作为单条错误跳过），好过生成连不通的半截/坏节点
-        raise ParseError(f"暂不支持 {network} 传输（仅支持 tcp/ws/grpc/httpupgrade）")
+        # h2, http, quic, xhttp, kcp, mkcp and the like need *-opts of their own, which this
+        # project does not emit, and connecting as plain TCP instead is certain to fail. The link
+        # is refused so that the user learns of it; in a subscription only this entry is skipped.
+        raise ParseError(f"The {network} transport is not supported, "
+                         "only tcp/ws/grpc/httpupgrade are")
 
 
 def _reject_tcp_header(network: str, header) -> None:
@@ -186,7 +192,7 @@ def _parse_hysteria2(link: str) -> dict:
 
     password = unquote(userinfo) if userinfo else _raw_query(sr.query, "auth", "password")
     if not password:
-        raise ParseError("缺少密码")
+        raise ParseError("The password is missing")
 
     obfs = _first(qs, "obfs").strip().lower()
     pin_raw = _first(qs, "pinSHA256", "pinsha256").strip()
@@ -199,7 +205,8 @@ def _parse_hysteria2(link: str) -> dict:
         "skip_cert_verify": _truthy(_first(qs, "insecure", "allowInsecure", default="0")),
         "alpn": _alpn(_first(qs, "alpn")) or ["h3"],
         "obfs": obfs,
-        # 与主密码同样走 _raw_query（unquote 而非 unquote_plus），避免混淆密码里的 '+' 被吃成空格
+        # Read through _raw_query, like the password: unquote_plus would turn a '+' in the
+        # obfuscation password into a space.
         "obfs_password": _raw_query(sr.query, "obfs-password", "obfs_password", "obfsParam"),
         "up": _first(qs, "up", "upmbps").strip(),
         "down": _first(qs, "down", "downmbps").strip(),
@@ -217,7 +224,7 @@ def _parse_vless(link: str) -> dict:
     userinfo, hostport = _userinfo_hostport(sr.netloc)
     uuid = unquote(userinfo)
     if not uuid:
-        raise ParseError("VLESS 缺少 UUID")
+        raise ParseError("The VLESS link has no UUID")
     host, port = _split_hostport(hostport)
     qs = parse_qs(sr.query, keep_blank_values=True)
 
@@ -225,7 +232,7 @@ def _parse_vless(link: str) -> dict:
     network = _first(qs, "type", default="tcp").lower() or "tcp"
     _reject_tcp_header(network, _first(qs, "headerType"))
     pbk = _first(qs, "pbk")
-    is_reality = security == "reality" or bool(pbk)   # 有公钥即按 reality 处理
+    is_reality = security == "reality" or bool(pbk)   # a public key alone means REALITY
 
     node = _base_node(unquote(sr.fragment), "vless", host, port)
     node.update({
@@ -251,13 +258,13 @@ def _parse_vmess(link: str) -> dict:
     try:
         j = json.loads(_b64decode(raw))
     except (json.JSONDecodeError, ValueError):
-        raise ParseError("VMess 链接不是合法的 base64(JSON)")
-    if not isinstance(j, dict):   # 合法 JSON 但非对象（数组/数字/字符串）：兑现 ParseError 契约而非 AttributeError
-        raise ParseError("VMess 链接不是合法的 base64(JSON)")
+        raise ParseError("The VMess link is not base64 of a JSON object")
+    if not isinstance(j, dict):   # JSON but not an object: j.get() below would raise AttributeError
+        raise ParseError("The VMess link is not base64 of a JSON object")
     host = j.get("add", "")
     port = _int(j.get("port"), 443)
     if not host:
-        raise ParseError("VMess 缺少服务器地址")
+        raise ParseError("The VMess link has no server address")
     network = str(j.get("net", "tcp")).lower()
     _reject_tcp_header(network, j.get("type"))
     alpn_raw = j.get("alpn")
@@ -275,7 +282,7 @@ def _parse_vmess(link: str) -> dict:
         "skip_cert_verify": _truthy(str(j.get("skip-cert-verify", j.get("verify_cert", "0")))),
     })
     if not node["uuid"]:
-        raise ParseError("VMess 缺少 UUID")
+        raise ParseError("The VMess link has no UUID")
     _net_fields(node, network, ws_path=j.get("path", ""),
                 ws_host=j.get("host", ""), grpc_sn=j.get("path", ""))
     return node
@@ -287,7 +294,7 @@ def _parse_trojan(link: str) -> dict:
     userinfo, hostport = _userinfo_hostport(sr.netloc)
     password = unquote(userinfo) if userinfo else _raw_query(sr.query, "password")
     if not password:
-        raise ParseError("Trojan 缺少密码")
+        raise ParseError("The Trojan link has no password")
     host, port = _split_hostport(hostport)
     qs = parse_qs(sr.query, keep_blank_values=True)
     network = _first(qs, "type", default="tcp").lower()
@@ -307,11 +314,13 @@ def _parse_trojan(link: str) -> dict:
 
 # ---------------------------------------------------------------- shadowsocks
 def _ss_userinfo(userinfo: str) -> tuple[str, str]:
-    """拆 SIP002 的 method:password。userinfo 可能是 base64，也可能是明文
-    （2022-blake3 系列常用「明文 method + base64 密码」，整体含 ':'/'-' 非严格 base64）。
+    """Split the method:password of a SIP002 link. The userinfo is base64 or plain text (the
+    2022-blake3 ciphers usually come as a plain method and a base64 password, which contains
+    ':' and '-' and is not strict base64 as a whole).
 
-    用**严格** base64（validate=True）解码：含 ':' 的明文必然解码失败，从而正确回退到明文，
-    避免宽松解码（errors='ignore'）把明文 method:pass 解成恰好含 ':' 的乱码、悄悄取到错误凭据。"""
+    Decoding is strict (validate=True), so plain text with ':' always fails to decode and is
+    then read as plain text. A lenient decoder (errors='ignore') could make garbage that happens
+    to contain ':' out of a plain method:pass, and wrong credentials would be used silently."""
     s = userinfo.strip()
     for variant in (s, s.replace("-", "+").replace("_", "/")):
         try:
@@ -321,10 +330,10 @@ def _ss_userinfo(userinfo: str) -> tuple[str, str]:
         if ":" in dec:
             m, p = dec.split(":", 1)
             return m, p
-    if ":" in userinfo:                   # 明文 method:password
+    if ":" in userinfo:                   # plain method:password
         m, p = unquote(userinfo).split(":", 1)
         return m, p
-    raise ParseError("SS 用户信息无法解析")
+    raise ParseError("Cannot parse the user info of the Shadowsocks link")
 
 
 def _parse_ss(link: str) -> dict:
@@ -337,14 +346,14 @@ def _parse_ss(link: str) -> dict:
     if "?" in body:
         body, query = body.split("?", 1)
 
-    if "@" in body:                       # SIP002：base64(method:pass)@host:port
+    if "@" in body:                       # SIP002: base64(method:pass)@host:port
         userinfo, hostport = body.rsplit("@", 1)
         method, password = _ss_userinfo(userinfo)
         host, port = _split_hostport(hostport)
-    else:                                 # 旧式：base64(method:pass@host:port)
+    else:                                 # base64 as a whole: base64(method:pass@host:port)
         dec = _b64decode(body)
         if "@" not in dec or ":" not in dec:
-            raise ParseError("SS 链接格式无法识别")
+            raise ParseError("The format of the Shadowsocks link is not recognised")
         cred, hostport = dec.rsplit("@", 1)
         method, password = cred.split(":", 1)
         host, port = _split_hostport(hostport)
@@ -391,7 +400,7 @@ def _parse_tuic(link: str) -> dict:
         uuid, password = userinfo, ""
     uuid, password = unquote(uuid), unquote(password)
     if not uuid:
-        raise ParseError("TUIC 缺少 UUID")
+        raise ParseError("The TUIC link has no UUID")
     host, port = _split_hostport(hostport)
     qs = parse_qs(sr.query, keep_blank_values=True)
 
@@ -401,16 +410,18 @@ def _parse_tuic(link: str) -> dict:
         "password": password,
         "sni": _first(qs, "sni", "peer") or host,
         "alpn": _alpn(_first(qs, "alpn")) or ["h3"],
-        # 只在链接里写明时才存，让 config_gen 兜底默认（bbr/native），导出不再凭空注入默认值
+        # Empty unless the link states them: config_gen supplies the defaults (bbr, native), and
+        # node_to_link writes only what was stated.
         "congestion": _first(qs, "congestion_control", "congestion"),
         "udp_relay_mode": _first(qs, "udp_relay_mode"),
-        # 导出端用 allowInsecure，故解析端也认它（_first 大小写不敏感），保证 skip-cert-verify 往返不丢
+        # node_to_link writes allowInsecure, so it is accepted here as well (_first ignores case)
+        # and skip-cert-verify survives an export and re-import.
         "skip_cert_verify": _truthy(_first(qs, "allow_insecure", "allowInsecure", "insecure", default="0")),
     })
     return node
 
 
-# ---------------------------------------------------------------- 分发
+# ---------------------------------------------------------------- dispatch
 _PARSERS = {
     "hysteria2": _parse_hysteria2, "hy2": _parse_hysteria2,
     "vless": _parse_vless, "vmess": _parse_vmess,
@@ -419,19 +430,20 @@ _PARSERS = {
 
 
 def parse_link(link: str) -> dict:
-    """解析单条分享链接，自动识别协议。失败抛 ParseError。"""
+    """Parse one share link; its scheme selects the protocol. Raises ParseError on failure."""
     link = link.strip()
     if not link:
-        raise ParseError("空链接")
+        raise ParseError("The link is empty")
     scheme = link.split("://", 1)[0].lower() if "://" in link else ""
     fn = _PARSERS.get(scheme)
     if not fn:
-        raise ParseError("不支持的链接类型（支持 hysteria2/hy2/vless/vmess/trojan/ss/tuic）")
+        raise ParseError("The link type is not supported, "
+                         "only hysteria2/hy2/vless/vmess/trojan/ss/tuic are")
     return fn(link)
 
 
 def _maybe_base64_decode(text: str) -> str | None:
-    """若 text 整体像 base64 订阅，解码后返回明文，否则 None。"""
+    """If the text as a whole looks like a base64 subscription, return it decoded; else None."""
     compact = re.sub(r"\s+", "", text)
     if not compact or "://" in text:
         return None
@@ -443,24 +455,26 @@ def _maybe_base64_decode(text: str) -> str | None:
             decoded = base64.b64decode(padded).decode("utf-8", "ignore")
         except (binascii.Error, ValueError):
             continue
-        if "://" in decoded or "proxies:" in decoded:   # base64 的链接列表或 Clash YAML
+        if "://" in decoded or "proxies:" in decoded:   # base64 of a list of links or of Clash YAML
             return decoded
     return None
 
 
 def parse_many(text: str) -> tuple[list[dict], list[str]]:
-    """解析一段文本（可能多行、可能是 base64 订阅）。
+    """Parse a text that may hold several lines or be a base64 subscription.
 
-    返回 (节点列表, 错误信息列表)。能解析出的尽量解析，逐条报错不中断。
+    Returns (nodes, error messages). Whatever can be parsed is parsed: a line that cannot adds
+    an error message and the remaining lines are still read.
     """
     if not text or not text.strip():
-        return [], ["输入为空"]
+        return [], ["The input is empty"]
 
     decoded = _maybe_base64_decode(text)
     if decoded is not None:
         text = decoded
 
-    # 没有任何 scheme 链接、但像 Clash/mihomo YAML 订阅 -> 走 YAML 解析
+    # No line is a link with a known scheme and the text looks like a Clash/mihomo YAML
+    # subscription: it is read as YAML.
     has_link = any("://" in ln and ln.strip().split("://", 1)[0].lower() in _PARSERS
                    for ln in text.splitlines())
     if not has_link and "proxies:" in text:
@@ -473,21 +487,21 @@ def parse_many(text: str) -> tuple[list[dict], list[str]]:
         if not line or line.startswith("#") or line.startswith("//"):
             continue
         if "://" not in line or line.split("://", 1)[0].lower() not in _PARSERS:
-            errors.append(f"已跳过（不支持的链接）：{line[:40]}")
+            errors.append(f"Skipped, not a supported link: {line[:40]}")
             continue
         try:
             nodes.append(parse_link(line))
         except ParseError as e:
-            errors.append(f"解析失败：{e} —— {line[:40]}")
-        except Exception as e:  # 脏数据兜底：单条异常不拖垮整次解析
-            errors.append(f"解析异常：{e} —— {line[:40]}")
+            errors.append(f"Parse failed: {e} (link: {line[:40]})")
+        except Exception as e:  # malformed input: one bad line must not abort the whole parse
+            errors.append(f"Unexpected error while parsing: {e} (link: {line[:40]})")
     if not nodes and not errors:
-        errors.append("未发现可用的节点链接")
+        errors.append("No share link found")
     return nodes, errors
 
 
 # ---------------------------------------------------------------- Clash YAML
-# mihomo 代理字段 -> 内部节点字段（其余按传输/特殊逻辑单独处理）
+# mihomo proxy field -> node field; fields that need more than a rename are handled in proxy_to_node
 _MIHOMO_FIELD_MAP = {
     "password": "password", "uuid": "uuid", "cipher": "cipher",
     "alterId": "alter_id", "flow": "flow", "client-fingerprint": "client_fingerprint",
@@ -499,16 +513,17 @@ _SUPPORTED_TYPES = {"hysteria2", "vless", "vmess", "trojan", "ss", "tuic"}
 
 
 def proxy_to_node(p: dict) -> dict:
-    """把一条 mihomo proxies 条目转成内部节点字典。不支持的类型抛 ParseError。"""
+    """Turn one entry of mihomo's proxies list into a node dictionary. Raises ParseError for an
+    entry that is not supported or is incomplete."""
     t = str(p.get("type", "")).lower()
     t = {"hy2": "hysteria2", "shadowsocks": "ss"}.get(t, t)
     if t not in _SUPPORTED_TYPES:
-        raise ParseError(f"暂不支持的协议类型：{t or '空'}")
+        raise ParseError(f"The proxy type {t or '(none)'} is not supported")
     server = str(p.get("server", "")).strip()
     if server.startswith("[") and server.endswith("]"):
-        server = server[1:-1]            # 规整 [2001:db8::1] -> 2001:db8::1，避免 node_to_link 二次套括号
+        server = server[1:-1]            # [::1] -> ::1; node_to_link adds the brackets itself
     if not server:
-        raise ParseError("缺少服务器地址")
+        raise ParseError("The server address is missing")
     node = _base_node(str(p.get("name") or server), t, server, _int(p.get("port"), 443))
 
     for src, dst in _MIHOMO_FIELD_MAP.items():
@@ -535,10 +550,12 @@ def proxy_to_node(p: dict) -> dict:
         node["reality_sid"] = ro.get("short-id", "")
         node["tls"] = True
     net = str(p.get("network", "")).lower()
-    # 与分享链接解析（_net_fields）对称：ws/grpc/httpupgrade 之外的传输需专门 opts，本项目不下发，
-    # 静默按 tcp 连必然失败，故在 YAML 导入时也明确报错（含 h2/http/quic/xhttp/kcp/mkcp…）、跳过该节点。
+    # As for share links (_net_fields): a transport other than ws, grpc and httpupgrade needs
+    # opts that this project does not emit, and connecting as plain TCP is certain to fail. Such
+    # a proxy (h2, http, quic, xhttp, kcp, mkcp, ...) is refused and the import skips it.
     if net not in ("", "tcp", "ws", "grpc", "httpupgrade"):
-        raise ParseError(f"暂不支持 {net} 传输（仅支持 tcp/ws/grpc/httpupgrade）")
+        raise ParseError(f"The {net} transport is not supported, "
+                         "only tcp/ws/grpc/httpupgrade are")
     if net in ("ws", "grpc", "httpupgrade"):
         node["network"] = net
         ws = p.get("ws-opts")
@@ -554,26 +571,28 @@ def proxy_to_node(p: dict) -> dict:
     if isinstance(po, dict):
         node["plugin_opts"] = dict(po)
     if t in ("vless", "vmess", "tuic") and not node.get("uuid"):
-        raise ParseError(f"{t} 缺少 UUID")
-    # 'fingerprint'（证书 hex SHA-256）只有 hysteria2 builder 会下发；其它协议 config_gen
-    # 不消费它（用 client-fingerprint），留着会误导用户以为生效，故仅 hysteria2 保留。
+        raise ParseError(f"The {t} proxy has no UUID")
+    # config_gen emits 'fingerprint' (the SHA-256 of the certificate, in hex) for hysteria2 only;
+    # the other protocols use client-fingerprint. Kept on their nodes, the field would suggest
+    # an effect it does not have, so only hysteria2 nodes carry it.
     if t != "hysteria2":
         node.pop("fingerprint", None)
-    # YAML 里未加引号的纯数字 password/uuid/short-id 会被解析成 int，统一转回字符串，
-    # 避免前导零丢失式的语义损坏与下游 quote()/拼接的 TypeError。
+    # An unquoted password, uuid or short-id that looks like a number is read from YAML as one.
+    # str() gives back the text as written (yaml_lite._Int); quote() and concatenation need text.
     for f in ("password", "uuid", "obfs_password", "reality_sid", "sni", "cipher"):
         if f in node and not isinstance(node[f], str):
             node[f] = str(node[f])
-    # 数值字段统一规整为 int：YAML 里 alterId 可能是字符串/脏值，下游 config_gen 会 int()，
-    # 在此先归一，避免类型不一致与脏值（与 port 经 _int 归一保持一致）。
+    # alterId may be a string or garbage in the YAML. It is made an int here with _int, like the
+    # port, so that the node carries a clean number.
     if "alter_id" in node:
         node["alter_id"] = _int(node["alter_id"], 0)
     return node
 
 
-# 节点字典的通用类型规整：供 store 的「表单新增 / 编辑 PUT」复用，使四个生产路径
-# （分享链接 / Clash YAML 导入 / 表单新增 / 编辑）的字段类型一致，杜绝下游 .strip()/quote()/
-# 拼接/序列化时的 TypeError（如把 name=2024、alpn="h3,h2"、uuid=纯数字 直接存进 state.json）。
+# Type normalisation for node dictionaries, which the store applies to every node it takes in or
+# loads. Nodes come from share links, Clash YAML, the panel's form and edits; one type per field
+# prevents a TypeError in .strip(), quote(), concatenation or serialisation further on (a form
+# can send name=2024, alpn="h3,h2" or a uuid made of digits).
 _STR_FIELDS = ("name", "server", "password", "uuid", "obfs_password", "reality_sid",
                "reality_pbk", "sni", "cipher", "flow", "client_fingerprint", "obfs",
                "ws_path", "ws_host", "grpc_service_name", "fingerprint", "pin_sha256",
@@ -582,7 +601,8 @@ _STR_FIELDS = ("name", "server", "password", "uuid", "obfs_password", "reality_s
 
 
 def normalize_node(node: dict) -> dict:
-    """把任意来源的节点字典规整为下游契约要求的类型（不改原对象）。"""
+    """Bring a node dictionary from any source to the field types the rest of the code expects.
+    The argument is left unchanged; the result is a copy."""
     node = dict(node)
     for f in _STR_FIELDS:
         if f in node and node[f] is not None and not isinstance(node[f], str):
@@ -599,8 +619,8 @@ def normalize_node(node: dict) -> dict:
         node["alpn"] = _alpn(a)
     elif a is not None and not isinstance(a, list):
         node["alpn"] = []
-    # 布尔字段规整：表单/JSON 可能传成 "false"/0 等非布尔，统一成 bool，
-    # 避免 config_gen 里 bool("false") 恒真、disable_proxy_udp/udp 判断失真
+    # A form or JSON may deliver these as "false" or 0. They are made real booleans:
+    # bool("false") is True, and config_gen would then get the UDP decision wrong.
     for bf in ("udp", "fast_open"):
         if bf in node and not isinstance(node[bf], bool):
             node[bf] = _truthy(node[bf])
@@ -608,14 +628,14 @@ def normalize_node(node: dict) -> dict:
 
 
 def parse_clash_yaml(text: str) -> tuple[list[dict], list[str]]:
-    """解析 Clash/mihomo YAML 订阅的 proxies 段。返回 (节点列表, 错误列表)。"""
+    """Parse the proxies of a Clash/mihomo YAML subscription. Returns (nodes, error messages)."""
     from . import yaml_lite
     try:
         doc = yaml_lite.load(text)
     except yaml_lite.YamlError as e:
-        return [], [f"YAML 解析失败：{e}"]
+        return [], [f"The YAML could not be parsed: {e}"]
     if not isinstance(doc, dict) or not isinstance(doc.get("proxies"), list):
-        return [], ["未找到 proxies 段（不是 Clash 订阅？）"]
+        return [], ["No proxies list found (not a Clash subscription?)"]
     nodes, errors = [], []
     for p in doc["proxies"]:
         if not isinstance(p, dict):
@@ -623,27 +643,29 @@ def parse_clash_yaml(text: str) -> tuple[list[dict], list[str]]:
         try:
             nodes.append(proxy_to_node(p))
         except ParseError as e:
-            errors.append(f"跳过：{e} —— {p.get('name', '?')}")
+            errors.append(f"Skipped: {e} (proxy: {p.get('name', '?')})")
         except Exception as e:
-            errors.append(f"跳过（异常 {e}）：{p.get('name', '?')}")
+            errors.append(f"Skipped after an unexpected error: {e} (proxy: {p.get('name', '?')})")
     if not nodes and not errors:
-        errors.append("proxies 段为空")
+        errors.append("No proxy found in the proxies list")
     return nodes, errors
 
 
-# ---------------------------------------------------------------- 反向导出
+# ---------------------------------------------------------------- export
 def node_to_link(node: dict) -> str:
-    """把节点字典反向拼成分享链接（用于导出/复制）。"""
+    """Build the share link of a node dictionary (for export and copying)."""
     from urllib.parse import quote, urlencode
 
     t = node.get("type", "hysteria2")
-    # http/socks5 是链式出口，无标准分享链接格式：导出时跳过（/api/export 已 try/except 容错），
-    # 提示用户这类节点只能用面板表单录入/编辑——避免拼出伪链接误导。
+    # http and socks5 nodes are chained exits and have no standard share link format. Raising
+    # leaves them out of an export (/api/export skips a node whose link cannot be built) instead
+    # of producing a made-up link; such nodes are entered and edited with the panel's form.
     if t in ("http", "socks5"):
-        raise ParseError(f"{t} 类型无分享链接格式，请在面板用表单录入")
+        raise ParseError(f"Nodes of type {t} have no share link format; "
+                         "enter them with the form in the panel")
     host = str(node.get("server", ""))
     if not host:
-        raise ParseError("缺少服务器地址")
+        raise ParseError("The server address is missing")
     hostb = f"[{host}]" if ":" in host else host
     port = node.get("port", 443)
     name = node.get("name", "")
@@ -651,7 +673,7 @@ def node_to_link(node: dict) -> str:
 
     if t == "vmess":
         net = node.get("network", "tcp")
-        # 按传输类型只携带对应字段，避免 grpc/ws 串字段
+        # Only the fields of the node's transport are written, so ws and grpc values do not mix.
         ws_host = node.get("ws_host", "") if net in ("ws", "httpupgrade") else ""
         path = (node.get("ws_path", "") if net in ("ws", "httpupgrade")
                 else node.get("grpc_service_name", "") if net == "grpc" else "")
@@ -662,9 +684,9 @@ def node_to_link(node: dict) -> str:
             "type": "none", "host": ws_host, "path": path,
             "tls": "tls" if node.get("tls") else "", "sni": node.get("sni", ""),
         }
-        if node.get("alpn"):                       # round-trip 不丢 alpn
+        if node.get("alpn"):                       # alpn survives an export and re-import
             j["alpn"] = ",".join(str(a) for a in node["alpn"])
-        if node.get("skip_cert_verify"):           # round-trip 不丢“跳过证书校验”
+        if node.get("skip_cert_verify"):           # and so does skipping certificate verification
             j["skip-cert-verify"] = True
         return "vmess://" + base64.b64encode(
             json.dumps(j, ensure_ascii=False).encode()).decode()
@@ -677,7 +699,8 @@ def node_to_link(node: dict) -> str:
             params["encryption"] = "none"
             params["security"] = "reality" if node.get("reality_pbk") else ("tls" if node.get("tls") else "none")
             params["type"] = net
-            if node.get("flow") and net in ("tcp", ""):   # flow 仅 TCP/REALITY 有效，导出时同样别带到 ws/grpc
+            # flow is valid over plain TCP only (REALITY included), so ws and grpc links omit it.
+            if node.get("flow") and net in ("tcp", ""):
                 params["flow"] = node["flow"]
             if node.get("reality_pbk"):
                 params["pbk"] = node["reality_pbk"]
@@ -702,7 +725,7 @@ def node_to_link(node: dict) -> str:
             params["fp"] = node["client_fingerprint"]
         if node.get("skip_cert_verify"):
             params["allowInsecure"] = "1"
-        if net in ("ws", "httpupgrade"):       # httpupgrade 复用 ws 的 path/host，导出别丢
+        if net in ("ws", "httpupgrade"):       # httpupgrade uses the path and host of ws
             if node.get("ws_path"):
                 params["path"] = node["ws_path"]
             if node.get("ws_host"):
@@ -716,7 +739,7 @@ def node_to_link(node: dict) -> str:
         userinfo = base64.b64encode(
             f"{node.get('cipher','')}:{node.get('password','')}".encode()).decode().rstrip("=")
         q = ""
-        if node.get("plugin"):                       # 还原 SIP002 plugin，避免导出丢插件
+        if node.get("plugin"):                       # written back as the SIP002 plugin parameter
             opts = node.get("plugin_opts") or {}
             if node["plugin"] == "obfs":
                 ps = f"obfs-local;obfs={opts.get('mode', 'http')}"
