@@ -168,8 +168,12 @@ time and remembers the selection afterwards.
 
 Things to know:
 
-- "Local network" means the private, link-local and CGNAT ranges that are always direct. With
-  Cloudflare Tunnel coexistence switched on, the cloudflared edge ranges stay direct as well.
+- "Local network" means the private, link-local and CGNAT ranges that are always direct.
+- With Cloudflare Tunnel coexistence switched on, the tunnel keeps its connection in every state:
+  the cloudflared edge ranges stay direct while the exit node does not answer, and the firewall
+  lets the tunnel's port (7844) on those ranges through while mihomo is not running.
+- In gateway mode the same holds for the devices that use this host as their gateway: what the
+  host would forward for them is blocked too.
 - While traffic is blocked nothing leaves the host, a webhook call included. The webhook is called
   when the outage ends and says how long it lasted.
 - With the firewall part on, the host has no internet access of its own while mihomo is stopped.
@@ -280,6 +284,30 @@ author's permission, and is released under the [MIT License](LICENSE).
 ---
 
 ## 📋 更新日志
+
+### 0.2.0
+
+What this version changes was found by running exitwarden against a real mihomo in the network
+lab, which is new in this version (`tests/netlab`, see the development section).
+
+**Fixed**
+
+- **Gateway mode told devices to go around the host.** While mihomo was not running, the host
+  forwarded a device's packets back out of the interface they came in on, and the kernel answered
+  the device with an ICMP redirect. Devices keep such a redirect for minutes and sent that traffic
+  straight to the router, still after mihomo was back. Gateway mode now switches ICMP redirects
+  off, and the kill switch firewall drops them.
+- **The exit in use after applying.** mihomo restores the selection it last received through its
+  controller. An exit chosen while mihomo was stopped, or while it ran a config without that entry
+  (AUTO with a single node), was therefore not the one in use after the restart. Applying, and the
+  wizard's first start, now set the selector to the exit the state names.
+- **Cloudflare Tunnel coexistence with the kill switch firewall.** The firewall did not know the
+  edge ranges, so the tunnel went down whenever mihomo was not running. With coexistence on, the
+  tunnel's port (7844) on the edge ranges is let through.
+- **What mihomo says.** The reason shown for a refused config, or for a node or rule that was left
+  out, is mihomo's message without the timestamp, level and quoting of its log line.
+- **Wizard.** A mihomo binary placed by hand, the way around a failed download, no longer makes
+  the wizard open the menu for an existing deployment.
 
 ### 0.1.0
 

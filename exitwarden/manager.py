@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+import glob
 import gzip
 import http.client
 import ipaddress
@@ -352,8 +353,32 @@ def write_config(text: str) -> None:
         raise
 
 
+_LOG_MESSAGE_RE = re.compile(r'\bmsg=("(?:[^"\\]|\\.)*"|\S+)')
+
+
+def _mihomo_messages(output: str) -> str:
+    """mihomo's output reduced to what it says, one message per line. A log line carries its
+    message as msg="...", quoted and escaped the way Go's %q does it, behind a timestamp and a
+    level; a line in another shape is kept as it is."""
+    messages = []
+    for line in (output or "").splitlines():
+        m = _LOG_MESSAGE_RE.search(line)
+        if not m:
+            messages.append(line)
+            continue
+        value = m.group(1)
+        if value.startswith('"'):
+            try:
+                value = json.loads(value)
+            except ValueError:               # an escape that JSON does not have, such as \x1b
+                value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        messages.append(value)
+    return "\n".join(messages)
+
+
 def test_config(text: str | None = None) -> tuple[bool, str]:
-    """用 mihomo -t 校验配置。text 给定时写到临时目录校验，否则校验已落盘的配置。"""
+    """Check a config with `mihomo -t`: the given text, or the config on disk when there is none.
+    Returns (accepted, what mihomo said)."""
     if not os.path.exists(MIHOMO_BIN):
         return False, "mihomo 尚未安装"
     tmp = None
@@ -371,7 +396,7 @@ def test_config(text: str | None = None) -> tuple[bool, str]:
                 f.write(text)
             cmd += ["-f", candidate]
         r = run(cmd, timeout=120)
-        out = (r.stdout + r.stderr).strip()
+        out = _mihomo_messages(r.stdout + r.stderr).strip()
         return (r.returncode == 0 and "test is successful" in out), out
     finally:
         if tmp is not None:
@@ -483,8 +508,16 @@ def set_ip_forward(on: bool, log=print) -> None:
     # 只设 conf.all.rp_filter=2：内核对每个接口取 max(all, iface)，all=2 已让所有接口
     # （含将来 Docker veth / 其它 VPN）走 loose。原先额外写 conf.default 是冗余的，且更易让人
     # 误以为只影响 exitwarden；去掉它。注意 all=2 本身就是系统级放宽，这是透明网关非对称路由所必需。
+    # No ICMP redirects. While mihomo is not running, a packet from a LAN device is forwarded
+    # back out of the interface it arrived on, and the kernel would tell the device to use the
+    # real router itself. Devices keep such a redirect for minutes and send that traffic past
+    # this host, still after mihomo is back. An interface sends redirects if either its own
+    # switch or the one for "all" is on, so every one of them is turned off.
     desired = ("net.ipv4.ip_forward=1\n"
-               "net.ipv4.conf.all.rp_filter=2\n")
+               "net.ipv4.conf.all.rp_filter=2\n"
+               "net.ipv4.conf.all.send_redirects=0\n"
+               "net.ipv4.conf.default.send_redirects=0\n"
+               "net.ipv4.conf.*.send_redirects=0\n")
     try:
         if on:
             cur = ""
@@ -502,6 +535,9 @@ def set_ip_forward(on: bool, log=print) -> None:
     if on:
         run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
         run(["sysctl", "-w", "net.ipv4.conf.all.rp_filter=2"])
+        switches = sorted(glob.glob("/proc/sys/net/ipv4/conf/*/send_redirects"))
+        if switches:
+            run(["sysctl", "-w"] + [path[len("/proc/sys/"):] + "=0" for path in switches])
 
 
 def wait_active(name: str, timeout: float = 6.0, settle: float = 1.5) -> bool:
@@ -578,6 +614,8 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
                 _log.warning("mihomo 重启后未进入 active；配置已落盘")
                 return False, ("配置已写入，但 mihomo 未能启动（常见原因：控制器/代理/DNS 端口被占用，"
                                "如 9090/7890/1053）。最近日志：\n" + journal("mihomo", 12))
+            if store.data["nodes"] and not select_exit(settings):
+                _log.warning("could not confirm the selected exit with the mihomo controller")
         _commit_forward()                    # 内含 mihomo 运行自检，restart=False 时也不会盲目开转发
         # Without a restart the running mihomo still has the previous config, which may lack the
         # mark the firewall rules look for; they are then loaded by a later apply.
@@ -1019,6 +1057,30 @@ def clash_select(group: str, name: str, settings: dict) -> tuple[bool, str]:
         return False, str(e)
 
 
+def select_exit(settings: dict, attempts: int = 12, pause: float = 0.5) -> bool:
+    """Point the PROXY selector of the running mihomo at its first entry, the place the rendered
+    config gives to the exit the state names: the selected node, or AUTO. mihomo keeps the last
+    selection made through its controller and restores it at start, and that is another exit
+    whenever the choice was made while mihomo was stopped or ran a config without that entry.
+    The controller is asked up to `attempts` times, `pause` seconds apart, because it starts
+    answering a moment after the service counts as started. Returns whether the selector is on
+    that entry."""
+    import time
+    for attempt in range(max(1, attempts)):
+        try:
+            group = _clash_request("GET", "/proxies/PROXY", settings, timeout=3)
+            names = group.get("all") or []
+            if not names:
+                return False
+            if group.get("now") == names[0] or clash_select("PROXY", names[0], settings)[0]:
+                return True
+        except Exception:
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(pause)
+    return False
+
+
 DELAY_TEST_URL = "http://www.gstatic.com/generate_204"
 
 
@@ -1067,7 +1129,7 @@ def firewall_wanted(settings: dict) -> bool:
     return bool(settings.get("kill_switch")) and bool(settings.get("kill_switch_firewall", True))
 
 
-def killswitch_ruleset() -> str:
+def killswitch_ruleset(settings: dict | None = None) -> str:
     """nftables rules of the firewall layer. Packets this host sends or forwards to anything but
     local networks are accepted only if they enter the mihomo tunnel device, carry the mark of
     mihomo's own connections (`routing-mark` in the rendered config), answer a connection that
@@ -1075,8 +1137,18 @@ def killswitch_ruleset() -> str:
     directly while mihomo is stopped, restarting or has crashed.
     NTP is let through because a Raspberry Pi has no battery-backed clock: with a clock that is
     far off, the TLS handshake to the node fails, and the clock could never be corrected.
+    With Cloudflare Tunnel coexistence on, the tunnel's port on the edge ranges is let through as
+    well: those ranges are direct for every program while mihomo runs, and a tunnel that is the
+    way into this host should not go down with mihomo.
+    ICMP redirects from this host are dropped: with gateway mode on they would tell a LAN device
+    to send around this host what the rules here have just refused to forward.
     The first two lines make loading the file repeatable."""
-    from .config_gen import GUARD_MARK, TUN_DEVICE
+    from .config_gen import EDGE_PORT, GUARD_MARK, TUN_DEVICE, _EDGE_DIRECT_CIDRS
+    edge = ""
+    if (settings or {}).get("cloudflared_coexist"):
+        ranges = ", ".join(_EDGE_DIRECT_CIDRS)
+        edge = (f"        ip daddr {{ {ranges} }} tcp dport {EDGE_PORT} accept\n"
+                f"        ip daddr {{ {ranges} }} udp dport {EDGE_PORT} accept\n")
     return f"""#!/usr/sbin/nft -f
 # Generated by exitwarden (kill switch). Change it through the exitwarden settings, not by hand.
 table inet {NFT_TABLE}
@@ -1087,7 +1159,7 @@ table inet {NFT_TABLE} {{
         meta mark {GUARD_MARK:#010x} accept
         ct direction reply accept
         udp dport 123 accept
-        reject with icmpx type admin-prohibited
+{edge}        reject with icmpx type admin-prohibited
     }}
     chain egress {{
         oifname "lo" accept
@@ -1097,6 +1169,8 @@ table inet {NFT_TABLE} {{
     }}
     chain output {{
         type filter hook output priority 0; policy accept;
+        icmp type redirect drop
+        icmpv6 type nd-redirect drop
         jump egress
     }}
     chain forward {{
@@ -1119,7 +1193,7 @@ def _write_if_changed(path: str, content: str) -> bool:
     return True
 
 
-def load_firewall(log=print) -> bool:
+def load_firewall(settings: dict | None = None, log=print) -> bool:
     """Load the firewall table now and have it loaded at every boot before the network is up."""
     nft = shutil.which("nft")
     if not nft:
@@ -1128,7 +1202,7 @@ def load_firewall(log=print) -> bool:
         return False
     rules = killswitch_rules_file()
     os.makedirs(os.path.dirname(rules), mode=0o700, exist_ok=True)
-    _write_if_changed(rules, killswitch_ruleset())
+    _write_if_changed(rules, killswitch_ruleset(settings))
     r = run([nft, "-f", rules])
     if r.returncode != 0:
         log(f"kill switch: loading the firewall rules failed: {(r.stderr or r.stdout).strip()}")
@@ -1212,7 +1286,7 @@ WantedBy=multi-user.target
     if not firewall_wanted(settings):
         remove_firewall(log)
     elif load_firewall_now:
-        load_firewall(log)
+        load_firewall(settings, log)
     else:
         log("kill switch: the firewall rules are loaded by the next apply after mihomo has been "
             "restarted with this config")

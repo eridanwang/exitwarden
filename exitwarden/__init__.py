@@ -12,4 +12,4 @@ Modules:
     yaml_lite   reader for the YAML that Clash subscriptions are written in
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -246,11 +246,10 @@ def _run_wizard():
         sys.exit(1)
 
     store, imported = _offer_pihy2_import(Store())
-    # 已部署（装了二进制/服务或已有节点）时先给管理菜单：继续向导 / 自检 / 状态 / 恢复默认 / 卸载。
-    # 这样重新执行脚本不再被迫从头走一遍向导，卸载与恢复默认也都能在此一处完成（FEAT-2/3/4）。
-    installed = (os.path.exists(manager.MIHOMO_BIN)
-                 or os.path.exists(manager.MIHOMO_SERVICE)
-                 or bool(store.data["nodes"]))
+    # A deployment that exists (its mihomo service, or nodes in the state) gets the management
+    # menu first: go on with the wizard, self-test, status, restore defaults, uninstall. A mihomo
+    # binary alone is not one: placing it by hand is the documented way around a failed download.
+    installed = os.path.exists(manager.MIHOMO_SERVICE) or bool(store.data["nodes"])
     # A state that was imported a moment ago is not a deployment to manage: go on to the steps.
     if installed and not imported and not _manage_existing(store):
         return
@@ -417,6 +416,7 @@ def _run_wizard():
         hours=store.data.get("sub_interval_hours", 12), log=lambda m: _p("  " + m))
     manager.enable_start("mihomo", log=lambda m: _p("  " + m))
     manager.enable_start("exitwarden-web", log=lambda m: _p("  " + m))
+    manager.select_exit(store.data["settings"])     # a selection mihomo kept from an earlier deployment does not count
     # mihomo 此时已启动：网关模式下再 apply 一次，让 IP 转发等系统副作用真正生效——首次 apply 在
     # mihomo 启动之前，按安全策略（BUG-9）当时不会开启转发，需在确认运行后补提交。
     if store.data["settings"].get("gateway_mode"):

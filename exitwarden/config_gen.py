@@ -68,6 +68,7 @@ _SAFE_DIRECT_CIDRS = [
 # 7844 的 TLS 握手极不稳定（EOF/超时），隧道反复断连。下方 cfg["hosts"] 让它拿到真实
 # 边缘 IP，此处的网段规则再让真实 IP 流量直连，两者配套使 cloudflared 与 TUN 共存。
 _EDGE_DIRECT_CIDRS = ["198.41.192.0/24", "198.41.200.0/24"]
+EDGE_PORT = 7844                 # cloudflared connects to the edge on this port, over TCP and UDP
 
 # argotunnel 边缘发现域名 -> 真实边缘 IP（anycast，长期稳定；两 region 互为冗余）。
 _EDGE_HOSTS = {

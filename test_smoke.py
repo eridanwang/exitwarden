@@ -77,6 +77,15 @@ def _no_controller(*args, **kwargs):
 
 
 _host._clash_request = _no_controller    # a test that needs the controller API installs a fake one
+_select_exit = _host.select_exit
+
+
+def _select_exit_once(settings, attempts=1, pause=0):
+    """select_exit without its waiting for a controller, which the test run does not have."""
+    return _select_exit(settings, attempts, pause)
+
+
+_host.select_exit = _select_exit_once
 
 try:
     import yaml as PYYAML
@@ -1233,6 +1242,43 @@ check("firewall: local networks accepted before that",
       "192.168.0.0/16" in _nft.split("chain egress {")[1].split("jump wan")[0] and "fe80::/10" in _nft)
 check("firewall: sent and forwarded packets both pass the rules",
       _nft.count("jump egress") == 2 and "hook output priority 0" in _nft and "hook forward priority 0" in _nft)
+check("firewall: redirects from this host are dropped before anything is accepted",
+      [ln.strip() for ln in _nft.split("chain output {")[1].split("}")[0].strip().splitlines()]
+      == ["type filter hook output priority 0; policy accept;", "icmp type redirect drop",
+          "icmpv6 type nd-redirect drop", "jump egress"], _nft)
+_calls_before = len(_HOST_CALLS)
+_host.set_ip_forward(True, log=lambda m: None)
+with open(_host.SYSCTL_FILE) as _f:
+    _kept = _f.read().split()
+_sysctl = [c for c in _HOST_CALLS[_calls_before:] if c[0] == "sysctl"]
+check("gateway mode keeps forwarding, loose reverse-path filtering and no redirects across a reboot",
+      _kept == ["net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=2", "net.ipv4.conf.all.send_redirects=0",
+                "net.ipv4.conf.default.send_redirects=0", "net.ipv4.conf.*.send_redirects=0"], str(_kept))
+check("gateway mode turns redirects off for all, default and every interface",
+      any({"net/ipv4/conf/all/send_redirects=0", "net/ipv4/conf/default/send_redirects=0",
+           "net/ipv4/conf/lo/send_redirects=0"} <= set(c) for c in _sysctl), str(_sysctl))
+_host.set_ip_forward(False, log=lambda m: None)
+check("switching gateway mode off removes what it keeps across a reboot", not os.path.exists(_host.SYSCTL_FILE))
+_nft_edge = _host.killswitch_ruleset({"cloudflared_coexist": True})
+check("firewall: with Cloudflare Tunnel coexistence the tunnel port on the edge ranges is accepted",
+      all(f"ip daddr {{ 198.41.192.0/24, 198.41.200.0/24 }} {proto} dport 7844 accept" in _nft_edge
+          for proto in ("tcp", "udp"))
+      and _nft_edge.index("dport 7844") < _nft_edge.index("reject with"), _nft_edge)
+check("firewall: without coexistence no edge range is accepted",
+      "198.41." not in _nft and "198.41." not in _host.killswitch_ruleset({"cloudflared_coexist": False}))
+_rest = "\n".join(ln for ln in _nft_edge.splitlines() if "dport 7844" not in ln) + "\n"
+check("firewall: coexistence changes nothing else in the rules", _rest == _nft)
+_log_sample = ('time="2026-11-29T23:30:26-09:00" level=error msg="proxy 1: ss s.example.com:8388 cipher: '
+               'nope initialize error: unknown method: nope"\n'
+               'time="2026-11-29T23:30:27-09:00" level=error msg="can\'t download MMDB: Get '
+               '\\"https://example.com/geoip.metadb\\": dns resolve failed"\n'
+               'time="2026-11-29T23:30:28-09:00" level=info msg=ready\n'
+               'configuration file /tmp/x/config.yaml test failed')
+check("mihomo's log lines are reduced to their messages",
+      _host._mihomo_messages(_log_sample).splitlines() == [
+          "proxy 1: ss s.example.com:8388 cipher: nope initialize error: unknown method: nope",
+          'can\'t download MMDB: Get "https://example.com/geoip.metadb": dns resolve failed',
+          "ready", "configuration file /tmp/x/config.yaml test failed"], _host._mihomo_messages(_log_sample))
 
 
 class _FakeMihomo:
@@ -1364,6 +1410,46 @@ finally:
     for _p in (_host.MIHOMO_BIN, _host.MIHOMO_SERVICE, _host.MIHOMO_CONFIG):
         if os.path.exists(_p):
             os.remove(_p)
+
+# The exit that mihomo uses after a start is the one the state names.
+_requests = []
+
+
+def _selector(now, names=("AUTO", "node-a", "node-b"), fail=0):
+    """A controller whose PROXY group has `now` selected; its first `fail` answers are errors."""
+    state = {"now": now, "left": fail}
+
+    def request(method, path, settings, body=None, timeout=10):
+        _requests.append((method, path, body))
+        if state["left"] > 0:
+            state["left"] -= 1
+            raise OSError("not listening yet")
+        if method == "PUT":
+            state["now"] = body["name"]
+            return {}
+        return {"now": state["now"], "all": list(names)}
+
+    return request, state
+
+
+_saved_request = _host._clash_request
+try:
+    _host._clash_request, _sel = _selector("node-b")
+    del _requests[:]
+    check("a selection mihomo restored is replaced by the first entry of the selector",
+          _host.select_exit({}, pause=0) and _sel["now"] == "AUTO"
+          and ("PUT", "/proxies/PROXY", {"name": "AUTO"}) in _requests, str(_requests))
+    _host._clash_request, _sel = _selector("AUTO")
+    del _requests[:]
+    check("a selector that is on its first entry is left alone",
+          _host.select_exit({}, pause=0) and [m for m, _p, _b in _requests] == ["GET"], str(_requests))
+    _host._clash_request, _sel = _selector("node-b", fail=3)
+    check("the controller is asked again until it answers",
+          _host.select_exit({}, attempts=5, pause=0) and _sel["now"] == "AUTO")
+    _host._clash_request, _sel = _selector("node-b", fail=9)
+    check("a controller that never answers is reported", not _host.select_exit({}, attempts=3, pause=0))
+finally:
+    _host._clash_request = _saved_request
 
 # 25. Taking over the state of a pi-hy2 installation
 section("pi-hy2 import")
