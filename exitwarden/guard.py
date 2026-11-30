@@ -12,7 +12,7 @@ After FAILS_TO_BLOCK failed checks in a row it selects REJECT;
 the first check that succeeds selects PASS again. It talks to mihomo's controller only, so the
 node keeps being probed while traffic is blocked: a probe does not pass through the rules.
 
-Traffic while mihomo itself is not running is the firewall layer's business (see manager).
+Traffic while mihomo itself is not running is the firewall layer's business (see killswitch).
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ from __future__ import annotations
 import time
 import urllib.parse
 
-from . import config_gen, manager
+from . import config_gen, controller
+from . import notify as _notify          # Watchdog takes a parameter named notify
 from .log import get_logger
 from .store import Store
 
@@ -32,7 +33,7 @@ FAILS_TO_BLOCK = 2                   # failed checks in a row before traffic is 
 PROBE_TIMEOUT_MS = 5000
 # A check fails only if none of these can be fetched through the node, so that one test site
 # being unreachable from the node's network is not taken for the node being down.
-PROBE_URLS = (manager.DELAY_TEST_URL, "http://cp.cloudflare.com/generate_204")
+PROBE_URLS = (controller.DELAY_TEST_URL, "http://cp.cloudflare.com/generate_204")
 MIN_INTERVAL = 5                     # seconds; shorter intervals only add probe traffic
 RETRY_SECONDS = 2                    # pause between attempts while the controller does not answer
 
@@ -43,7 +44,7 @@ def interval(settings: dict) -> int:
 
 
 def _proxy(name: str, settings: dict) -> dict:
-    return manager._clash_request("GET", "/proxies/" + urllib.parse.quote(name, safe=""), settings, timeout=5)
+    return controller.request("GET", "/proxies/" + urllib.parse.quote(name, safe=""), settings, timeout=5)
 
 
 def gate(settings: dict):
@@ -71,7 +72,7 @@ def observe(settings: dict) -> dict:
     name = exit_name(settings) if position is not None else None
     healthy = None
     if name:
-        healthy = any(manager.clash_delay(name, settings, timeout=PROBE_TIMEOUT_MS, url=u) is not None
+        healthy = any(controller.delay(name, settings, timeout=PROBE_TIMEOUT_MS, url=u) is not None
                       for u in PROBE_URLS)
     return {"gate": position, "exit": name, "healthy": healthy}
 
@@ -82,7 +83,7 @@ class Watchdog:
     def __init__(self, notify=None, clock=time.time):
         self.fails = 0
         self.blocked_since = None        # when this watchdog closed the gate
-        self.notify = notify or manager.notify
+        self.notify = notify or _notify.notify
         self.clock = clock
 
     def step(self, settings: dict) -> dict:
@@ -100,7 +101,7 @@ class Watchdog:
             want = BLOCKED if self.fails >= FAILS_TO_BLOCK else seen["gate"]
         if want == seen["gate"]:
             return seen
-        ok, info = manager.clash_select(config_gen.KILL_SWITCH_GROUP, want, settings)
+        ok, info = controller.select(config_gen.KILL_SWITCH_GROUP, want, settings)
         if not ok:
             _log.error("could not move the kill switch to %s: %s", want, info)
             return seen

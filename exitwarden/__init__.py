@@ -1,15 +1,30 @@
 """exitwarden: deploys and manages a mihomo (Clash Meta) transparent proxy gateway on a Linux host.
 
 Modules:
-    parser      share links and subscriptions to node dictionaries, and nodes back to links
-    config_gen  nodes, routing rules and settings to mihomo's config.yaml
-    store       the persisted state (nodes, rules, settings) in /etc/exitwarden/state.json
-    manager     the host side: the mihomo binary, systemd units, applying a config, status
-    wizard      interactive command-line wizard for the first deployment
-    webui       management panel: HTTP server, REST API, proxy to mihomo's controller API
-    guard       kill switch watchdog (checks the exit node, opens and closes the gate)
-    log         logging shared by the command line, the panel and the services
-    yaml_lite   reader for the YAML that Clash subscriptions are written in
+    parser        share links and subscriptions to node dictionaries, and nodes back to links
+    config_gen    nodes, routing rules and settings to mihomo's config.yaml
+    store         the persisted state (nodes, rules, settings) in /etc/exitwarden/state.json
+    paths         the fixed locations exitwarden uses on the host
+    host          running commands and controlling services
+    controller    mihomo's controller API
+    net           outbound HTTP that cannot be pointed at the local network
+    notify        alerts: the log, and the webhook when one is set
+    mihomo        the mihomo binary and its config file
+    subscription  fetching subscriptions
+    killswitch    the kill switch outside the mihomo config: firewall table and watchdog unit
+    backup        backup, restore, and taking over a pi-hy2 state
+    deploy        the systemd units and the subscription timer, uninstalling, updating
+    health        what can be observed about a deployment: conflicts, exit IP, self-test
+    apply         rendering, checking and applying a config
+    wizard        interactive command-line wizard for the first deployment
+    webui         management panel: HTTP server, REST API, proxy to mihomo's controller API
+    guard         kill switch watchdog (checks the exit node, opens and closes the gate)
+    log           logging shared by the command line, the panel and the services
+    yaml_lite     reader for the YAML that Clash subscriptions are written in
+
+The modules from paths to apply build on each other in the order listed: at its top, each
+imports only those of them listed before it, and one listed after it inside the function that
+needs it.
 """
 
 __version__ = "0.2.0"

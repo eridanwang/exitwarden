@@ -76,10 +76,10 @@ class Context:
 @scenario
 def binary(ctx):
     """The binary under test is the pinned release and runs in the sandbox."""
-    from exitwarden import manager
+    from exitwarden import mihomo
     result = subprocess.run([ctx.mihomo, "-v"], capture_output=True, text=True, timeout=30)
     ctx.check("mihomo starts", result.returncode == 0, result.stderr)
-    ctx.check("it is the pinned version", manager.PINNED_VERSION in result.stdout, result.stdout)
+    ctx.check("it is the pinned version", mihomo.PINNED_VERSION in result.stdout, result.stdout)
     ctx.note(result.stdout.strip().splitlines()[0] if result.stdout.strip() else "(no output)")
 
 
@@ -132,12 +132,11 @@ def new_store():
 
 
 def library(ctx):
-    """exitwarden as a library with mihomo's paths pointed at the lab: for scenarios that render
-    and check configs without a machine around them."""
-    from exitwarden import manager
-    manager.MIHOMO_BIN = ctx.mihomo
-    manager.MIHOMO_DIR = os.path.join(LAB, "scratch", "mihomo")
-    return manager
+    """Point mihomo's paths at the lab, for the scenarios that use exitwarden as a library to
+    render and check configs without a machine around them."""
+    from exitwarden import paths
+    paths.MIHOMO_BIN = ctx.mihomo
+    paths.MIHOMO_DIR = os.path.join(LAB, "scratch", "mihomo")
 
 
 def _verdict(output: str) -> str:
@@ -150,8 +149,8 @@ def _verdict(output: str) -> str:
 @scenario
 def share_links(ctx):
     """A node from each kind of share link gives a config that mihomo accepts."""
-    from exitwarden import parser
-    manager = library(ctx)
+    from exitwarden import mihomo, parser
+    library(ctx)
     everything = new_store()
     for link in LINKS:
         nodes, errors = parser.parse_many(link)
@@ -160,10 +159,10 @@ def share_links(ctx):
         name = nodes[0]["name"]
         one = new_store()
         one.add_nodes([dict(nodes[0])])
-        ok, out = manager.test_config(one.render_config())
+        ok, out = mihomo.test_config(one.render_config())
         ctx.check(f"accepted: {nodes[0]['type']} / {name}", ok, _verdict(out))
         everything.add_nodes(nodes)
-    ok, out = manager.test_config(everything.render_config())
+    ok, out = mihomo.test_config(everything.render_config())
     ctx.check(f"accepted: all {len(everything.data['nodes'])} nodes in one config", ok, _verdict(out))
 
 
@@ -203,7 +202,8 @@ SETTINGS = [
 @scenario
 def settings_matrix(ctx):
     """Each setting, alone and combined, gives a config that mihomo accepts."""
-    manager = library(ctx)
+    from exitwarden import mihomo
+    library(ctx)
     for label, changes in SETTINGS:
         st = _sample_store()
         unknown = set(changes) - set(st.data["settings"])
@@ -211,7 +211,7 @@ def settings_matrix(ctx):
             ctx.check(f"setting exists: {label}", False, f"no such setting: {sorted(unknown)}")
             continue
         st.data["settings"].update(changes)
-        ok, out = manager.test_config(st.render_config())
+        ok, out = mihomo.test_config(st.render_config())
         ctx.check(f"accepted: {label}", ok, _verdict(out))
     for label, mutate in (
             ("the chained exit as the selected node", lambda s: s.set_active(s.data["nodes"][4]["id"])),
@@ -228,7 +228,7 @@ def settings_matrix(ctx):
     ):
         st = _sample_store()
         mutate(st)
-        ok, out = manager.test_config(st.render_config())
+        ok, out = mihomo.test_config(st.render_config())
         ctx.check(f"accepted: {label}", ok, _verdict(out))
 
 
@@ -242,7 +242,8 @@ def _node(name: str) -> dict:
 @scenario
 def rejected_entries(ctx):
     """A node or rule that mihomo refuses is left out by name, and the rest is kept."""
-    manager = library(ctx)
+    from exitwarden import apply
+    library(ctx)
 
     def clean(reason: str) -> bool:
         return bool(reason) and not reason.endswith('"') and "\\" not in reason and "level=" not in reason
@@ -262,7 +263,7 @@ def rejected_entries(ctx):
     ):
         st = new_store()
         st.add_nodes([_node("hy2"), node, _node("ss chacha")])
-        ok, text, skipped, out = manager.validated_render(st)
+        ok, text, skipped, out = apply.validated_render(st)
         ctx.check(f"left out by name: {label}",
                   ok and [(s["kind"], s["name"]) for s in skipped] == [("node", node["name"])], f"{skipped} {out[-300:]}")
         ctx.check(f"  with mihomo's reason in plain words: {expected}",
@@ -275,7 +276,7 @@ def rejected_entries(ctx):
         st.add_nodes([_node("hy2")])
         st.data["rules"] = [{"value": "first.example", "type": "auto", "policy": "DIRECT"}, rule,
                             {"value": "last.example", "type": "auto", "policy": "PROXY"}]
-        ok, text, skipped, out = manager.validated_render(st)
+        ok, text, skipped, out = apply.validated_render(st)
         ctx.check(f"without geodata and without a network, {label} is left out by name",
                   ok and [(s["kind"], s["name"]) for s in skipped] == [("rule", rule["value"])]
                   and clean(skipped[0]["reason"]), f"{skipped} {out[-300:]}")
@@ -283,7 +284,7 @@ def rejected_entries(ctx):
     st = new_store()
     st.add_nodes([_node("hy2")])
     st.data["settings"]["presets"] = ["ads"]
-    ok, text, skipped, out = manager.validated_render(st)
+    ok, text, skipped, out = apply.validated_render(st)
     ctx.check("a preset that needs geodata is not left out: the config is refused, with the reason",
               not ok and not skipped and "GeoSite" in out and "level=" not in out, out[-400:])
 

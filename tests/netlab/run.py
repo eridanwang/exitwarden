@@ -10,7 +10,7 @@ Run it as an unprivileged user, from anywhere:
 What happens:
 
  1. The pinned mihomo release is downloaded into `.netlab/` at the top of the repository (once)
-    and checked against the SHA-256 in `exitwarden.manager` on every run.
+    and checked against the SHA-256 in `exitwarden.mihomo` on every run.
  2. The script starts itself again inside new user, network, mount, PID, UTS and IPC namespaces.
     In there it is root over interfaces, routes and firewall tables that exist only in the
     sandbox, and an ordinary user towards everything of the host: the kernel refuses changes to
@@ -43,11 +43,11 @@ sys.path[:0] = [HERE, REPO]
 
 def mihomo_archive() -> str:
     """Path of the pinned mihomo release in the cache, fetched on first use, verified every time."""
-    from exitwarden import manager
-    arch = manager.detect_arch()
-    if arch not in manager.PINNED_SHA256:
+    from exitwarden import host, mihomo
+    arch = host.detect_arch()
+    if arch not in mihomo.PINNED_SHA256:
         sys.exit(f"the lab needs a mihomo release with a pinned checksum, and there is none for {arch}")
-    url, _version = manager.fallback_url(arch)
+    url, _version = mihomo.fallback_url(arch)
     path = os.path.join(CACHE, os.path.basename(url))
     if not os.path.exists(path):
         os.makedirs(CACHE, exist_ok=True)
@@ -60,7 +60,7 @@ def mihomo_archive() -> str:
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
-    if digest.hexdigest() != manager.PINNED_SHA256[arch]:
+    if digest.hexdigest() != mihomo.PINNED_SHA256[arch]:
         os.remove(path)
         sys.exit(f"{path} did not match the pinned SHA-256 and was removed; run again to fetch it afresh")
     return path

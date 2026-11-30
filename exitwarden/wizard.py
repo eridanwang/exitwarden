@@ -15,7 +15,8 @@ import secrets
 import sys
 import urllib.parse
 
-from . import manager, parser
+from . import (apply, backup, controller, deploy, health, host, mihomo, net, parser, paths,
+               subscription)
 from .log import setup_logging
 from .store import Store, hash_password, state_lock
 
@@ -57,7 +58,7 @@ def _ask_mirror(default: str = "") -> str:
     "" for direct.
 
     An answer without a scheme gets ``https://`` in front. http is refused, and so is a host
-    that does not resolve or resolves to a private or local address; manager applies the same
+    that does not resolve or resolves to a private or local address; mihomo.install applies the same
     check against requests into the local network once more when the download starts. A refused
     answer is asked for again, but the prompt cannot get stuck: when the refused answer was the
     default itself (a stored mirror whose domain does not resolve, say), the default is dropped,
@@ -77,7 +78,7 @@ def _ask_mirror(default: str = "") -> str:
             default = "" if val == default else default   # a refused default is dropped
             continue
         try:
-            manager._resolve_public(urllib.parse.urlparse(url).hostname or "")
+            net.resolve_public(urllib.parse.urlparse(url).hostname or "")
         except Exception:
             _p(f"{C_WARN}  The mirror host does not resolve, or it points to a private or local "
                f"address. Enter - for direct, or use a mirror on the public internet.{C_END}")
@@ -96,12 +97,12 @@ def _offer_pihy2_import(store):
     """On a host that has a pi-hy2 state file and no exitwarden nodes or subscriptions yet, offer
     to take that state over. Returns (the store to go on with, whether a state was imported)."""
     if (store.data["nodes"] or store.data.get("subscriptions")
-            or not os.path.exists(manager.PIHY2_STATE)):
+            or not os.path.exists(paths.PIHY2_STATE)):
         return store, False
-    _p(f"Found the state of a pi-hy2 installation: {manager.PIHY2_STATE}")
+    _p(f"Found the state of a pi-hy2 installation: {paths.PIHY2_STATE}")
     if not ask_yn("Import its nodes, subscriptions, rules and settings?", True):
         return store, False
-    ok, msg = manager.import_pihy2()
+    ok, msg = backup.import_pihy2()
     _p(f"  {C_OK if ok else C_ERR}{msg}{C_END}")
     if not ok:
         return store, False
@@ -153,8 +154,8 @@ _ST_SYM = {"ok": (C_OK, "ok  "), "warn": (C_WARN, "warn"),
 
 
 def _print_selftest(store):
-    """Run the self-test (manager.self_test, like `exitwarden selftest`) and print it in colour."""
-    res = manager.self_test(store)
+    """Run the self-test (health.self_test, like `exitwarden selftest`) and print it in colour."""
+    res = health.self_test(store)
     _p("")
     for c in res["checks"]:
         col, s = _ST_SYM.get(c["status"], (C_DIM, "?"))
@@ -168,8 +169,8 @@ def _print_selftest(store):
 
 
 def _print_status(store):
-    st = manager.service_status("mihomo")
-    web = manager.service_status("exitwarden-web")
+    st = host.service_status("mihomo")
+    web = host.service_status("exitwarden-web")
     _p(f"\n  mihomo        : {st['active']} / start at boot: {st['enabled']}")
     _p(f"  exitwarden-web: {web['active']} / start at boot: {web['enabled']}")
     current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "none")
@@ -179,7 +180,7 @@ def _print_status(store):
     _p(f"  panel         : http://<address of this host>:{w['port']}  {tail}")
     if st["active"] == "active":
         _p(f"  {C_DIM}Probing the exit IP{C_END}")
-        _p(f"  exit IP       : {C_OK}{manager.current_ip(timeout=5, retries=2)}{C_END}")
+        _p(f"  exit IP       : {C_OK}{health.current_ip(timeout=5, retries=2)}{C_END}")
 
 
 def _do_restore_defaults(store):
@@ -190,9 +191,9 @@ def _do_restore_defaults(store):
         store.restore_default_settings()
         store.save()
     _p(f"  {C_OK}Settings restored to their defaults{C_END}")
-    if os.path.exists(manager.MIHOMO_BIN) and ask_yn(
+    if os.path.exists(paths.MIHOMO_BIN) and ask_yn(
             "Apply the config and restart mihomo, so that the defaults take effect?", True):
-        ok, msg = manager.apply_config(store)
+        ok, msg = apply.apply_config(store)
         _p("  " + msg)
 
 
@@ -209,7 +210,7 @@ def _do_uninstall() -> bool:
     if not ask_yn(prompt, False):
         _p("  The uninstall was cancelled")
         return False
-    manager.uninstall(purge=purge, log=lambda m: _p("  " + m))
+    deploy.uninstall(purge=purge, log=lambda m: _p("  " + m))
     _p(f"  {C_OK}The uninstall is complete{C_END}")
     return True
 
@@ -259,11 +260,11 @@ def run_wizard():
 def _run_wizard():
     title("exitwarden deployment wizard")
 
-    if not manager.is_root():
+    if not host.is_root():
         _p(f"{C_ERR}Run this as root: sudo python3 -m exitwarden install{C_END}")
         sys.exit(1)
 
-    conflict = manager.pihy2_conflict()
+    conflict = backup.pihy2_conflict()
     if conflict:
         _p(f"{C_ERR}{conflict}{C_END}")
         _p("Then run this wizard again: it offers to import the pi-hy2 state.")
@@ -273,7 +274,7 @@ def _run_wizard():
     # A deployment that exists (its mihomo service, or nodes in the state) gets the management
     # menu first: go on with the wizard, self-test, status, restore defaults, uninstall. A mihomo
     # binary alone is not one: placing it by hand is the documented way around a failed download.
-    installed = os.path.exists(manager.MIHOMO_SERVICE) or bool(store.data["nodes"])
+    installed = os.path.exists(paths.MIHOMO_SERVICE) or bool(store.data["nodes"])
     # A state that was imported a moment ago is not a deployment to manage: go on to the steps.
     if installed and not imported and not _manage_existing(store):
         return
@@ -287,7 +288,7 @@ def _run_wizard():
         if url:
             sub = store.add_subscription(ask("Name for this subscription", "My subscription"), url)
             _p(f"  {C_DIM}Fetching the subscription{C_END}")
-            cnt, errs = manager.refresh_subscription(store, sub["id"], log=lambda m: _p("  " + m))
+            cnt, errs = subscription.refresh(store, sub["id"], log=lambda m: _p("  " + m))
             for e in errs[:3]:
                 _p(f"  {C_WARN}{e}{C_END}")
             if cnt:
@@ -403,7 +404,7 @@ def _run_wizard():
     # ---- 5. Deployment ----
     title("Step 5: deployment")
     _p("Preparing the TUN device")
-    if not manager.ensure_tun(log=lambda m: _p("  " + m)):
+    if not mihomo.ensure_tun(log=lambda m: _p("  " + m)):
         _p(f"{C_WARN}  /dev/net/tun was not found, so proxying the whole host through TUN may "
            f"not work{C_END}")
         if not ask_yn("Continue anyway?", False):
@@ -413,14 +414,14 @@ def _run_wizard():
     # A usable binary is already in place (the usual case when deploying again): the mirror is
     # not asked for and nothing is downloaded, so a stored mirror that does not work cannot hold
     # up this step either.
-    if os.path.exists(manager.MIHOMO_BIN) and manager._binary_ok(manager.MIHOMO_BIN):
+    if os.path.exists(paths.MIHOMO_BIN) and mihomo.binary_ok(paths.MIHOMO_BIN):
         _p(f"  {C_OK}A usable mihomo is already installed; the download is skipped{C_END}")
     else:
-        arch = manager.detect_arch()
+        arch = host.detect_arch()
         # A mirror is safe only on the architectures with a built-in SHA-256 (arm64, amd64), and
-        # install_mihomo refuses it on any other. It is therefore offered on those two only: on
+        # mihomo.install refuses it on any other. It is therefore offered on those two only: on
         # a 32-bit Raspberry Pi, an install through a mirror would be certain to fail.
-        mirror_ok = arch in manager.PINNED_SHA256
+        mirror_ok = arch in mihomo.PINNED_SHA256
         mirror = store.data["settings"].get("github_mirror", "")
         if mirror_ok:
             _p(f"{C_DIM}  If GitHub is slow or blocked, a download mirror can be given (a public "
@@ -443,7 +444,7 @@ def _run_wizard():
         # answers of the steps before.
         while True:
             try:
-                manager.install_mihomo(mirror=mirror, log=lambda m: _p("  " + m))
+                mihomo.install(mirror=mirror, log=lambda m: _p("  " + m))
                 break
             except Exception as e:
                 _p(f"{C_ERR}  Installing mihomo failed: {e}{C_END}")
@@ -459,43 +460,43 @@ def _run_wizard():
         store.save()
 
     _p("Generating and validating the config")
-    ok, msg = manager.apply_config(store, restart=False, log=lambda m: _p("  " + m))
+    ok, msg = apply.apply_config(store, restart=False, log=lambda m: _p("  " + m))
     if not ok:
         _p(f"{C_ERR}{msg}{C_END}")
         sys.exit(1)
     _p(f"  {C_OK}The config passed validation{C_END}")
 
     _p("Installing the services and enabling them at boot")
-    manager.install_services_with_timer(
+    deploy.install_services_with_timer(
         hours=store.data.get("sub_interval_hours", 12), log=lambda m: _p("  " + m))
-    manager.enable_start("mihomo", log=lambda m: _p("  " + m))
-    manager.enable_start("exitwarden-web", log=lambda m: _p("  " + m))
-    manager.select_exit(store.data["settings"])     # a selection mihomo kept from an earlier deployment does not count
+    host.enable_start("mihomo", log=lambda m: _p("  " + m))
+    host.enable_start("exitwarden-web", log=lambda m: _p("  " + m))
+    controller.select_exit(store.data["settings"])  # a selection mihomo kept from an earlier deployment does not count
     # mihomo has been started by this point. In gateway mode the config is applied once more:
     # IP forwarding is switched on only while mihomo runs (LAN traffic forwarded to a proxy that
     # is down would go out unproxied or nowhere), and the first apply came before the start.
     if store.data["settings"].get("gateway_mode"):
-        manager.apply_config(store, restart=False, log=lambda m: _p("  " + m))
+        apply.apply_config(store, restart=False, log=lambda m: _p("  " + m))
 
     # ---- 6. Verification ----
     title("Step 6: verification")
     import time
     time.sleep(5)
-    st = manager.service_status("mihomo")
+    st = host.service_status("mihomo")
     ok_run = st["active"] == "active"
     color = C_OK if ok_run else C_ERR
     _p(f"  mihomo service: {color}{st['active']}{C_END} / start at boot: {st['enabled']}")
     if not ok_run:
         _p(f"{C_WARN}  mihomo is not running; see its log with: journalctl -u mihomo -n 30{C_END}")
-        _p(manager.journal("mihomo", 12))
+        _p(host.journal("mihomo", 12))
     else:
         _p(f"  {C_DIM}Probing the exit IP (the connection has only just started, so this can take "
            f"several attempts){C_END}")
-        ip = manager.current_ip(retries=4)
+        ip = health.current_ip(retries=4)
         _p(f"  Exit IP: {C_OK}{ip}{C_END}")
         _p(f"  {C_DIM}If this address is in the region of your node, the whole host goes through "
            f"the proxy{C_END}")
-    web_st = manager.service_status("exitwarden-web")
+    web_st = host.service_status("exitwarden-web")
     if web_st["active"] != "active":
         _p(f"{C_WARN}  The panel service is not running; see its log with: "
            f"journalctl -u exitwarden-web -n 30{C_END}")

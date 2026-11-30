@@ -1,0 +1,108 @@
+"""Backup and restore of the state, and taking over the state of a pi-hy2 installation."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+
+from . import paths
+from .log import get_logger
+
+_log = get_logger("backup")
+
+
+def backup_state(path: str | None = None) -> dict:
+    """The complete state: nodes, subscriptions, rules, settings and panel access. It holds node
+    passwords and the controller secret in plain text, so a backup has to be kept safe."""
+    from .store import Store
+    return Store(path).data if path else Store().data
+
+
+def _replace_state(data, path: str | None, kind: str) -> tuple[dict | None, str]:
+    """Put `data` in place of the state. Returns (the state as it is stored, "") or
+    (None, the reason it was refused); `kind` says what the data was expected to be.
+    restore_state describes what is checked and what stays from the current state."""
+    from .store import Store, state_lock, migrate_state, hash_password, password_is_hashed
+    if isinstance(data, dict) and isinstance(data.get("state"), dict) and "nodes" not in data:
+        data = data["state"]
+    if not isinstance(data, dict):
+        return None, f"Not {kind}: the content is not a JSON object"
+    if not isinstance(data.get("nodes"), list) or not isinstance(data.get("settings"), dict):
+        return None, f"Not {kind}: it has no node list and settings"
+    try:
+        migrated = migrate_state(copy.deepcopy(data))
+    except (ValueError, TypeError, AttributeError) as e:
+        return None, f"The content cannot be used as {kind}: {e}"
+    with state_lock():
+        store = Store(path) if path else Store()
+        if store.data["webui"].get("password"):
+            migrated["webui"] = dict(store.data["webui"])
+        password = migrated["webui"].get("password")
+        if password and not password_is_hashed(password):
+            migrated["webui"]["password"] = hash_password(password)
+        secret = store.data["settings"].get("secret")
+        if secret:
+            migrated["settings"]["secret"] = secret
+        if os.path.exists(store.path):
+            shutil.copy2(store.path, store.path + ".pre-restore")
+        store.data = migrated
+        store.save()
+    return migrated, ""
+
+
+def restore_state(data, path: str | None = None) -> tuple[bool, str]:
+    """Replace the state with a backup. Returns (ok, message); `path` selects another state file
+    (used by the tests), the default is the live state.json.
+
+    The backup is the state object, or the `/api/backup` response that carries it under "state".
+    It is accepted only if it has a node list and settings and passes the same clean-up as a
+    normal load; anything else is refused and the state stays as it is.
+    Two things are kept from the current state: panel access (port, address, password) whenever a
+    password is set, so a restore can neither lock the panel nor open it; and the controller
+    secret, which the running mihomo was started with. A panel password that the backup holds as
+    plain text is stored as a hash. The state file as it was before is copied to
+    `<state file>.pre-restore`."""
+    state, why = _replace_state(data, path, "an exitwarden backup")
+    if state is None:
+        return False, why
+    return True, (f"State restored: nodes {len(state.get('nodes', []))}, "
+                  f"subscriptions {len(state.get('subscriptions', []))}, "
+                  f"rules {len(state.get('rules', []))}")
+
+
+def pihy2_conflict() -> str:
+    """What stands in the way of deploying while pi-hy2 is installed on this host; "" when it is
+    not installed."""
+    units = [os.path.basename(p) for p in paths.PIHY2_UNITS if os.path.exists(p)]
+    if not units:
+        return ""
+    return ("pi-hy2 is installed on this host (" + ", ".join(units) + "). It manages the same "
+            "mihomo service, so only one of the two can be deployed. Remove it first with "
+            "`pihy2 uninstall`; without --purge its state file stays and can be imported.")
+
+
+def import_pihy2(source: str | None = None, path: str | None = None) -> tuple[bool, str]:
+    """Make the state of a pi-hy2 installation the state of exitwarden: its nodes, subscriptions,
+    rules and settings. Returns (ok, message). `source` is the pi-hy2 state file, PIHY2_STATE by
+    default, and is only read; `path` selects another exitwarden state file (used by the tests).
+
+    The file is checked and stored the way restore_state does it for a backup, including what
+    stays from the current state: panel access when a panel password is set here, and the
+    controller secret."""
+    source = source or paths.PIHY2_STATE
+    kind = "a pi-hy2 state file"
+    try:
+        with open(source, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except OSError as e:
+        return False, f"Cannot read {source}: {e.strerror or e}"
+    except ValueError as e:
+        return False, f"{source} is not {kind}: {e}"
+    state, why = _replace_state(data, path, kind)
+    if state is None:
+        return False, f"{source}: {why}"
+    return True, (f"State imported from {source}: nodes {len(state.get('nodes', []))}, "
+                  f"subscriptions {len(state.get('subscriptions', []))}, "
+                  f"rules {len(state.get('rules', []))}")

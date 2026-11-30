@@ -1,0 +1,41 @@
+"""The fixed locations exitwarden uses on the host: mihomo's binary, directory and unit,
+exitwarden's own units and system files, the installation directory, and the state file and units
+of a pi-hy2 installation.
+
+Other modules read them as attributes of this module at the time of use (`paths.MIHOMO_BIN`),
+never through a default argument or a constant of their own, so that the regression suite and the
+network lab can point them somewhere else.
+"""
+
+from __future__ import annotations
+
+import os
+
+from .log import get_logger
+
+_log = get_logger("paths")
+
+MIHOMO_BIN = "/usr/local/bin/mihomo"
+MIHOMO_DIR = "/etc/mihomo"
+MIHOMO_CONFIG = os.path.join(MIHOMO_DIR, "config.yaml")
+MIHOMO_SERVICE = "/etc/systemd/system/mihomo.service"
+WEBUI_SERVICE = "/etc/systemd/system/exitwarden-web.service"
+INSTALL_DIR = "/opt/exitwarden"
+CLI_WRAPPER = "/usr/local/bin/exitwarden"      # the `exitwarden` command, written by install.sh
+# exitwarden's own file for loading the tun module at boot. Its name never collides with the
+# host's /etc/modules-load.d/tun.conf, so uninstalling removes only this file and not a tun entry
+# that another VPN depends on.
+TUN_MODULE_CONF = "/etc/modules-load.d/exitwarden-tun.conf"
+
+SYSCTL_FILE = "/etc/sysctl.d/99-exitwarden.conf"
+SUB_SERVICE = "/etc/systemd/system/exitwarden-sub-update.service"
+SUB_TIMER = "/etc/systemd/system/exitwarden-sub-update.timer"
+GUARD_SERVICE = "/etc/systemd/system/exitwarden-guard.service"
+KILLSWITCH_SERVICE = "/etc/systemd/system/exitwarden-killswitch.service"
+
+# pi-hy2 is the tool exitwarden is derived from. Its state file has the layout that
+# migrate_state reads, so an installation can be carried over. Both tools manage the one mihomo
+# service of a host, which is why they cannot be deployed side by side.
+PIHY2_STATE = "/etc/pihy2/state.json"
+PIHY2_UNITS = ("/etc/systemd/system/pihy2-web.service",
+               "/etc/systemd/system/pihy2-sub-update.timer")

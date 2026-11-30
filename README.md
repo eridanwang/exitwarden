@@ -259,7 +259,18 @@ exitwarden/
   parser.py           share links and subscriptions to nodes, and nodes back to share links
   config_gen.py       generates mihomo's config.yaml (with its own dependency-free YAML serializer)
   store.py            the persisted state (/etc/exitwarden/state.json)
-  manager.py          the host side: TUN, download, systemd, applying, status, mihomo's controller
+  paths.py            the fixed locations exitwarden uses on the host
+  host.py             running commands and controlling services
+  controller.py       mihomo's controller API
+  net.py              outbound HTTP that cannot be pointed at the local network
+  notify.py           alerts: the log, and the webhook when one is set
+  mihomo.py           the mihomo binary and its config file
+  subscription.py     fetching subscriptions
+  killswitch.py       the kill switch outside the mihomo config: firewall table and watchdog unit
+  backup.py           backup, restore, and taking over a pi-hy2 state
+  deploy.py           the systemd units and the subscription timer, uninstalling, updating
+  health.py           what can be observed about a deployment: conflicts, exit IP, self-test
+  apply.py            rendering, checking and applying a config
   guard.py            kill switch watchdog (checks the exit node, opens and closes the gate)
   wizard.py           interactive command-line wizard
   webui.py            the panel's HTTP server and REST API

@@ -18,7 +18,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # The whole run stays inside one private scratch directory, removed at exit. State, logs and
-# temporary files live there; every fixed system path of the manager module points into it; and
+# temporary files live there; every fixed system path in the paths module points into it; and
 # commands that manage the host are answered with "not available". Running the suite, as any
 # user including root, leaves the machine exactly as it was.
 _ROOT = tempfile.mkdtemp(prefix="exitwarden-test-")
@@ -39,27 +39,28 @@ def _tmp(suffix=""):
 
 
 from exitwarden import parser, config_gen, yaml_lite, store  # noqa: E402
-from exitwarden import manager as _host  # noqa: E402
+from exitwarden import paths, host, controller  # noqa: E402
+from exitwarden import apply, backup, deploy, health, killswitch, mihomo, net, notify  # noqa: E402
 
-_host.MIHOMO_BIN = os.path.join(_ROOT, "misc", "mihomo")           # stays absent: mihomo "not installed"
-_host.MIHOMO_DIR = os.path.join(_ROOT, "mihomo")
-_host.MIHOMO_CONFIG = os.path.join(_host.MIHOMO_DIR, "config.yaml")
-_host.MIHOMO_SERVICE = os.path.join(_ROOT, "systemd", "mihomo.service")
-_host.WEBUI_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-web.service")
-_host.SUB_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-sub-update.service")
-_host.SUB_TIMER = os.path.join(_ROOT, "systemd", "exitwarden-sub-update.timer")
-_host.GUARD_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-guard.service")
-_host.KILLSWITCH_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-killswitch.service")
-_host.INSTALL_DIR = os.path.join(_ROOT, "opt", "exitwarden")
-_host.CLI_WRAPPER = os.path.join(_ROOT, "misc", "exitwarden")
-_host.TUN_MODULE_CONF = os.path.join(_ROOT, "misc", "exitwarden-tun.conf")
-_host.SYSCTL_FILE = os.path.join(_ROOT, "misc", "99-exitwarden.conf")
-_host.PIHY2_STATE = os.path.join(_ROOT, "misc", "pihy2-state.json")
-_host.PIHY2_UNITS = (os.path.join(_ROOT, "systemd", "pihy2-web.service"),
+paths.MIHOMO_BIN = os.path.join(_ROOT, "misc", "mihomo")           # stays absent: mihomo "not installed"
+paths.MIHOMO_DIR = os.path.join(_ROOT, "mihomo")
+paths.MIHOMO_CONFIG = os.path.join(paths.MIHOMO_DIR, "config.yaml")
+paths.MIHOMO_SERVICE = os.path.join(_ROOT, "systemd", "mihomo.service")
+paths.WEBUI_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-web.service")
+paths.SUB_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-sub-update.service")
+paths.SUB_TIMER = os.path.join(_ROOT, "systemd", "exitwarden-sub-update.timer")
+paths.GUARD_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-guard.service")
+paths.KILLSWITCH_SERVICE = os.path.join(_ROOT, "systemd", "exitwarden-killswitch.service")
+paths.INSTALL_DIR = os.path.join(_ROOT, "opt", "exitwarden")
+paths.CLI_WRAPPER = os.path.join(_ROOT, "misc", "exitwarden")
+paths.TUN_MODULE_CONF = os.path.join(_ROOT, "misc", "exitwarden-tun.conf")
+paths.SYSCTL_FILE = os.path.join(_ROOT, "misc", "99-exitwarden.conf")
+paths.PIHY2_STATE = os.path.join(_ROOT, "misc", "pihy2-state.json")
+paths.PIHY2_UNITS = (os.path.join(_ROOT, "systemd", "pihy2-web.service"),
                      os.path.join(_ROOT, "systemd", "pihy2-sub-update.timer"))
 _HOST_COMMANDS = {"systemctl", "journalctl", "ip", "sysctl", "modprobe", "git", "nft", "systemd-run"}
 _HOST_CALLS = []                         # every host command the code under test asked for
-_real_run = _host.run
+_real_run = host.run
 
 
 def _run(cmd, check=False, timeout=60):
@@ -69,15 +70,15 @@ def _run(cmd, check=False, timeout=60):
     return _real_run(cmd, check=check, timeout=timeout)
 
 
-_host.run = _run
+host.run = _run
 
 
 def _no_controller(*args, **kwargs):
     raise OSError("no mihomo controller in the test run")
 
 
-_host._clash_request = _no_controller    # a test that needs the controller API installs a fake one
-_select_exit = _host.select_exit
+controller.request = _no_controller    # a test that needs the controller API installs a fake one
+_select_exit = controller.select_exit
 
 
 def _select_exit_once(settings, attempts=1, pause=0):
@@ -85,7 +86,7 @@ def _select_exit_once(settings, attempts=1, pause=0):
     return _select_exit(settings, attempts, pause)
 
 
-_host.select_exit = _select_exit_once
+controller.select_exit = _select_exit_once
 
 try:
     import yaml as PYYAML
@@ -273,9 +274,9 @@ if PYYAML:
 
 # 6. 向导镜像选填：归一 / 校验 / 架构门控（桩掉真实 DNS 与 input，不打网络）
 section("wizard mirror prompt")
-from exitwarden import wizard, manager as _mgr  # noqa: E402
+from exitwarden import wizard  # noqa: E402
 
-_orig_resolve, _orig_ask = _mgr._resolve_public, wizard.ask
+_orig_resolve, _orig_ask = net.resolve_public, wizard.ask
 
 
 def _fake_resolve(host):
@@ -297,7 +298,7 @@ def _mirror_real(seq, default):
     return wizard._ask_mirror(default)
 
 
-_mgr._resolve_public = _fake_resolve
+net.resolve_public = _fake_resolve
 try:
     check("mirror empty -> direct", _mirror([""]) == "")
     check("mirror '-' -> direct", _mirror(["-"]) == "")
@@ -307,7 +308,7 @@ try:
     check("mirror LAN rejected then direct",
           _mirror(["https://192.168.1.2:8080/", "-"]) == "")
     check("arch gate: arm64 supported, armv7 not",
-          "arm64" in _mgr.PINNED_SHA256 and "armv7" not in _mgr.PINNED_SHA256)
+          "arm64" in mihomo.PINNED_SHA256 and "armv7" not in mihomo.PINNED_SHA256)
     # 重新部署死循环修复：带进来的旧默认镜像失效时，连按回车不再卡死——首次失败即清默认，二次回车=直连
     check("stale default mirror does not trap on enter",
           _mirror_real(["", ""], "https://gh-proxy.org/") == "")
@@ -315,11 +316,10 @@ try:
     check("valid default mirror kept on enter",
           _mirror_real([""], "https://ghproxy.com/") == "https://ghproxy.com/")
 finally:
-    _mgr._resolve_public, wizard.ask = _orig_resolve, _orig_ask
+    net.resolve_public, wizard.ask = _orig_resolve, _orig_ask
 
 # 7. 维护功能：恢复默认设置 / 卸载命令构造 / 运行期自检（FEAT-2/3/4）
 section("maintenance features")
-from exitwarden import manager as _mgr2  # noqa: E402
 
 # restore_default_settings：重置设置但保留 secret 与节点/规则；结果与 DEFAULT_SETTINGS 一致（除 secret）
 _sp = _tmp()
@@ -346,15 +346,15 @@ check("restore does not alias DEFAULT_SETTINGS lists",
       "8.8.4.4" not in config_gen.DEFAULT_SETTINGS["dns_china"])
 
 # 卸载子进程命令构造：末位带/不带 --purge，且始终含 `-m exitwarden uninstall`
-_argv = _mgr2._uninstall_argv(False)
+_argv = deploy._uninstall_argv(False)
 check("uninstall argv has module entry", _argv[1:4] == ["-m", "exitwarden", "uninstall"])
 check("uninstall argv no purge by default", "--purge" not in _argv)
-check("uninstall argv purge appends flag", _mgr2._uninstall_argv(True)[-1] == "--purge")
+check("uninstall argv purge appends flag", deploy._uninstall_argv(True)[-1] == "--purge")
 
 # self_test：结构完整、状态合法、单项兜底不抛异常（本机通常无 mihomo -> binary 判 fail）
 _tp = _tmp()
 _tst = store.Store(_tp)
-_res = _mgr2.self_test(_tst, probe_ip=False)   # probe_ip=False：不打网络，CI 可跑
+_res = health.self_test(_tst, probe_ip=False)  # probe_ip=False：不打网络，CI 可跑
 if os.path.exists(_tp):
     os.remove(_tp)
 check("self_test returns non-empty checks", isinstance(_res.get("checks"), list) and bool(_res["checks"]))
@@ -480,22 +480,22 @@ _st4.add_node({"type": "ss", "name": "bk", "server": "bk.com", "port": 8388,
                "cipher": "aes-256-gcm", "password": "p"})
 _st4.data["settings"]["mixed_port"] = 9999
 _st4.save()
-_bk = _mgr2.backup_state(_sp4)
+_bk = backup.backup_state(_sp4)
 check("backup returns full state", isinstance(_bk, dict) and _bk.get("settings", {}).get("mixed_port") == 9999)
-_okr, _msgr = _mgr2.restore_state(_bk, _sp4)
+_okr, _msgr = backup.restore_state(_bk, _sp4)
 check("restore ok with counts", _okr and "State restored: nodes 1" in _msgr, _msgr)
-_okbad, _ = _mgr2.restore_state(["not", "a", "dict"], _sp4)
+_okbad, _ = backup.restore_state(["not", "a", "dict"], _sp4)
 check("restore rejects non-dict backup", not _okbad)
 os.remove(_sp4)
 # 更新：no-op 返回 ok；非 git 安装目录被识别（不触发真实 git/下载）
-_oku, _msgu = _mgr2.update_exitwarden(mihomo=False, code=False)
+_oku, _msgu = deploy.update(mihomo=False, code=False)
 check("update no-op ok", _oku and "Update complete" in _msgu, _msgu)
-_okc, _msgc = _mgr2.update_exitwarden(mihomo=False, code=True)
+_okc, _msgc = deploy.update(mihomo=False, code=True)
 check("update detects non-git dir", _okc and "git" in _msgc)
 # 告警：无 webhook / 内网 webhook / 非 http(s) webhook 都不抛（SSRF 在发送期拦）
-_mgr2.notify({}, "t", "m")
-_mgr2.notify({"webhook_url": "http://127.0.0.1:9/x"}, "t", "m")
-_mgr2.notify({"webhook_url": "ftp://x"}, "t", "m")
+notify.notify({}, "t", "m")
+notify.notify({"webhook_url": "http://127.0.0.1:9/x"}, "t", "m")
+notify.notify({"webhook_url": "ftp://x"}, "t", "m")
 check("notify never raises", True)
 
 # 11. v1.3.1 审计修复：scrub URL/bearer 脱敏（H1/H3）+ 新端点鉴权/host 守卫集成测试（L1）
@@ -947,12 +947,12 @@ _good = json.loads(json.dumps(_st8.data))
 for _label, _payload in (("an empty object", {}), ("unrelated JSON", {"foo": 1}), ("a list", [1, 2]),
                          ("a node list that is no list", {"nodes": 5, "settings": {}}),
                          ("a wrapper around something else", {"ok": True, "state": {"foo": 1}}), ("nothing", None)):
-    _okx, _msgx = _host.restore_state(_payload, _sp8)
+    _okx, _msgx = backup.restore_state(_payload, _sp8)
     check(f"restore refuses {_label}", not _okx and len(store.Store(_sp8).data["nodes"]) == 1, _msgx)
 _other = json.loads(json.dumps(_good))
 _other.update(nodes=[], webui={"port": 1234, "bind": "127.0.0.1", "password": ""})
 _other["settings"].update(secret="other-secret", mixed_port=7999)
-_ok8, _msg8 = _host.restore_state({"ok": True, "state": _other}, _sp8)
+_ok8, _msg8 = backup.restore_state({"ok": True, "state": _other}, _sp8)
 _after = store.Store(_sp8).data
 check("restore accepts the state wrapped as /api/backup returns it",
       _ok8 and _after["nodes"] == [] and _after["settings"]["mixed_port"] == 7999, _msg8)
@@ -963,13 +963,13 @@ with open(_sp8 + ".pre-restore") as _f:
     check("the state before the restore is kept next to the file", len(json.load(_f)["nodes"]) == 1)
 _sp9 = _tmp()
 store.Store(_sp9).save()
-_host.restore_state(_good, _sp9)
+backup.restore_state(_good, _sp9)
 check("restore brings panel access to a host that has none",
       store.verify_password(store.Store(_sp9).data["webui"]["password"], "panel-pass"))
 _sp10 = _tmp()
 store.Store(_sp10).save()
-_host.restore_state({"nodes": [], "settings": {},
-                     "webui": {"port": 8088, "bind": "0.0.0.0", "password": "old-plain"}}, _sp10)
+backup.restore_state({"nodes": [], "settings": {},
+                      "webui": {"port": 8088, "bind": "0.0.0.0", "password": "old-plain"}}, _sp10)
 _pw10 = store.Store(_sp10).data["webui"]["password"]
 check("a plain panel password in a backup is stored as a hash",
       store.password_is_hashed(_pw10) and store.verify_password(_pw10, "old-plain"), _pw10)
@@ -1077,7 +1077,7 @@ finally:
 section("outbound requests")
 import socket as _sock  # noqa: E402
 
-_orig_gai, _orig_api, _orig_res = _sock.getaddrinfo, _host._clash_request, _host._resolve_public
+_orig_gai, _orig_api, _orig_res = _sock.getaddrinfo, controller.request, net.resolve_public
 _PLACEHOLDER = {"sub.example.net": "198.18.0.77", "lan.example.net": "198.18.0.78"}
 _REAL = {"sub.example.net": "93.184.216.34", "lan.example.net": "192.168.1.9"}
 
@@ -1096,23 +1096,23 @@ def _dns_api(method, path, settings, body=None, timeout=10):
 
 def _unresolved(host, settings):
     try:
-        _host._resolve_public(host, settings)
+        net.resolve_public(host, settings)
     except ValueError:
         return True
     return False
 
 
-_sock.getaddrinfo, _host._clash_request = _gai, _dns_api
+_sock.getaddrinfo, controller.request = _gai, _dns_api
 try:
-    check("a fake-ip answer is replaced by the real address", _host._resolve_public("sub.example.net", _S4) == ["93.184.216.34"])
+    check("a fake-ip answer is replaced by the real address", net.resolve_public("sub.example.net", _S4) == ["93.184.216.34"])
     check("a real address on the LAN is still refused", _unresolved("lan.example.net", _S4))
-    _host._clash_request = _no_controller
+    controller.request = _no_controller
     check("no address without the controller", _unresolved("sub.example.net", _S4))
     check("the fake-ip range of the settings is honoured",
-          _host._is_fake_ip("28.0.0.9", dict(_S4, fake_ip_range="28.0.0.1/8")) and not _host._is_fake_ip("28.0.0.9", _S4)
-          and _host._is_fake_ip("198.18.0.77", {}))
+          net._is_fake_ip("28.0.0.9", dict(_S4, fake_ip_range="28.0.0.1/8")) and not net._is_fake_ip("28.0.0.9", _S4)
+          and net._is_fake_ip("198.18.0.77", {}))
 finally:
-    _sock.getaddrinfo, _host._clash_request = _orig_gai, _orig_api
+    _sock.getaddrinfo, controller.request = _orig_gai, _orig_api
 
 _seen = []
 
@@ -1135,19 +1135,19 @@ class _Hook(BaseHTTPRequestHandler):
 _hook = ThreadingHTTPServer(("127.0.0.1", 0), _Hook)
 _hport = _hook.server_address[1]
 threading.Thread(target=_hook.serve_forever, daemon=True).start()
-_host._resolve_public = lambda host, settings=None: ["127.0.0.1"]     # the made-up name points at the capture server
+net.resolve_public = lambda host, settings=None: ["127.0.0.1"]     # the made-up name points at the capture server
 try:
-    _host.notify({"webhook_url": "http://hooks.example.test:%d/send?key=K&x=1" % _hport}, "t", "m")
+    notify.notify({"webhook_url": "http://hooks.example.test:%d/send?key=K&x=1" % _hport}, "t", "m")
     check("the webhook keeps its query string", bool(_seen) and _seen[-1][:2] == ("POST", "/send?key=K&x=1"), str(_seen[-1:]))
     check("the Host header carries a non-default port",
           bool(_seen) and _seen[-1][2] == "hooks.example.test:%d" % _hport, str(_seen[-1:]))
     check("a subscription is fetched through the pinned connection",
-          _host.fetch_text("http://hooks.example.test:%d/sub?token=T" % _hport) == "ok" and _seen[-1][1] == "/sub?token=T")
+          net.fetch_text("http://hooks.example.test:%d/sub?token=T" % _hport) == "ok" and _seen[-1][1] == "/sub?token=T")
 finally:
-    _host._resolve_public = _orig_res
+    net.resolve_public = _orig_res
     _hook.shutdown(); _hook.server_close()
 check("the Host header omits a default port and brackets IPv6",
-      _host._host_header("a.example", 443, "https") == "a.example" and _host._host_header("::1", 8080, "http") == "[::1]:8080")
+      net.host_header("a.example", 443, "https") == "a.example" and net.host_header("::1", 8080, "http") == "[::1]:8080")
 
 # 23. An entry mihomo rejects costs that entry, not the apply
 section("apply leaves out what mihomo rejects")
@@ -1158,7 +1158,7 @@ for _nm in ("good-1", "bad-cipher", "good-2"):
                    "cipher": "aes-256-gcm", "password": "p"})
 _stE.set_rules([{"value": "ok.example", "type": "domain-suffix", "policy": "PROXY"},
                 {"value": "geo-missing", "type": "geosite", "policy": "PROXY"}])
-_orig_test = _host.test_config
+_orig_test = mihomo.test_config
 
 
 def _fake_mihomo_test(text=None):
@@ -1173,33 +1173,33 @@ def _fake_mihomo_test(text=None):
     return True, "configuration file test is successful"
 
 
-_host.test_config = _fake_mihomo_test
+mihomo.test_config = _fake_mihomo_test
 try:
-    _okE, _textE, _skE, _outE = _host.validated_render(_stE)
+    _okE, _textE, _skE, _outE = apply.validated_render(_stE)
     check("valid once the rejected entries are left out",
           _okE and "bad-cipher" not in _textE and "geo-missing" not in _textE, _outE)
     check("everything else is kept", all(x in _textE for x in ("good-1", "good-2", "ok.example")))
     check("what was left out is named",
           [(s["kind"], s["name"]) for s in _skE] == [("node", "bad-cipher"), ("rule", "geo-missing")], str(_skE))
-    check("the apply result mentions it", "bad-cipher" in _host.skipped_note(_skE) and _host.skipped_note([]) == "")
-    _host.test_config = lambda text=None: (False, "yaml: line 3: mapping values are not allowed in this context")
-    check("an error that names no entry fails the whole config", _host.validated_render(_stE)[0] is False)
+    check("the apply result mentions it", "bad-cipher" in apply.skipped_note(_skE) and apply.skipped_note([]) == "")
+    mihomo.test_config = lambda text=None: (False, "yaml: line 3: mapping values are not allowed in this context")
+    check("an error that names no entry fails the whole config", apply.validated_render(_stE)[0] is False)
 finally:
-    _host.test_config = _orig_test
+    mihomo.test_config = _orig_test
 
-with open(_host.MIHOMO_BIN, "w"):
+with open(paths.MIHOMO_BIN, "w"):
     pass
 _cmds = []
-_host.run = lambda cmd, check=False, timeout=60: (
+host.run = lambda cmd, check=False, timeout=60: (
     _cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "configuration file x test is successful", ""))
 try:
-    _okT, _ = _host.test_config("mixed-port: 7890\n")
+    _okT, _ = mihomo.test_config("mixed-port: 7890\n")
     check("validation runs in mihomo's home directory and passes the candidate with -f",
-          _okT and _cmds[0][:5] == [_host.MIHOMO_BIN, "-d", _host.MIHOMO_DIR, "-t", "-f"]
+          _okT and _cmds[0][:5] == [paths.MIHOMO_BIN, "-d", paths.MIHOMO_DIR, "-t", "-f"]
           and not os.path.exists(_cmds[0][5]), str(_cmds))
 finally:
-    _host.run = _run
-    os.remove(_host.MIHOMO_BIN)
+    host.run = _run
+    os.remove(paths.MIHOMO_BIN)
 
 # 24. Kill switch: rendered config, firewall rules, watchdog, system parts
 section("kill switch")
@@ -1231,7 +1231,7 @@ check("a node named like the gate group is renamed",
 if PYYAML:
     check("the kill switch config is valid YAML", isinstance(PYYAML.safe_load(config_gen.render(_two, [], _K)), dict))
 
-_nft = _host.killswitch_ruleset()
+_nft = killswitch.ruleset()
 check("firewall rules replace their own table",
       _nft.count("table inet exitwarden") == 3 and "delete table inet exitwarden" in _nft)
 check("firewall: tunnel, mihomo's mark, replies and NTP, then reject",
@@ -1247,8 +1247,8 @@ check("firewall: redirects from this host are dropped before anything is accepte
       == ["type filter hook output priority 0; policy accept;", "icmp type redirect drop",
           "icmpv6 type nd-redirect drop", "jump egress"], _nft)
 _calls_before = len(_HOST_CALLS)
-_host.set_ip_forward(True, log=lambda m: None)
-with open(_host.SYSCTL_FILE) as _f:
+apply.set_ip_forward(True, log=lambda m: None)
+with open(paths.SYSCTL_FILE) as _f:
     _kept = _f.read().split()
 _sysctl = [c for c in _HOST_CALLS[_calls_before:] if c[0] == "sysctl"]
 check("gateway mode keeps forwarding, loose reverse-path filtering and no redirects across a reboot",
@@ -1257,15 +1257,15 @@ check("gateway mode keeps forwarding, loose reverse-path filtering and no redire
 check("gateway mode turns redirects off for all, default and every interface",
       any({"net/ipv4/conf/all/send_redirects=0", "net/ipv4/conf/default/send_redirects=0",
            "net/ipv4/conf/lo/send_redirects=0"} <= set(c) for c in _sysctl), str(_sysctl))
-_host.set_ip_forward(False, log=lambda m: None)
-check("switching gateway mode off removes what it keeps across a reboot", not os.path.exists(_host.SYSCTL_FILE))
-_nft_edge = _host.killswitch_ruleset({"cloudflared_coexist": True})
+apply.set_ip_forward(False, log=lambda m: None)
+check("switching gateway mode off removes what it keeps across a reboot", not os.path.exists(paths.SYSCTL_FILE))
+_nft_edge = killswitch.ruleset({"cloudflared_coexist": True})
 check("firewall: with Cloudflare Tunnel coexistence the tunnel port on the edge ranges is accepted",
       all(f"ip daddr {{ 198.41.192.0/24, 198.41.200.0/24 }} {proto} dport 7844 accept" in _nft_edge
           for proto in ("tcp", "udp"))
       and _nft_edge.index("dport 7844") < _nft_edge.index("reject with"), _nft_edge)
 check("firewall: without coexistence no edge range is accepted",
-      "198.41." not in _nft and "198.41." not in _host.killswitch_ruleset({"cloudflared_coexist": False}))
+      "198.41." not in _nft and "198.41." not in killswitch.ruleset({"cloudflared_coexist": False}))
 _rest = "\n".join(ln for ln in _nft_edge.splitlines() if "dport 7844" not in ln) + "\n"
 check("firewall: coexistence changes nothing else in the rules", _rest == _nft)
 _log_sample = ('time="2026-11-29T23:30:26-09:00" level=error msg="proxy 1: ss s.example.com:8388 cipher: '
@@ -1275,10 +1275,10 @@ _log_sample = ('time="2026-11-29T23:30:26-09:00" level=error msg="proxy 1: ss s.
                'time="2026-11-29T23:30:28-09:00" level=info msg=ready\n'
                'configuration file /tmp/x/config.yaml test failed')
 check("mihomo's log lines are reduced to their messages",
-      _host._mihomo_messages(_log_sample).splitlines() == [
+      mihomo.messages(_log_sample).splitlines() == [
           "proxy 1: ss s.example.com:8388 cipher: nope initialize error: unknown method: nope",
           'can\'t download MMDB: Get "https://example.com/geoip.metadb": dns resolve failed',
-          "ready", "configuration file /tmp/x/config.yaml test failed"], _host._mihomo_messages(_log_sample))
+          "ready", "configuration file /tmp/x/config.yaml test failed"], mihomo.messages(_log_sample))
 
 
 class _FakeMihomo:
@@ -1306,7 +1306,7 @@ class _FakeMihomo:
 
 
 _fm, _notes = _FakeMihomo(), []
-_host._clash_request = _fm.request
+controller.request = _fm.request
 try:
     _dog = _guard.Watchdog(notify=lambda settings, title, msg: _notes.append(msg), clock=lambda: 1000.0)
     _s = _dog.step(_K)
@@ -1321,7 +1321,7 @@ try:
     check("the first check that succeeds restores traffic", _dog.step(_K)["action"] == _guard.OPEN and _fm.gate == "PASS")
     check("the outage is reported once, when it ends",
           len(_notes) == 1 and "node-a" in _notes[0] and "blocked for" in _notes[0], str(_notes))
-    check("the panel status shows the gate", _host.kill_switch_status(_K)["gate"] == "open")
+    check("the panel status shows the gate", killswitch.status(_K)["gate"] == "open")
     _fm.unreachable_site = "gstatic.com"
     check("one unreachable test site does not count as the node being down",
           _guard.observe(_K)["healthy"] is True and [_dog.step(_K)["action"] for _ in range(3)] == [None] * 3
@@ -1330,42 +1330,42 @@ try:
     _fm.has_gate = False
     _s = _dog.step(_K)
     check("a running config without the gate is left alone", _s["gate"] is None and _s["action"] is None)
-    check("status with the kill switch off", _host.kill_switch_status(_S4) == {"enabled": False})
+    check("status with the kill switch off", killswitch.status(_S4) == {"enabled": False})
     check("the check interval has a floor",
           _guard.interval({"kill_switch_interval": 1}) == _guard.MIN_INTERVAL and _guard.interval({}) == 30)
 finally:
-    _host._clash_request = _no_controller
+    controller.request = _no_controller
 
 _HOST_CALLS.clear()
-_host.sync_kill_switch(_S4, log=lambda m: None)
+killswitch.sync(_S4, log=lambda m: None)
 check("off and never set up: no host command is run", _HOST_CALLS == [], str(_HOST_CALLS))
 _which, _ran = shutil.which, []
 shutil.which = lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else _which(name, *a, **k)
-_host.run = lambda cmd, check=False, timeout=60: (_ran.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+host.run = lambda cmd, check=False, timeout=60: (_ran.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
 try:
-    _host.sync_kill_switch(_K, log=lambda m: None)
-    with open(_host.GUARD_SERVICE) as _f:
+    killswitch.sync(_K, log=lambda m: None)
+    with open(paths.GUARD_SERVICE) as _f:
         check("the watchdog unit is written and started",
               "-m exitwarden guard" in _f.read() and ["systemctl", "restart", "exitwarden-guard"] in _ran)
     check("the firewall rules are written and loaded",
-          os.path.exists(_host.killswitch_rules_file()) and ["/usr/sbin/nft", "-f", _host.killswitch_rules_file()] in _ran)
-    with open(_host.KILLSWITCH_SERVICE) as _f:
+          os.path.exists(killswitch.rules_file()) and ["/usr/sbin/nft", "-f", killswitch.rules_file()] in _ran)
+    with open(paths.KILLSWITCH_SERVICE) as _f:
         check("the firewall unit loads them before the network is up", "Before=network-pre.target" in _f.read())
-    _host.sync_kill_switch(dict(_K, kill_switch_firewall=False), log=lambda m: None)
+    killswitch.sync(dict(_K, kill_switch_firewall=False), log=lambda m: None)
     check("the firewall layer can be turned off on its own",
-          not os.path.exists(_host.KILLSWITCH_SERVICE) and not os.path.exists(_host.killswitch_rules_file())
-          and os.path.exists(_host.GUARD_SERVICE))
-    _host.sync_kill_switch(_S4, log=lambda m: None)
-    check("turning the kill switch off removes its units", not os.path.exists(_host.GUARD_SERVICE))
+          not os.path.exists(paths.KILLSWITCH_SERVICE) and not os.path.exists(killswitch.rules_file())
+          and os.path.exists(paths.GUARD_SERVICE))
+    killswitch.sync(_S4, log=lambda m: None)
+    check("turning the kill switch off removes its units", not os.path.exists(paths.GUARD_SERVICE))
 finally:
-    shutil.which, _host.run = _which, _run
+    shutil.which, host.run = _which, _run
 
 # apply_config end to end, against a stand-in for mihomo and systemd
 _stK = store.Store(_tmp())
 for _nd in _two:
     _stK.add_node(dict(_nd))
 _stK.data["settings"]["kill_switch"] = True
-for _p, _t in ((_host.MIHOMO_BIN, ""), (_host.MIHOMO_SERVICE, "Description=mihomo (exitwarden)\n")):
+for _p, _t in ((paths.MIHOMO_BIN, ""), (paths.MIHOMO_SERVICE, "Description=mihomo (exitwarden)\n")):
     with open(_p, "w") as _f:
         _f.write(_t)
 _events = []
@@ -1377,37 +1377,37 @@ def _fake_host(cmd, check=False, timeout=60):
 
 
 def _config_on_disk():
-    with open(_host.MIHOMO_CONFIG, encoding="utf-8") as f:
+    with open(paths.MIHOMO_CONFIG, encoding="utf-8") as f:
         return f.read()
 
 
-_orig_wait = _host.wait_active
-_host.run, _host.wait_active = _fake_host, (lambda *a, **k: True)
-_host.test_config = lambda text=None: (True, "configuration file test is successful")
+_orig_wait = host.wait_active
+host.run, host.wait_active = _fake_host, (lambda *a, **k: True)
+mihomo.test_config = lambda text=None: (True, "configuration file test is successful")
 shutil.which = lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else _which(name, *a, **k)
 try:
-    _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
+    _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
     check("apply writes the config with the gate and the mark",
           _okA and _GATE in _config_on_disk() and "routing-mark: %d" % config_gen.GUARD_MARK in _config_on_disk(), _msgA)
     _restart = _events.index("systemctl restart mihomo")
     check("the watchdog starts and the firewall loads after mihomo has restarted",
           _restart < _events.index("systemctl restart exitwarden-guard")
-          and _restart < _events.index("nft -f " + _host.killswitch_rules_file()), str(_events))
+          and _restart < _events.index("nft -f " + killswitch.rules_file()), str(_events))
     _events.clear()
-    _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
+    _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
     check("applying the same state again does not restart mihomo", _okA and "systemctl restart mihomo" not in _events, _msgA)
     _stK.data["settings"]["kill_switch"] = False
     _events.clear()
-    _okA, _msgA = _host.apply_config(_stK, log=lambda m: None)
+    _okA, _msgA = apply.apply_config(_stK, log=lambda m: None)
     check("switching off removes the firewall table before mihomo restarts",
           _okA and _events.index("nft delete table inet exitwarden") < _events.index("systemctl restart mihomo"), str(_events))
     check("switching off removes the units and the gate",
-          not os.path.exists(_host.GUARD_SERVICE) and not os.path.exists(_host.KILLSWITCH_SERVICE)
+          not os.path.exists(paths.GUARD_SERVICE) and not os.path.exists(paths.KILLSWITCH_SERVICE)
           and _GATE not in _config_on_disk())
 finally:
-    _host.run, _host.wait_active, _host.test_config = _run, _orig_wait, _orig_test
+    host.run, host.wait_active, mihomo.test_config = _run, _orig_wait, _orig_test
     shutil.which = _which
-    for _p in (_host.MIHOMO_BIN, _host.MIHOMO_SERVICE, _host.MIHOMO_CONFIG):
+    for _p in (paths.MIHOMO_BIN, paths.MIHOMO_SERVICE, paths.MIHOMO_CONFIG):
         if os.path.exists(_p):
             os.remove(_p)
 
@@ -1483,24 +1483,24 @@ def _selector(now, names=("AUTO", "node-a", "node-b"), fail=0):
     return request, state
 
 
-_saved_request = _host._clash_request
+_saved_request = controller.request
 try:
-    _host._clash_request, _sel = _selector("node-b")
+    controller.request, _sel = _selector("node-b")
     del _requests[:]
     check("a selection mihomo restored is replaced by the first entry of the selector",
-          _host.select_exit({}, pause=0) and _sel["now"] == "AUTO"
+          controller.select_exit({}, pause=0) and _sel["now"] == "AUTO"
           and ("PUT", "/proxies/PROXY", {"name": "AUTO"}) in _requests, str(_requests))
-    _host._clash_request, _sel = _selector("AUTO")
+    controller.request, _sel = _selector("AUTO")
     del _requests[:]
     check("a selector that is on its first entry is left alone",
-          _host.select_exit({}, pause=0) and [m for m, _p, _b in _requests] == ["GET"], str(_requests))
-    _host._clash_request, _sel = _selector("node-b", fail=3)
+          controller.select_exit({}, pause=0) and [m for m, _p, _b in _requests] == ["GET"], str(_requests))
+    controller.request, _sel = _selector("node-b", fail=3)
     check("the controller is asked again until it answers",
-          _host.select_exit({}, attempts=5, pause=0) and _sel["now"] == "AUTO")
-    _host._clash_request, _sel = _selector("node-b", fail=9)
-    check("a controller that never answers is reported", not _host.select_exit({}, attempts=3, pause=0))
+          controller.select_exit({}, attempts=5, pause=0) and _sel["now"] == "AUTO")
+    controller.request, _sel = _selector("node-b", fail=9)
+    check("a controller that never answers is reported", not controller.select_exit({}, attempts=3, pause=0))
 finally:
-    _host._clash_request = _saved_request
+    controller.request = _saved_request
 
 # 25. Taking over the state of a pi-hy2 installation
 section("pi-hy2 import")
@@ -1529,7 +1529,7 @@ with open(_src, "rb") as _f:
     _src_bytes = _f.read()
 
 _dst = _tmp()
-_oki, _msgi = _host.import_pihy2(_src, _dst)
+_oki, _msgi = backup.import_pihy2(_src, _dst)
 _imp = store.Store(_dst).data
 check("a pi-hy2 state is imported with its nodes, subscriptions and rules",
       _oki and [n["name"] for n in _imp["nodes"]] == ["tokyo", "home"] and len(_imp["subscriptions"]) == 1
@@ -1562,7 +1562,7 @@ _st2.add_node(dict(_F))
 _st2.data["webui"].update(port=8123, password=store.hash_password("mine"))
 _st2.save()
 _secret2 = _st2.data["settings"]["secret"]
-_oki2, _msgi2 = _host.import_pihy2(_src, _dst2)
+_oki2, _msgi2 = backup.import_pihy2(_src, _dst2)
 _imp2 = store.Store(_dst2).data
 check("an exitwarden that is set up keeps its panel access and controller secret",
       _oki2 and _imp2["webui"]["port"] == 8123 and store.verify_password(_imp2["webui"]["password"], "mine")
@@ -1574,7 +1574,7 @@ with open(_dst2 + ".pre-restore") as _f:
 _wrapped = _tmp(".json")
 with open(_wrapped, "w") as _f:
     json.dump({"ok": True, "state": _pihy2_state}, _f)
-_okw, _msgw = _host.import_pihy2(_wrapped, _tmp())
+_okw, _msgw = backup.import_pihy2(_wrapped, _tmp())
 check("a backup downloaded from the pi-hy2 panel is accepted", _okw and "nodes 2" in _msgw, _msgw)
 
 _dst3 = _tmp()
@@ -1587,28 +1587,28 @@ for _label, _content in (("a missing file", None), ("a file that is not JSON", b
     if _content is not None:
         with open(_bad, "wb") as _f:
             _f.write(_content)
-    _okb, _msgb = _host.import_pihy2(_bad, _dst3)
+    _okb, _msgb = backup.import_pihy2(_bad, _dst3)
     with open(_dst3, "rb") as _f:
         check(f"import refuses {_label}, names it and leaves the state alone",
               not _okb and _bad in _msgb and _f.read() == _before3, _msgb)
-_okd, _msgd = _host.import_pihy2(None, _dst3)
-check("without a file the pi-hy2 state path is the source", not _okd and _host.PIHY2_STATE in _msgd, _msgd)
+_okd, _msgd = backup.import_pihy2(None, _dst3)
+check("without a file the pi-hy2 state path is the source", not _okd and paths.PIHY2_STATE in _msgd, _msgd)
 
-check("no pi-hy2 unit, no conflict", _host.pihy2_conflict() == "")
-open(_host.PIHY2_UNITS[1], "w").close()
-_conflict = _host.pihy2_conflict()
+check("no pi-hy2 unit, no conflict", backup.pihy2_conflict() == "")
+open(paths.PIHY2_UNITS[1], "w").close()
+_conflict = backup.pihy2_conflict()
 check("an installed pi-hy2 unit is named, with the way out",
       "pihy2-sub-update.timer" in _conflict and "pihy2-web.service" not in _conflict
       and "pihy2 uninstall" in _conflict, _conflict)
 
 
 def _run_import(argv, imported=(True, "imported"), applied=(True, "applied")):
-    """Run `exitwarden import-pihy2` with the manager's work replaced by canned results.
-    Returns (exit code, what was printed, the manager calls in order)."""
+    """Run `exitwarden import-pihy2` with the import and the apply replaced by canned results.
+    Returns (exit code, what was printed, the replaced calls in order)."""
     calls = []
-    saved = _host.import_pihy2, _host.apply_config
-    _host.import_pihy2 = lambda source=None, path=None: calls.append(("import", source)) or imported
-    _host.apply_config = lambda st, **kw: calls.append(("apply",)) or applied
+    saved = backup.import_pihy2, apply.apply_config
+    backup.import_pihy2 = lambda source=None, path=None: calls.append(("import", source)) or imported
+    apply.apply_config = lambda st, **kw: calls.append(("apply",)) or applied
     out, code = _io.StringIO(), 0
     try:
         with _contextlib.redirect_stdout(out):
@@ -1617,7 +1617,7 @@ def _run_import(argv, imported=(True, "imported"), applied=(True, "applied")):
     except SystemExit as e:
         code = e.code or 0
     finally:
-        _host.import_pihy2, _host.apply_config = saved
+        backup.import_pihy2, apply.apply_config = saved
     return code, out.getvalue(), calls
 
 
@@ -1625,7 +1625,7 @@ _code, _out, _calls = _run_import(["old.json", "--apply"])
 check("with pi-hy2 installed the import is stored but not applied",
       _code == 1 and _calls == [("import", "old.json")] and "pi-hy2 is installed" in _out
       and "not applied" in _out, f"{_code} {_calls} {_out}")
-os.remove(_host.PIHY2_UNITS[1])
+os.remove(paths.PIHY2_UNITS[1])
 _code, _out, _calls = _run_import(["--apply"])
 check("import --apply applies the imported state", _code == 0 and _calls == [("import", None), ("apply",)]
       and "applied" in _out, f"{_code} {_calls} {_out}")
@@ -1640,7 +1640,7 @@ check("import --apply exits non-zero when applying fails", _code == 1 and "mihom
 
 # The wizard: offers the import on a host with a pi-hy2 state and nothing set up yet, and its
 # prompts default to what is already set.
-_saved_wz = _wz.ask, _wz._p, _wz.Store, _host.import_pihy2
+_saved_wz = _wz.ask, _wz._p, _wz.Store, backup.import_pihy2
 _asked, _imports = [], []
 _wz._p = lambda msg="": None
 _reply = [""]
@@ -1653,11 +1653,11 @@ def _wz_ask(prompt, default=""):
 
 _wz.ask = _wz_ask
 _wz.Store = lambda: "the imported store"
-_host.import_pihy2 = lambda source=None, path=None: _imports.append(source) or (True, "imported")
+backup.import_pihy2 = lambda source=None, path=None: _imports.append(source) or (True, "imported")
 try:
     _fresh = store.Store(_tmp())
     check("no pi-hy2 state: the wizard does not ask", _wz._offer_pihy2_import(_fresh) == (_fresh, False) and not _asked)
-    with open(_host.PIHY2_STATE, "w") as _f:
+    with open(paths.PIHY2_STATE, "w") as _f:
         json.dump(_pihy2_state, _f)
     check("a pi-hy2 state and Enter: the wizard imports and goes on with the imported state",
           _wz._offer_pihy2_import(_fresh) == ("the imported store", True) and _imports == [None] and len(_asked) == 1)
@@ -1669,7 +1669,7 @@ try:
     _n_asked = len(_asked)
     check("with nodes already there the wizard does not offer the import",
           _wz._offer_pihy2_import(_busy) == (_busy, False) and len(_asked) == _n_asked)
-    _host.import_pihy2 = lambda source=None, path=None: (False, "refused")
+    backup.import_pihy2 = lambda source=None, path=None: (False, "refused")
     _reply[0] = ""
     check("a refused import leaves the wizard with the state it had",
           _wz._offer_pihy2_import(_fresh) == (_fresh, False))
@@ -1679,9 +1679,9 @@ try:
     _reply[0] = "1 Gbps"
     check("a value with its own unit is kept as typed", _wz._ask_mbps("up", "50 Mbps") == "1 Gbps")
 finally:
-    _wz.ask, _wz._p, _wz.Store, _host.import_pihy2 = _saved_wz
-    if os.path.exists(_host.PIHY2_STATE):
-        os.remove(_host.PIHY2_STATE)
+    _wz.ask, _wz._p, _wz.Store, backup.import_pihy2 = _saved_wz
+    if os.path.exists(paths.PIHY2_STATE):
+        os.remove(paths.PIHY2_STATE)
 
 # 26. Release metadata, and the run's own footprint
 section("release metadata")

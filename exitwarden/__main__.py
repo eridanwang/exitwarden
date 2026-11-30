@@ -27,7 +27,8 @@ import argparse
 import os
 import sys
 
-from . import __version__, manager, config_gen
+from . import (__version__, apply, backup, config_gen, deploy, health, host, killswitch, notify,
+               paths, subscription)
 from .log import setup_logging
 from .store import Store, state_lock
 
@@ -45,32 +46,32 @@ def cmd_web(args):
 def cmd_apply(args):
     with state_lock():                       # excludes panel and subscription-timer writes
         store = Store()
-        ok, msg = manager.apply_config(store, restart=not args.no_restart)
+        ok, msg = apply.apply_config(store, restart=not args.no_restart)
     print(msg)
     sys.exit(0 if ok else 1)
 
 
 def cmd_status(args):
-    st = manager.service_status("mihomo")
-    web = manager.service_status("exitwarden-web")
+    st = host.service_status("mihomo")
+    web = host.service_status("exitwarden-web")
     print(f"mihomo        : {st['active']} / start at boot: {st['enabled']}")
     print(f"exitwarden-web: {web['active']} / start at boot: {web['enabled']}")
     store = Store()
     current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "none")
     print(f"Nodes         : {len(store.data['nodes'])}  selected exit: {current}")
-    ks = manager.kill_switch_status(store.data["settings"])
+    ks = killswitch.status(store.data["settings"])
     if ks["enabled"]:
         print(f"Kill switch   : gate {ks['gate']}, watchdog {ks['watchdog']}"
               + (f", firewall {ks['firewall']}" if "firewall" in ks else ""))
     if args.ip:
         # The timeout and the retries are bounded, so that a dead exit does not hold the command up.
-        print(f"Exit IP       : {manager.current_ip(timeout=6, retries=2)}")
+        print(f"Exit IP       : {health.current_ip(timeout=6, retries=2)}")
     print("\nRecent mihomo log:")
-    print(manager.journal("mihomo", 15))
+    print(host.journal("mihomo", 15))
 
 
 def cmd_service(args):
-    manager.service_action("mihomo", args.action)
+    host.service_action("mihomo", args.action)
     print(f"Asked systemd to {args.action} mihomo")
 
 
@@ -101,18 +102,18 @@ def cmd_add(args):
         for n in added:
             print(f"Added node {n['name']} ({n['server']}:{n['port']})")
         if args.apply:
-            ok, msg = manager.apply_config(store)
+            ok, msg = apply.apply_config(store)
             print(msg)
             if not ok:                       # a failed apply shows in the exit code
                 sys.exit(1)
 
 
 def cmd_uninstall(args):
-    manager.uninstall(purge=args.purge)
+    deploy.uninstall(purge=args.purge)
 
 
 def cmd_selftest(args):
-    result = manager.self_test(Store(), probe_ip=not args.quick)
+    result = health.self_test(Store(), probe_ip=not args.quick)
     sym = {"ok": "ok", "warn": "warn", "fail": "FAIL", "skip": "skip"}
     for c in result["checks"]:
         line = f"  {sym.get(c['status'], '?'):<4} {c['label']}"
@@ -133,7 +134,7 @@ def cmd_restore_defaults(args):
     print("Settings restored to their defaults; nodes, subscriptions, routing rules, the panel "
           "password and the controller secret are kept")
     if args.apply:
-        ok, msg = manager.apply_config(Store())   # slow I/O, outside the lock
+        ok, msg = apply.apply_config(Store())   # slow I/O, outside the lock
         print(msg)
         if not ok:
             sys.exit(1)
@@ -159,14 +160,14 @@ def cmd_sub(args):
 
 
 def _apply_outside_lock() -> bool:
-    ok, msg = manager.apply_config(Store())
+    ok, msg = apply.apply_config(Store())
     print(msg)
     return ok
 
 
 def _cmd_sub_mutate(args, action):
     if action == "add":
-        nodes, errs = manager.fetch_sub_nodes(args.url) if args.url else (
+        nodes, errs = subscription.fetch_nodes(args.url) if args.url else (
             [], ["No subscription URL was given"])
         with state_lock():
             store = Store()
@@ -180,8 +181,8 @@ def _cmd_sub_mutate(args, action):
         for e in errs[:3]:
             print("  " + e)
         if not nodes:
-            manager.notify(Store().data["settings"], "Subscription update failed",
-                           f"{sub['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
+            notify.notify(Store().data["settings"], "Subscription update failed",
+                          f"{sub['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
         print(f"Added subscription {sub['id']} with {cnt} node(s)")
         if args.apply and not _apply_outside_lock():
             sys.exit(1)                      # a failed apply shows in the exit code
@@ -192,7 +193,7 @@ def _cmd_sub_mutate(args, action):
         targets = subs if target == "all" else [s for s in subs if s["id"] == target]
         total = 0
         for s in targets:
-            nodes, errs = manager.fetch_sub_nodes(s["url"])   # fetched without the lock
+            nodes, errs = subscription.fetch_nodes(s["url"])  # fetched without the lock
             if not nodes:
                 for e in errs[:2]:
                     print("  " + e)
@@ -202,8 +203,8 @@ def _cmd_sub_mutate(args, action):
                         store.mark_subscription_error(
                             s["id"], "; ".join(errs[:2]) or "No nodes found")
                         store.save()
-                manager.notify(Store().data["settings"], "Subscription update failed",
-                               f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                notify.notify(Store().data["settings"], "Subscription update failed",
+                              f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
                 continue
             with state_lock():                            # the lock covers the write-back only
                 store = Store()
@@ -239,7 +240,7 @@ def cmd_logs(args):
 
 def cmd_backup(args):
     import json
-    print(json.dumps(manager.backup_state(), ensure_ascii=False, indent=2))
+    print(json.dumps(backup.backup_state(), ensure_ascii=False, indent=2))
 
 
 def cmd_restore(args):
@@ -250,23 +251,23 @@ def cmd_restore(args):
     except (OSError, json.JSONDecodeError) as e:
         print(f"Cannot read the backup: {e}")
         sys.exit(1)
-    ok, msg = manager.restore_state(data)
+    ok, msg = backup.restore_state(data)
     print(msg)
     if not ok:
         sys.exit(1)
     if args.apply:
-        ok2, msg2 = manager.apply_config(Store())
+        ok2, msg2 = apply.apply_config(Store())
         print(msg2)
         if not ok2:
             sys.exit(1)
 
 
 def cmd_import_pihy2(args):
-    ok, msg = manager.import_pihy2(args.file)
+    ok, msg = backup.import_pihy2(args.file)
     print(msg)
     if not ok:
         sys.exit(1)
-    conflict = manager.pihy2_conflict()
+    conflict = backup.pihy2_conflict()
     if conflict:
         print(conflict)
     if not args.apply:
@@ -275,7 +276,7 @@ def cmd_import_pihy2(args):
     if conflict:
         print("The imported state was not applied")
         sys.exit(1)
-    ok, msg = manager.apply_config(Store())
+    ok, msg = apply.apply_config(Store())
     print(msg)
     if not ok:
         sys.exit(1)
@@ -295,7 +296,7 @@ def cmd_guard(args):
 
 def cmd_update(args):
     code = args.code or args.code_only
-    ok, msg = manager.update_exitwarden(mihomo=not args.code_only, code=code)
+    ok, msg = deploy.update(mihomo=not args.code_only, code=code)
     print(msg)
     if not ok:
         sys.exit(1)
@@ -394,7 +395,7 @@ def build_parser():
 
     imp = sub.add_parser("import-pihy2", help="take over the state of a pi-hy2 installation")
     imp.add_argument("file", nargs="?", default=None,
-                     help=f"pi-hy2 state file or backup (default: {manager.PIHY2_STATE})")
+                     help=f"pi-hy2 state file or backup (default: {paths.PIHY2_STATE})")
     imp.add_argument("--apply", action="store_true", help="apply the imported state right away")
     imp.set_defaults(func=cmd_import_pihy2)
 
@@ -406,9 +407,8 @@ def build_parser():
 
 
 def main(argv=None):
-    # Logging is set up before any command runs, so that what manager and the other modules log
-    # reaches /var/log/exitwarden/exitwarden.log and stderr. EXITWARDEN_LOG_LEVEL=debug gives
-    # more detail.
+    # Logging is set up before any command runs, so that what the modules log reaches
+    # /var/log/exitwarden/exitwarden.log and stderr. EXITWARDEN_LOG_LEVEL=debug gives more detail.
     setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))
     parser = build_parser()
     args = parser.parse_args(argv)

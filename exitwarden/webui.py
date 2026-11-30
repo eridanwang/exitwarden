@@ -20,7 +20,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import manager, parser, config_gen
+from . import (apply, backup, config_gen, controller, deploy, health, host, killswitch, net,
+               notify, parser, paths, subscription)
 from .log import setup_logging, bind_request_id, get_request_id, get_logger, read_logs
 from .store import Store, state_lock, hash_password, password_is_hashed, verify_password
 
@@ -353,23 +354,23 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed(store):
             return self._err("Not logged in", 401)
         if path == "/api/status":
-            mihomo_st = manager.service_status("mihomo")
-            installed = os.path.exists(manager.MIHOMO_BIN)
+            mihomo_st = host.service_status("mihomo")
+            installed = os.path.exists(paths.MIHOMO_BIN)
             # The exit IP is probed only while mihomo runs: otherwise the request would block until
             # its timeout, exactly when something is broken and the panel has to open at once.
             # Retries and timeout are bounded as well, so that a cold start does not take long.
-            ip = (manager.current_ip(timeout=5, retries=2)
+            ip = (health.current_ip(timeout=5, retries=2)
                   if installed and mihomo_st.get("active") == "active" else "")
             return self._json({
                 "ok": True,
                 "mihomo": mihomo_st,
-                "webui": manager.service_status("exitwarden-web"),
+                "webui": host.service_status("exitwarden-web"),
                 "ip": ip,
                 "installed": installed,
                 # The DNS and VPN conflict warnings that an apply prints. The panel shows them, so
                 # they are seen even when every apply is run by the subscription timer.
-                "warnings": manager.host_conflict_warnings(store.data["settings"]),
-                "kill_switch": manager.kill_switch_status(store.data["settings"]),
+                "warnings": health.host_conflict_warnings(store.data["settings"]),
+                "kill_switch": killswitch.status(store.data["settings"]),
             })
         if path == "/api/delays":
             s = store.data["settings"]
@@ -380,13 +381,13 @@ class Handler(BaseHTTPRequestHandler):
             out = {}
             if nodes:
                 def _probe(n):
-                    return n["id"], manager.clash_delay(names.get(n["id"], n["name"]), s)
+                    return n["id"], controller.delay(names.get(n["id"], n["name"]), s)
                 with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
                     for nid, d in ex.map(_probe, nodes):
                         out[nid] = d
             return self._json({"ok": True, "delays": out})
         if path == "/api/traffic":  # snapshot of the traffic totals and the connections
-            data = manager.clash_connections(store.data["settings"]) or {}
+            data = controller.connections(store.data["settings"]) or {}
             conns = data.get("connections") or []
             top = sorted(conns, key=lambda x: (x.get("upload", 0) + x.get("download", 0)),
                          reverse=True)[:40]
@@ -406,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                                "down_total": data.get("downloadTotal", 0),
                                "count": len(conns), "conns": brief})
         if path == "/api/logs":
-            return self._json({"ok": True, "logs": manager.journal("mihomo", 60)})
+            return self._json({"ok": True, "logs": host.journal("mihomo", 60)})
         if path == "/api/config":  # the config that would be generated, with secrets redacted
             return self._json({"ok": True,
                                "config": config_gen.redact_secrets(store.render_config())})
@@ -529,22 +530,22 @@ class Handler(BaseHTTPRequestHandler):
                     disp = config_gen.display_names(store.nodes_active_first()).get(nid, node["name"])
                 store.save()
                 settings = dict(store.data["settings"])
-            ok, info = manager.clash_select("PROXY", disp, settings)   # network I/O, unlocked
+            ok, info = controller.select("PROXY", disp, settings)   # network I/O, unlocked
             return self._json({"ok": True, "live": ok, "info": info})
 
         if path == "/api/apply":
-            ok, msg = manager.apply_config(self._store(), restart=True)  # subprocess I/O, unlocked
+            ok, msg = apply.apply_config(self._store(), restart=True)  # subprocess I/O, unlocked
             return self._json({"ok": ok, "message": msg})
 
         if path == "/api/service":
             action = body.get("action", "restart")
             if action not in ("restart", "stop", "start"):
                 return self._err("The action must be restart, stop or start")
-            manager.service_action("mihomo", action)
+            host.service_action("mihomo", action)
             return self._json({"ok": True})
 
         if path == "/api/connections/close":
-            return self._json({"ok": manager.clash_close_all(self._store().data["settings"])})
+            return self._json({"ok": controller.close_all(self._store().data["settings"])})
 
         if path == "/api/subs":              # add a subscription, fetch it at once, apply
             url = (body.get("url") or "").strip()
@@ -561,8 +562,8 @@ class Handler(BaseHTTPRequestHandler):
                 store.save()
             # The update timer is installed here as well (repeatable), so that subscriptions are
             # refreshed on a deployment that was not set up by the wizard.
-            manager.install_sub_timer(interval)
-            nodes, errs = manager.fetch_sub_nodes(url)   # 2) unlocked: fetch, which can be slow
+            deploy.install_sub_timer(interval)
+            nodes, errs = subscription.fetch_nodes(url)  # 2) unlocked: fetch, which can be slow
             cnt = 0
             with _lock, state_lock():            # 3) locked: store its nodes, or why there are none
                 store = self._store()
@@ -573,10 +574,10 @@ class Handler(BaseHTTPRequestHandler):
                         store.mark_subscription_error(sid, "; ".join(errs[:2]) or "No nodes found")
                     store.save()
             if not nodes:   # reported in the log and, when a webhook is set, to the webhook
-                manager.notify(self._store().data["settings"], "Subscription update failed",
-                               f"{sub.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                notify.notify(self._store().data["settings"], "Subscription update failed",
+                              f"{sub.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}")
             if cnt:
-                manager.apply_config(self._store())   # 4) unlocked: apply
+                apply.apply_config(self._store())   # 4) unlocked: apply
             return self._json({"ok": True, "sub": sub, "count": cnt, "errors": errs})
 
         if path == "/api/subs/update":       # update one subscription or all of them, then apply
@@ -585,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
             targets = subs if sid == "all" else [s for s in subs if s["id"] == sid]
             total = 0
             for s in targets:
-                nodes, errs = manager.fetch_sub_nodes(s["url"])   # fetched one by one, unlocked
+                nodes, errs = subscription.fetch_nodes(s["url"])  # fetched one by one, unlocked
                 if not nodes:
                     with _lock, state_lock():    # a failure is stored with its reason
                         store = self._store()
@@ -593,8 +594,8 @@ class Handler(BaseHTTPRequestHandler):
                             store.mark_subscription_error(
                                 s["id"], "; ".join(errs[:2]) or "No nodes found")
                             store.save()
-                    manager.notify(self._store().data["settings"], "Subscription update failed",
-                                   f"{s.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                    notify.notify(self._store().data["settings"], "Subscription update failed",
+                                  f"{s.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}")
                     continue
                 with _lock, state_lock():        # locked for the write-back only, not for the fetch
                     store = self._store()
@@ -603,13 +604,13 @@ class Handler(BaseHTTPRequestHandler):
                         store.save()
             applied = ""
             if total:
-                applied = manager.apply_config(self._store())[1]   # applied unlocked
+                applied = apply.apply_config(self._store())[1]   # applied unlocked
             return self._json({"ok": True, "count": total, "applied": applied})
 
         if path == "/api/selftest":          # the self-test only reads, so no lock is held
             probe = body.get("probe_ip", True)
             return self._json({"ok": True,
-                               "result": manager.self_test(store, probe_ip=bool(probe))})
+                               "result": health.self_test(store, probe_ip=bool(probe))})
 
         # Restore the default settings. The controller secret, nodes, subscriptions, rules and the
         # panel password stay.
@@ -626,7 +627,7 @@ class Handler(BaseHTTPRequestHandler):
             # another write cannot lose data silently. Only _lock is taken here: restore_state
             # takes state_lock itself, and that lock cannot be taken a second time by its holder.
             with _lock:
-                ok, msg = manager.restore_state(body.get("state"))
+                ok, msg = backup.restore_state(body.get("state"))
             if not ok:
                 return self._err(msg)
             return self._json({"ok": True, "message": msg})
@@ -637,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             if not body.get("confirm"):
                 return self._err("Uninstalling needs an explicit confirmation (confirm=true)")
             purge = bool(body.get("purge"))
-            ok, msg = manager.spawn_uninstall(purge=purge)   # starts the process, returns at once
+            ok, msg = deploy.spawn_uninstall(purge=purge)   # starts the process, returns at once
             return self._json({"ok": ok, "message": msg, "purge": purge})
 
         return self._err("Not found", 404)
@@ -661,7 +662,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not _mir.lower().startswith("https://"):
                     return self._err("The download mirror must start with https://")
                 try:
-                    manager._resolve_public(urllib.parse.urlparse(_mir).hostname or "")
+                    net.resolve_public(urllib.parse.urlparse(_mir).hostname or "")
                 except Exception as e:
                     return self._err(f"The download mirror must resolve to a public address ({e})")
         timer_hours = None
@@ -757,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "sub_interval_hours" in body:     # hours between subscription updates
                     h = int(body["sub_interval_hours"]) if str(body["sub_interval_hours"]).isdigit() else 12
                     store.data["sub_interval_hours"] = max(1, h)
-                    if os.path.exists(manager.SUB_TIMER):
+                    if os.path.exists(paths.SUB_TIMER):
                         # the timer itself is rewritten after the locks are released
                         timer_hours = store.data["sub_interval_hours"]
                 store.save()
@@ -797,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
         # them would freeze the panel's other writes.
         if settings_saved:
             if timer_hours is not None:
-                manager.install_sub_timer(timer_hours)
+                deploy.install_sub_timer(timer_hours)
             return self._json({"ok": True})
         return self._err("Not found", 404)
 
