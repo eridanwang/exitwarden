@@ -91,7 +91,7 @@ async function selectNode(button) {
     state.auto_select = false;
   }
   render();
-  toast(r.live ? '已切换当前节点（已生效）' : '已选为当前节点，点“应用配置并重启”后生效', 'ok');
+  toast(r.live ? '已切换当前节点（已生效）' : '已选为当前节点，点“应用配置”后生效', 'ok');
 }
 
 /** Shows the nodes in the order of `ids` at once, then saves that order. */

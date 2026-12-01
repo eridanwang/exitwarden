@@ -130,7 +130,7 @@ Pass:
   `AF_INET6` and `AF_NETLINK` only.
 
 The sandboxed services still do their work. Do: in the panel, tick gateway mode (开启全屋网关模式)
-on the Settings tab, save (保存设置) and apply (应用配置并重启); then
+on the Settings tab, save (保存设置) and apply (应用配置); then
 
 ```bash
 sysctl net.ipv4.ip_forward
@@ -246,7 +246,7 @@ conflicts" line and the panel's banner warn that cloudflared runs without coexis
 
 Do: open `http://<address of the Pi>:8088` on the desktop computer and on the phone, and log in.
 On each: open every tab; select a node; press (测速); change the log level (日志级别), save
-(保存设置) and apply (应用配置并重启); move a node, by dragging on the desktop and with the arrow
+(保存设置) and apply (应用配置); move a node, by dragging on the desktop and with the arrow
 buttons on the phone; watch the Traffic tab (流量); on the Tools tab (工具) run the self-test
 (运行自检) and the leak self-test (运行泄漏自检).
 

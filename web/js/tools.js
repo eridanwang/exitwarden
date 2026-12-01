@@ -69,7 +69,7 @@ async function runSelfTest() {
 }
 
 async function restoreDefaults() {
-  if (!confirm('把“设置”恢复为出厂默认？\n会重置设置页各项与分流预设、兜底策略；不影响节点、订阅、路由规则与面板密码。\n恢复后需点“应用配置并重启”才生效。')) return;
+  if (!confirm('把“设置”恢复为出厂默认？\n会重置设置页各项与分流预设、兜底策略；不影响节点、订阅、路由规则与面板密码。\n恢复后需点“应用配置”才生效。')) return;
   const r = await api('POST', '/api/restore-defaults');
   if (report(r, r.message || '已恢复默认设置')) await loadState();
 }
@@ -108,14 +108,14 @@ async function restoreFromFile(event) {
     return;
   }
   const r = await api('POST', '/api/restore', { state: backup });
-  if (report(r, '已恢复，记得“应用配置并重启”')) await loadState();
+  if (report(r, '已恢复，记得“应用配置”')) await loadState();
   input.value = '';
 }
 
 async function uninstall() {
   const purge = el('uninstall-purge').checked;
   const question = purge
-    ? '【高危】将卸载 exitwarden，并删除二进制、配置与全部状态（节点 / 订阅 / 设置，不可恢复）。\n\n确定继续？'
+    ? '【高危】将卸载 exitwarden，并删除全部状态（节点 / 订阅 / 设置，不可恢复），以及 exitwarden 安装的 mihomo 二进制和配置。\n\n确定继续？'
     : '将卸载 exitwarden（停止并移除 mihomo 与面板服务），保留 /etc/exitwarden 状态以便重装。\n\n确定继续？';
   if (!confirm(question)) return;
   if (purge && !confirm('再次确认：purge 会彻底删除所有节点 / 订阅 / 设置，且无法恢复。仍要继续？')) return;

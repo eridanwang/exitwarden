@@ -34,6 +34,7 @@ Modules:
     api_input     panel API: the request body and its fields, refused with the reason when malformed
     api_state     panel API: state, status, config preview and diff, rule tester, export, backup,
                   restore
+    api_leak      panel API: the kill switch's pause and history, the leak self-test
     api_nodes     panel API: nodes, the selected exit, latency, subscriptions
     api_settings  panel API: routing rules, settings, panel access, webhook test
     api_ops       panel API: apply, controller secret, service, connections, traffic, logs,

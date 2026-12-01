@@ -146,7 +146,7 @@ coexistence.
 | **Settings** (设置) | Every setting (see [Settings](#settings)), saved with (保存设置); panel access (面板访问): port, listen address, password, HTTPS and the certificate's fingerprint, saved with (保存面板设置), and a button that ends every session (结束所有会话) |
 | **Tools** (工具) | Preview the config (预览生成的配置), export the node links (导出节点链接), show exitwarden's own log (系统日志), restart or stop mihomo, make a new controller secret (更换控制器密钥); the config diff (配置差异); the rule tester (规则测试); the self-test (运行自检), restore defaults (恢复默认设置), download a backup (下载备份) and restore one (从文件恢复); the leak self-test (运行泄漏自检), pausing and resuming the kill switch, and the gate's history (闸门记录); uninstall (卸载 exitwarden), optionally with purge |
 
-A saved change takes effect when you apply: press the button at the top right (应用配置并重启).
+A saved change takes effect when you apply: press the button at the top right (应用配置).
 The config is checked with `mihomo -t` first, and one that fails the check **does not replace**
 the config in use. mihomo then loads the config with a reload through its controller, which keeps
 open connections going; despite the button's label it is restarted only when it does not run or
@@ -786,7 +786,7 @@ change.
   `sysctl -w`, to reset them).
 - The state in `/etc/exitwarden` stays, and installing again picks it up.
 
-With `--purge`, the tick (同时删除二进制、配置与 /etc/exitwarden 状态) in the panel, the state,
+With `--purge`, the tick (同时删除 exitwarden 安装的二进制和配置，以及 /etc/exitwarden 状态) in the panel, the state,
 `/opt/exitwarden` and the `exitwarden` command go too, and the mihomo binary and `/etc/mihomo`
 when exitwarden created them. A binary or a directory that was there before stays, without
 exitwarden's files. What exitwarden created is recorded in `/etc/exitwarden/installed.json`; a host

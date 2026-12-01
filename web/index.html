@@ -58,7 +58,7 @@
       <span id="st-guard" class="pill hidden"></span>
       <button class="btn ghost" data-action="status-refresh">刷新</button>
       <button class="btn ghost" data-action="logout">退出</button>
-      <button class="btn primary" data-action="apply">应用配置并重启</button>
+      <button class="btn primary" data-action="apply">应用配置</button>
     </div>
   </header>
 
@@ -200,7 +200,7 @@
           <p class="muted small">开启后两种用法：<br>
             <b>① 最稳（推荐）</b>：在设备上把 HTTP/SOCKS 代理填成 <code><span id="gw-ip">树莓派IP</span>:<span id="gw-port">7890</span></code>，即开即用。<br>
             <b>② 进阶</b>：把设备的<b>网关指向树莓派</b>做透明代理（已自动配置 IP 转发与宽松反向路径过滤；依赖 TUN 转发能力，设好后请用该设备打开测 IP 网站确认走了代理）。<br>
-            改完点“应用配置并重启”。</p>
+            改完点“应用配置”。</p>
         </fieldset>
         <fieldset>
           <legend>断网保护</legend>
@@ -214,7 +214,7 @@
           <label class="row"><input id="set-ksfailover" type="checkbox"> 当前节点失效时，先切换到其它能用的节点，都不能用才阻断</label>
           <p class="muted small">按上述间隔检测出口节点。连续失败达到设定次数后，除局域网流量外的所有连接都会被拒绝，包括规则里设为直连的流量；之后第一次检测成功即解除阻断。
             阻断期间，本面板、SSH 以及局域网内的其它设备仍可访问。
-            保存后点“应用配置并重启”。</p>
+            保存后点“应用配置”。</p>
         </fieldset>
         <fieldset>
           <legend>防泄漏</legend>
@@ -240,7 +240,7 @@
           <label>预期出口（每行一个 IP 或网段；留空=不限制；出口 IP 不在其中时断网保护阻断）
             <textarea id="set-expectedexit" rows="2" placeholder="203.0.113.7"></textarea></label>
           <label>STUN 服务器（泄漏自检比较 UDP 出口用）<input id="set-stun" type="text"></label>
-          <p class="muted small">绕过代理的网段不经过代理，对方会看到本机真实 IP，只填确实需要直连的网段。保存后点“应用配置并重启”。</p>
+          <p class="muted small">绕过代理的网段不经过代理，对方会看到本机真实 IP，只填确实需要直连的网段。保存后点“应用配置”。</p>
         </fieldset>
         <fieldset>
           <legend>DNS</legend>
@@ -355,11 +355,11 @@
           <button class="btn" data-action="backup-download">下载备份</button>
           <label class="btn file-pick">从文件恢复<input id="restore-file" type="file" accept="application/json,.json"></label>
         </div>
-        <p class="muted small">备份含全部节点/订阅/规则/设置（含明文密码，妥善保管）。恢复会覆盖当前状态（经清洗后写入），恢复后需点右上角“应用配置并重启”。
+        <p class="muted small">备份含全部节点/订阅/规则/设置（含明文密码，妥善保管）。恢复会覆盖当前状态（经清洗后写入），恢复后需点右上角“应用配置”。
           已设面板密码时，恢复不会改动本面板自身的监听端口、监听地址和密码；不是 exitwarden 备份的文件会被拒绝。</p>
         <div id="selftest-out" class="selftest hidden"></div>
         <p class="muted small">“运行自检”体检当前<b>安装 / 服务 / 配置 / 节点 / 出口</b>是否正常，逐项给出通过/警告/失败。
-          “恢复默认设置”把<b>设置页各项与分流预设、兜底策略</b>恢复出厂值（<b>不影响</b>节点、订阅、路由规则、面板密码与 clash 密钥），恢复后需点右上角“应用配置并重启”才生效。</p>
+          “恢复默认设置”把<b>设置页各项与分流预设、兜底策略</b>恢复出厂值（<b>不影响</b>节点、订阅、路由规则、面板密码与 clash 密钥），恢复后需点右上角“应用配置”才生效。</p>
       </fieldset>
 
       <!-- Leak self-test, and the kill switch's pause and history (js/leak.js) -->
@@ -387,12 +387,12 @@
       <!-- Dangerous actions -->
       <fieldset class="mt-18 danger-zone">
         <legend>危险操作</legend>
-        <label class="row"><input id="uninstall-purge" type="checkbox"> <span>同时删除二进制、配置与 <code>/etc/exitwarden</code> 状态（--purge，<b>不可恢复</b>）</span></label>
+        <label class="row"><input id="uninstall-purge" type="checkbox"> <span>同时删除 exitwarden 安装的二进制和配置，以及 <code>/etc/exitwarden</code> 状态（--purge，<b>不可恢复</b>）</span></label>
         <div class="bar mt-8">
           <button class="btn danger" data-action="uninstall">卸载 exitwarden</button>
         </div>
         <p class="muted small">卸载会停止并移除 mihomo 与面板服务、撤销开机自启与网关转发持久化。卸载在<b>后台独立进程</b>执行，<b>本面板随即下线</b>。
-          勾选 purge 还会删除二进制、配置与全部状态（节点 / 订阅 / 设置）；默认不勾选则保留 <code>/etc/exitwarden</code> 状态，便于重装恢复。</p>
+          勾选 purge 还会删除全部状态（节点 / 订阅 / 设置），以及 exitwarden 安装的 mihomo 二进制和配置；安装前已有的 mihomo 不受影响。默认不勾选则保留 <code>/etc/exitwarden</code> 状态，便于重装恢复。</p>
       </fieldset>
     </section>
   </main>

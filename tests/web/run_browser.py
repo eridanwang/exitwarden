@@ -972,7 +972,7 @@ class Run:
         body = self.wait_sent("restoring sends the file's state", "POST", "/api/restore", since)
         self.check("as it is in the file, after a question",
                    body == {"state": saved} and self.dialog_since(asked) == ["确认用该备份覆盖当前状态？"])
-        self.toast("restoring says to apply the config", "已恢复，记得“应用配置并重启”")
+        self.toast("restoring says to apply the config", "已恢复，记得“应用配置”")
         self.wait("the file field is emptied for the next file", "document.getElementById('restore-file').value === ''")
         self.page.accept = False
         since = self.mark()
