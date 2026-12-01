@@ -1,11 +1,18 @@
 // The node list, on the nodes tab: choosing the exit (a node, or AUTO), the order of the nodes
-// (buttons and drag and drop), deleting a node, and latency tests.
+// (buttons and drag and drop), the local edits of a subscription's node, deleting a node, and
+// latency tests.
 
 import { api } from './api.js';
 import { defineActions, el, report, toast } from './dom.js';
 import { delayClass, delayText, esc } from './format.js';
 import { icon } from './icons.js';
 import { loadState, onStateLoaded, state } from './state.js';
+import { editedFields } from './subinfo.js';
+
+/** Whether the user has edited fields of this subscription's node, which a refresh keeps. */
+function hasLocalEdits(node) {
+  return Boolean(node.local_edits && Object.keys(node.local_edits).length);
+}
 
 let delays = {};                 // node id -> latency from the last test
 
@@ -21,6 +28,7 @@ function tagsOf(node) {
     const sub = (state.subscriptions || []).find((s) => s.id === node.sub);
     tags.push('订阅:' + (sub ? sub.name : node.sub));
   }
+  if (hasLocalEdits(node)) tags.push('本地修改');
   if (node.obfs) tags.push('混淆:' + node.obfs);
   if (node.ports) tags.push('端口跳跃:' + node.ports);
   if (node.skip_cert_verify) tags.push('跳过证书校验');
@@ -44,6 +52,8 @@ function rowHtml(node) {
         data-step="-1">${icon('arrow-up')}</button>
       <button class="btn small" title="下移" aria-label="下移" data-action="node-move" data-id="${id}"
         data-step="1">${icon('arrow-down')}</button>
+      ${hasLocalEdits(node) ? `<button class="btn small" title="撤销本地修改，恢复为订阅中的值"
+        data-action="node-revert" data-id="${id}">撤销修改</button>` : ''}
       <button class="btn small" data-action="node-edit" data-id="${id}">编辑</button>
       <button class="btn small danger" data-action="node-delete" data-id="${id}">删除</button>
     </div>`;
@@ -161,6 +171,18 @@ async function deleteNode(button) {
   report(r, '已删除，记得“应用配置”');
 }
 
+// A refresh of the subscription keeps the fields the user edited; dropping the edits gives the
+// node the subscription's values again.
+async function revertNode(button) {
+  const id = button.dataset.id;
+  const node = state.nodes.find((n) => n.id === id);
+  const fields = node ? editedFields(node).join('、') : '';
+  if (!confirm(`撤销节点「${node ? node.name : id}」的本地修改（${fields}），恢复为订阅中的值？`)) return;
+  const r = await api('POST', '/api/nodes/revert/' + id);
+  await loadState();
+  report(r, '已恢复为订阅中的值，记得“应用配置”');
+}
+
 async function testDelays() {
   toast('测速中…');
   const r = await api('GET', '/api/delays');
@@ -180,6 +202,7 @@ export function init() {
     'node-select': selectNode,
     'node-move': moveByStep,
     'node-delete': deleteNode,
+    'node-revert': revertNode,
     'nodes-test': testDelays,
   });
 }

@@ -188,7 +188,11 @@ def cmd_sub(args):
             print("No subscriptions")
         for s in subs:
             print(f"  {s['id']}  {s['name']}  nodes: {s['count']}  "
-                  f"updated: {s['updated'] or 'never'}\n      {s['url']}")
+                  f"updated: {s['updated'] or 'never'}")
+            usage = subscription.usage_text(s.get("usage") or {})
+            if usage:
+                print(f"      {usage}")
+            print(f"      {s['url']}")
         return
     # As in the panel, slow I/O (fetching, applying) stays outside state_lock, which covers only
     # reading, changing and saving the state. The lock is shared between processes (fcntl), so a
@@ -204,15 +208,17 @@ def _apply_outside_lock() -> bool:
 
 def _cmd_sub_mutate(args, action):
     if action == "add":
-        nodes, errs = subscription.fetch_nodes(args.url) if args.url else (
+        usage = {}
+        nodes, errs = subscription.fetch_nodes(args.url, usage) if args.url else (
             [], ["No subscription URL was given"])
         with state_lock():
             store = Store()
             sub = store.add_subscription(args.name or "Subscription", args.url)
             if nodes:
-                cnt = store.set_subscription_nodes(sub["id"], nodes)
+                cnt = store.set_subscription_nodes(sub["id"], nodes, usage)
             else:                       # the reason is stored, for the panel to show
-                store.mark_subscription_error(sub["id"], "; ".join(errs[:2]) or "No nodes found")
+                store.mark_subscription_error(sub["id"], "; ".join(errs[:2]) or "No nodes found",
+                                              usage)
                 cnt = 0
             store.save()
         for e in errs[:3]:
@@ -231,25 +237,11 @@ def _cmd_sub_mutate(args, action):
         targets = subs if target == "all" else [s for s in subs if s["id"] == target]
         total = 0
         for s in targets:
-            nodes, errs = subscription.fetch_nodes(s["url"])  # fetched without the lock
-            if not nodes:
+            count, errs = subscription.update(s["id"])    # fetched without the lock
+            if not count:
                 for e in errs[:2]:
                     print("  " + e)
-                with state_lock():                        # a failure is stored with its reason
-                    store = Store()
-                    if store.get_subscription(s["id"]):
-                        store.mark_subscription_error(
-                            s["id"], "; ".join(errs[:2]) or "No nodes found")
-                        store.save()
-                notify.notify(Store().data["settings"], "Subscription update failed",
-                              f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}",
-                              event="subscription")
-                continue
-            with state_lock():                            # the lock covers the write-back only
-                store = Store()
-                if store.get_subscription(s["id"]):
-                    total += store.set_subscription_nodes(s["id"], nodes)
-                    store.save()
+            total += count
         if target == "all":
             print(f"Processed {len(targets)} subscription(s) and updated {total} node(s)")
         else:

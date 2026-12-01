@@ -57,6 +57,18 @@ def put_node(req, nid):
         return req.json({"ok": True, "node": node})
 
 
+def post_node_revert(req, nid):
+    """POST /api/nodes/revert/<id>: drop the local edits of a subscription's node, which takes
+    the subscription's values again."""
+    with req.locked():
+        store = req.store()
+        node = store.drop_local_edits(nid)
+        if not node:
+            return req.error("The node does not exist", 404)
+        store.save()
+        return req.json({"ok": True, "node": node})
+
+
 def delete_node(req, nid):
     """DELETE /api/nodes/<id>."""
     with req.locked():
@@ -127,15 +139,16 @@ def post_subs(req):
     # The update timer is installed here as well (repeatable), so that subscriptions are
     # refreshed on a deployment that was not set up by the wizard.
     deploy.install_sub_timer(interval)
-    nodes, errs = subscription.fetch_nodes(url)  # 2) unlocked: fetch, which can be slow
+    usage = {}
+    nodes, errs = subscription.fetch_nodes(url, usage)  # 2) unlocked: fetch, which can be slow
     cnt = 0
     with req.locked():                   # 3) locked: store its nodes, or why there are none
         store = req.store()
         if store.get_subscription(sid):
             if nodes:
-                cnt = store.set_subscription_nodes(sid, nodes)
+                cnt = store.set_subscription_nodes(sid, nodes, usage)
             else:
-                store.mark_subscription_error(sid, "; ".join(errs[:2]) or "No nodes found")
+                store.mark_subscription_error(sid, "; ".join(errs[:2]) or "No nodes found", usage)
             store.save()
     if not nodes:   # reported in the log and, when a webhook is set, to the webhook
         notify.notify(req.store().data["settings"], "Subscription update failed",
@@ -153,13 +166,14 @@ def post_subs_update(req):
     targets = subs if sid == "all" else [s for s in subs if s["id"] == sid]
     total = 0
     for s in targets:
-        nodes, errs = subscription.fetch_nodes(s["url"])  # fetched one by one, unlocked
+        usage = {}
+        nodes, errs = subscription.fetch_nodes(s["url"], usage)  # fetched one by one, unlocked
         if not nodes:
             with req.locked():           # a failure is stored with its reason
                 store = req.store()
                 if store.get_subscription(s["id"]):
                     store.mark_subscription_error(
-                        s["id"], "; ".join(errs[:2]) or "No nodes found")
+                        s["id"], "; ".join(errs[:2]) or "No nodes found", usage)
                     store.save()
             notify.notify(req.store().data["settings"], "Subscription update failed",
                           f"{s.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}",
@@ -168,7 +182,7 @@ def post_subs_update(req):
         with req.locked():               # locked for the write-back only, not for the fetch
             store = req.store()
             if store.get_subscription(s["id"]):
-                total += store.set_subscription_nodes(s["id"], nodes)
+                total += store.set_subscription_nodes(s["id"], nodes, usage)
                 store.save()
     applied = ""
     if total:

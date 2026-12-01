@@ -174,7 +174,7 @@ def _decode_body(data: bytes) -> str:
 
 
 def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
-               _max_redirects: int = 5) -> str:
+               _max_redirects: int = 5, headers: dict | None = None) -> str:
     """Fetch the content of a subscription. This is a server-side request made by a root process,
     so it is guarded against SSRF:
 
@@ -182,6 +182,7 @@ def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
     addresses that passed, so nothing can be resolved differently between the check and the
     connect (DNS rebinding). Redirects are followed up to a limit and each target is checked
     again. A body over the size limit is an error; it is not cut off silently.
+    `headers`, when given, receives the headers of the final answer, with names in lower case.
     """
     for _ in range(_max_redirects + 1):
         parts = urllib.parse.urlsplit(url)
@@ -213,6 +214,8 @@ def fetch_text(url: str, timeout: int = 30, max_bytes: int = 8 * 1024 * 1024,
                 continue                       # the next hop is resolved, checked and pinned again
             if resp.status != 200:
                 raise ValueError(f"The subscription returned HTTP {resp.status}")
+            if headers is not None:
+                headers.update((name.lower(), value) for name, value in resp.getheaders())
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise ValueError("The subscription content exceeds the size limit")

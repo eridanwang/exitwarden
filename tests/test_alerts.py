@@ -9,7 +9,7 @@ from exitwarden import __main__ as cli
 from exitwarden import deploy, notify, subscription
 
 
-def fetch_nothing(url):
+def fetch_nothing(url, usage=None):
     """A subscription fetch that gets no node."""
     return [], ["Fetch failed: no route to the host"]
 

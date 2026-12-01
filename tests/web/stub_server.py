@@ -8,7 +8,8 @@ given; the password is "stub-password". tests/web/run_browser.py imports it and 
 
 It serves web/ with the security headers of the real panel, its Content Security Policy
 included, and answers every request the panel makes from a state in memory: nodes of every
-protocol, two subscriptions, rules and presets, settings with the kill switch on; a status with
+protocol, two subscriptions with their traffic and expiry and a node of one edited by the user,
+rules and presets, settings with the kill switch on; a status with
 two host warnings; traffic, logs, a self-test result and a config preview. Writes change that
 state, so the page shows what it saved, and every API request is recorded with its body. Like the
 real panel it wants a token for the API and the X-Requested-With header on each request. Nothing
@@ -67,6 +68,11 @@ WARNINGS = [
     "hijack list in the settings when this host runs its own resolver",
     "Another VPN interface is up (wg0), and its routes may bypass the TUN device",
 ]
+
+# The traffic and expiry figures of the subscriptions: 12 GB used of 100 GB, an expiry to come,
+# and one that has passed.
+USAGE = {"upload": 2 * 1024 ** 3, "download": 10 * 1024 ** 3, "total": 100 * 1024 ** 3, "expire": 1800043200}
+EXPIRED = 1700000000
 
 DELAYS = {"n1": 86, "n2": 243, "n3": 618, "n4": None, "n5": 1210, "n6": 0, "n7": 402, "n8": None, "n9": 132}
 
@@ -139,15 +145,18 @@ def initial_state() -> dict:
              "username": "home", "password": "home-pass", "tls": False, "dialer_proxy": "n1"},
             {"id": "n8", "type": "http", "name": "US Office", "server": "198.51.100.8", "port": 8080,
              "username": "", "password": "", "tls": True, "dialer_proxy": "n2"},
+            # A node of a subscription that the user has renamed: local_edits holds the
+            # subscription's values of the edited fields.
             {"id": "n9", "type": "hysteria2", "name": "Taipei", "server": "tw.example.net", "port": 443,
-             "password": "sub-pass", "sub": "s1"},
+             "password": "sub-pass", "sub": "s1", "local_edits": {"name": "TW-01"}},
         ],
         "subscriptions": [
             {"id": "s1", "name": "Main subscription",
              "url": "https://sub.example.com/api/v1/client/subscribe?token=0123456789abcdef",
-             "updated": "2026-11-30 08:00", "count": 1, "last_error": ""},
+             "updated": "2026-11-30 08:00", "count": 1, "last_error": "", "usage": dict(USAGE)},
             {"id": "s2", "name": "Backup subscription", "url": "https://backup.example.org/sub",
-             "updated": "2026-11-29 20:00", "count": 0, "last_error": "HTTP 502 from backup.example.org"},
+             "updated": "2026-11-29 20:00", "count": 0, "last_error": "HTTP 502 from backup.example.org",
+             "usage": {"expire": EXPIRED}},
         ],
         "rules": [
             {"value": "google.com", "type": "auto", "policy": "PROXY"},
@@ -306,6 +315,12 @@ class Backend:
             return 200, {"ok": True}
         if path == "/api/connections/close":
             return 200, {"ok": True}
+        if path.startswith("/api/nodes/revert/"):
+            node = self.node(path.rsplit("/", 1)[-1])
+            if not node:
+                return 404, {"ok": False, "error": "The node does not exist"}
+            node.update(node.pop("local_edits", {}))
+            return 200, {"ok": True, "node": node}
         if path == "/api/subs":
             url = str(body.get("url") or "").strip()
             if not url.lower().startswith(("http://", "https://")):
