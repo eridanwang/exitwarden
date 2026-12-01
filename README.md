@@ -377,9 +377,14 @@ takeover from pi-hy2.
 
 ```bash
 python3 tests/netlab/run.py            # every scenario, about five minutes
-python3 tests/netlab/run.py --list     # the scenario names
+python3 tests/netlab/run.py --list     # the scenario names, in run order
 python3 tests/netlab/run.py NAME ...   # only these
 ```
+
+A scenario is a function in one of the modules `tests/netlab/scen_*.py`, one per area (configs
+checked by mihomo, deployment, kill switch, network, panel), registered with
+`@scenario(order=N)`; the scenarios run in the order of those numbers. The helpers they share are
+in `tests/netlab/common.py`.
 
 Run it as an unprivileged user on Linux. It needs user namespaces and the commands `unshare`,
 `nsenter`, `ip`, `nft` and `openssl`, and it downloads mihomo once into `.netlab/`. The panel
