@@ -71,11 +71,11 @@ def _id_num(id_str) -> int:
     return int(m.group(1)) if m else 0
 
 
-# The safe form of an id: letters, digits, _ and - only. A malicious backup or a hand-edited state
-# can carry an id with quotes and brackets (x');evil// for example), which would be stored XSS in
-# the panel's inline onclick handlers. migrate_state, the one place every loaded state passes
-# through, reissues an id that does not match as n<N> or s<N>; that is more dependable than
-# escaping at every use in the panel.
+# The safe form of an id: letters, digits, _ and - only. Ids go unencoded into API paths and into
+# the panel's data-id attributes, and a malicious backup or a hand-edited state can carry one with
+# quotes, slashes or brackets. migrate_state, the one place every loaded state passes through,
+# reissues an id that does not match as n<N> or s<N>; that is more dependable than escaping at
+# every use.
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")     # used with fullmatch
 
 # The panel password is stored as a salted PBKDF2 hash,

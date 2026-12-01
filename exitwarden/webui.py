@@ -78,15 +78,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         # Security headers, as defence in depth: no framing (clickjacking), no MIME sniffing, no
-        # Referer passed on, and a CSP limited to the panel's own origin. Scripts and styles need
-        # 'unsafe-inline' for the panel's inline onclick and style attributes; its esc() escapes
-        # what is inserted there.
+        # Referer passed on, and a CSP that allows scripts and styles from the panel's own files
+        # only. The panel has no inline script, handler or style attribute, so markup that ends up
+        # in the page cannot run code.
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                         "default-src 'self'; script-src 'self'; "
+                         "style-src 'self'; img-src 'self' data:; "
                          "connect-src 'self'; object-src 'none'; base-uri 'none'; "
                          "frame-ancestors 'none'")
         self.end_headers()

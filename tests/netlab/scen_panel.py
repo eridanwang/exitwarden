@@ -27,13 +27,14 @@ def panel_in_browser(ctx):
         {"name": "kill switch pill", "do": "document.getElementById('st-guard').textContent"},
         {"name": "mihomo pill", "do": "document.getElementById('st-mihomo').textContent"},
     ]
-    for tab in ("rules", "traffic", "settings", "tools", "nodes"):
-        steps += [{"name": f"open {tab}", "do": f"(switchTab('{tab}'), true)"},
-                  {"name": f"{tab} shown", "wait": shown.format("tab-" + tab)}]
+    tab = "document.querySelector('.tab[data-tab=\"{}\"]').click()"
+    for name in ("rules", "traffic", "settings", "tools", "nodes"):
+        steps += [{"name": f"open {name}", "do": f"({tab.format(name)}, true)"},
+                  {"name": f"{name} shown", "wait": shown.format("tab-" + name)}]
     steps += [
-        {"name": "presets", "do": "(switchTab('rules'), document.getElementById('preset-list').textContent)"},
-        {"name": "kill switch box", "do": "(switchTab('settings'), document.getElementById('set-killswitch').checked)"},
-        {"name": "start self-test", "do": "(switchTab('tools'), runSelfTest(), true)"},
+        {"name": "presets", "do": f"({tab.format('rules')}, document.getElementById('preset-list').textContent)"},
+        {"name": "kill switch box", "do": f"({tab.format('settings')}, document.getElementById('set-killswitch').checked)"},
+        {"name": "start self-test", "do": f"({tab.format('tools')}, document.getElementById('btn-selftest').click(), true)"},
         {"name": "self-test finished", "timeout": 90,
          "wait": "document.getElementById('selftest-out').textContent.includes('Kill switch')"},
         {"name": "self-test", "do": "document.getElementById('selftest-out').textContent"},

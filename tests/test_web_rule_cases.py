@@ -8,7 +8,7 @@ import json
 import os
 
 from tests import support
-from exitwarden import config_gen
+from exitwarden import rules
 
 CASES = os.path.join(support.REPO, "tests", "web", "rule_cases.json")
 
@@ -22,7 +22,7 @@ class RulePreviewCasesTest(support.TestCase):
         for case in cases:
             name = "%r as %r" % (case["value"], case["type"])
             try:
-                got = list(config_gen.classify_rule(case["value"], case["type"]))
+                got = list(rules.classify_rule(case["value"], case["type"]))
             except ValueError as e:
                 got = "refused: %s" % e
             if "error" in case:
