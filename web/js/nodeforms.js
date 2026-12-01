@@ -5,7 +5,7 @@ import { closeDialog, defineActions, el, openDialog, report, toast } from './dom
 import { esc } from './format.js';
 import { icon } from './icons.js';
 import {
-  CHAIN_TYPES, TLS_TYPES, UDP_TYPES, chainNode, fieldsFor, nodePatch, transportSupported,
+  CHAIN_TYPES, TLS_TYPES, TRANSPORTS, UDP_TYPES, chainNode, fieldsFor, nodePatch, transportSupported,
 } from './nodefields.js';
 import { loadState, state } from './state.js';
 
@@ -146,8 +146,9 @@ function openEdit(button) {
 async function saveEdit(button) {
   const inputs = [...el('modal-card').querySelectorAll('input[data-field]')];
   const network = inputs.find((input) => input.dataset.field === 'network');
-  if (network && !transportSupported(network.value)) {
-    toast('传输只支持 tcp/ws/grpc/httpupgrade', 'err');
+  const node = state.nodes.find((n) => n.id === button.dataset.id) || {};
+  if (network && !transportSupported(node.type, network.value)) {
+    toast('传输只支持 ' + (TRANSPORTS[node.type] || ['tcp']).join('/'), 'err');
     return;
   }
   const patch = nodePatch(inputs.map((input) => [input.dataset.field, input.value]));

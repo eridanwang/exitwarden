@@ -10,9 +10,10 @@ Run it from the top of the repository, without network and as an unprivileged us
 It serves the panel with tests/web/stub_server.py on a loopback port and drives the browser with
 tests/netlab/browser.py. It logs in, opens every tab and uses every button and form of the page:
 it selects, adds, edits, reorders (with the buttons and by dragging) and deletes nodes, manages
-subscriptions, edits and saves the rules, ticks presets, saves the settings, watches the traffic,
-runs the self-test, previews the config, downloads a backup and restores it, logs out, and
-finally uninstalls. Each check prints a line. The run fails when a check does not hold, on an
+subscriptions, edits and saves the rules, ticks presets, saves the settings, sends a test
+notification, switches HTTPS on and off, watches the traffic, runs the self-test, previews the
+config and its diff, tests a rule, makes a new controller secret, downloads a backup and restores
+it, logs out, ends every session, and finally uninstalls. Each check prints a line. The run fails when a check does not hold, on an
 uncaught script error or a console error, on a Content Security Policy violation, on a file of the
 page that does not load, on an error answer that no check asked for, on a request that the stub
 refused, and when a button of the page (an element with data-action) was never used.
@@ -403,9 +404,10 @@ class Run:
             since = self.mark()
             self.click(f'[data-action="node-select"][data-id="{target}"]')
             body = self.wait_sent(f"selecting {target} is sent", "POST", "/api/active", since)
-            self.check(f"{target} is the one selected entry", body == {"id": target} and self.js(
-                f"{count_of('#node-list .node.active')} === 1 && "
-                f"document.querySelector('{marked}').classList.contains('active')"))
+            self.check(f"{target} is sent as the selection", body == {"id": target}, body)
+            # The request reaches the stub before its answer reaches the page, which renders then.
+            self.wait(f"{target} is the one selected entry", f"{count_of('#node-list .node.active')} === 1 && "
+                      f"document.querySelector('{marked}').classList.contains('active')")
         self.toast("a selection that the controller took says it is live", "已切换当前节点（已生效）")
 
     def node_order_changes(self) -> None:
@@ -509,9 +511,9 @@ class Run:
                            "document.getElementById(id) ? document.getElementById(id).checked ?? 'select' : null)")
         self.check("and the switches vmess has", switches == [False, True, True, None, None], switches)
         since = self.mark()
-        self.fill('#modal input[data-field="network"]', "h2")
+        self.fill('#modal input[data-field="network"]', "xhttp")
         self.click('[data-action="node-save"]')
-        self.toast("a transport the server cannot render is refused", "传输只支持 tcp/ws/grpc/httpupgrade")
+        self.toast("a transport the protocol does not have is refused", "传输只支持 tcp/ws/httpupgrade/grpc/h2/http")
         self.not_sent("and nothing is saved", "PUT", "/api/nodes/n3", since, 0.2)
         for field, value in (("name", "Singapore gRPC"), ("port", "9443"), ("alpn", "h2, http/1.1"),
                              ("network", "grpc")):
@@ -772,23 +774,27 @@ class Run:
         self.click('[data-action="status-refresh"]')
         self.wait("and its pill is back", f"{visible('#st-guard')} && {text_of('#st-guard')} === '断网保护: 放行'")
 
+        self.notifications()
         saved, refused = "面板设置已保存", "失败：Without a panel password"
+        short = "失败：The panel password must have at least 10 characters"
         for name, change, expected, toast in (
+                ("a password shorter than 10 characters is refused with the reason", {"#web-pw": "short-pw"},
+                 {"port": 8088, "bind": "0.0.0.0", "password": "short-pw", "https": False}, short),
                 ("a typed password is sent", {"#web-pw": "second-password"},
-                 {"port": 8088, "bind": "0.0.0.0", "password": "second-password"}, saved),
+                 {"port": 8088, "bind": "0.0.0.0", "password": "second-password", "https": False}, saved),
                 ("removing the password while open to the network is refused", {"#web-pw-clear": True},
-                 {"port": 8088, "bind": "0.0.0.0", "password": ""}, refused),
+                 {"port": 8088, "bind": "0.0.0.0", "password": "", "https": False}, refused),
                 ("removing it on loopback is saved", {"#web-bind": "127.0.0.1"},
-                 {"port": 8088, "bind": "127.0.0.1", "password": ""}, saved),
+                 {"port": 8088, "bind": "127.0.0.1", "password": "", "https": False}, saved),
                 ("a password and the open address are saved together",
                  {"#web-bind": "0.0.0.0", "#web-pw": stub_server.PASSWORD},
-                 {"port": 8088, "bind": "0.0.0.0", "password": stub_server.PASSWORD}, saved)):
+                 {"port": 8088, "bind": "0.0.0.0", "password": stub_server.PASSWORD, "https": False}, saved)):
             for field, value in change.items():
                 if isinstance(value, bool):
                     self.tick(field, value)
                 else:
                     self.fill(field, value)
-            if toast == refused:
+            if toast in (refused, short):
                 self.expect_error(400, "/api/webui")
             since = self.mark()
             self.click('[data-action="access-save"]')
@@ -804,6 +810,52 @@ class Run:
                            and self.js("document.getElementById('web-pw-clear').checked") is False)
         self.wait("with a password the hint says so, and the field is emptied",
                   f"{text_of('#web-pw-hint')} === '当前已设密码' && document.getElementById('web-pw').value === ''")
+        self.https_switch()
+
+    def notifications(self) -> None:
+        """The notifications fieldset: the format, the events, the Telegram chat and a test message."""
+        self.check("the chat field is hidden while the format is not telegram",
+                   self.js("document.getElementById('set-webhook-format').value") == "json"
+                   and self.js(visible("#webhook-chat-row")) is False)
+        events = self.js(each("#set-webhook-events input", "[e.value, e.checked]"))
+        self.check("every event is ticked", events == [["subscription", True], ["kill_switch", True],
+                                                         ["exit_ip", True], ["apply", True]], events)
+        self.fill("#set-webhook", " https://api.telegram.org/bot123:ABC ")
+        self.fill("#set-webhook-format", "telegram")
+        self.wait("choosing telegram shows the chat field", visible("#webhook-chat-row"))
+        self.fill("#set-webhook-chat", "-1001234567890")
+        self.tick('#set-webhook-events input[value="apply"]', False)
+        since = self.mark()
+        self.click('[data-action="notify-test"]')
+        body = self.wait_sent("a test message is sent", "POST", "/api/notify/test", since)
+        self.check("with the values of the form, which are not saved by it", body == {"settings": {
+            "webhook_url": "https://api.telegram.org/bot123:ABC", "webhook_format": "telegram",
+            "webhook_chat_id": "-1001234567890"}} and not self.sent("PUT", "/api/settings", since), body)
+        self.toast("the toast says it was sent", "测试消息已发送")
+        self.click('[data-action="settings-save"]')
+        body = self.wait_sent("saving sends the notification settings too", "PUT", "/api/settings", since) or {}
+        sent = body.get("settings", {})
+        self.check("as the form holds them", [sent.get(k) for k in (
+            "webhook_url", "webhook_format", "webhook_events", "webhook_chat_id")] == [
+            "https://api.telegram.org/bot123:ABC", "telegram", ["subscription", "kill_switch", "exit_ip"],
+            "-1001234567890"], sent)
+        self.toast("and says to apply the config", "设置已保存")
+
+    def https_switch(self) -> None:
+        """Switching HTTPS on and off: a question first, then the address where the panel answers
+        now, with the fingerprint; the state is not loaded from the old address."""
+        for https, question, scheme, text in ((True, "改用 HTTPS？", "https", stub_server.FINGERPRINT),
+                                              (False, "改回 HTTP？", "http", "面板已改回 HTTP")):
+            asked, since = len(self.page.dialogs), self.mark()
+            self.tick("#web-https", https)
+            self.click('[data-action="access-save"]')
+            body = self.wait_sent(f"switching HTTPS {'on' if https else 'off'} is sent", "PUT", "/api/webui", since)
+            self.check("after a question", body == {"port": 8088, "bind": "0.0.0.0", "https": https}
+                       and (self.dialog_since(asked) or [""])[0].startswith(question), self.dialog_since(asked))
+            self.wait("the page says where the panel answers now",
+                      f"{visible('#web-moved')} && document.getElementById('web-moved-link').href === "
+                      f"'{scheme}://127.0.0.1:8088/' && {text_of('#web-moved-text')}.includes({json.dumps(text)})")
+            self.check("and does not load the state from the old address", not self.sent("GET", "/api/state", since))
 
     # ------------------------------------------------------------------ tools
     def tools_tab(self) -> None:
@@ -833,6 +885,7 @@ class Run:
         self.tab("tools")
         self.click('[data-action="service"][data-op="restart"]')
         self.wait("mihomo runs again", f"{text_of('#st-mihomo')} === 'mihomo: 运行中'", 5)
+        self.inspection()
 
         since = self.mark()
         self.click("#btn-selftest")
@@ -899,6 +952,45 @@ class Run:
         self.page.accept = True
         self.not_sent("Cancel restores nothing", "POST", "/api/restore", since)
 
+    def inspection(self) -> None:
+        """The config diff, the rule tester and a new controller secret, on the tools tab."""
+        since = self.mark()
+        self.click('[data-action="config-diff"]')
+        self.wait_sent("the config diff is fetched", "GET", "/api/config/diff", since)
+        self.wait("its lines are shown by what they say", f"{count_of('#diff-out .diff-add')} === 2 && "
+                  f"{count_of('#diff-out .diff-del')} === 1 && {count_of('#diff-out .diff-hunk')} === 1 && "
+                  f"{count_of('#diff-out .diff-head')} === 2")
+        self.check("with the notes", self.js(text_of("#diff-notes")) ==
+                   "mihomo is not installed, so the config is not checked")
+        self.click('[data-action="rule-test"]')
+        self.toast("the rule tester needs a value", "请填写域名或 IP")
+        self.not_sent("and sends nothing without one", "POST", "/api/rule-test", since, 0.2)
+        self.fill("#rt-value", " Baidu.CN ")
+        self.fill("#rt-port", "53")
+        self.tick("#rt-udp", True)
+        self.click('[data-action="rule-test"]')
+        body = self.wait_sent("the rule tester is asked", "POST", "/api/rule-test", since)
+        self.check("with the value, the port and UDP", body == {"value": "Baidu.CN", "port": 53, "udp": True}, body)
+        self.wait("each step is shown", f"{count_of('#rt-out .st-row')} === 3")
+        rows = self.js(each("#rt-out .st-row", "[e.className, e.querySelector('use').getAttribute('href'), "
+                            "e.querySelector('.st-label').textContent]"))
+        self.check("with an icon for its result", rows == [
+            ["st-row skip", "#i-dash", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"],
+            ["st-row warn", "#i-alert", "GEOIP,CN,DIRECT"], ["st-row ok", "#i-check", "DOMAIN-SUFFIX,cn,DIRECT"]], rows)
+        self.check("and the summary", self.js(text_of("#rt-out .st-summary")) ==
+                   "最先命中 DOMAIN-SUFFIX,cn,DIRECT，策略 DIRECT；前面有未评估的规则，它可能先命中")
+        asked = len(self.page.dialogs)
+        self.page.accept = False
+        self.click('[data-action="secret-rotate"]')
+        self.page.accept = True
+        self.not_sent("a new controller secret is asked for first, and Cancel keeps the old one",
+                      "POST", "/api/rotate-secret", since)
+        self.click('[data-action="secret-rotate"]')
+        self.wait_sent("OK makes a new one", "POST", "/api/rotate-secret", since)
+        self.check("the question says that mihomo restarts",
+                   (self.dialog_since(asked) or [""])[0].startswith("更换 mihomo 控制器密钥？"), self.dialog_since(asked))
+        self.toast("the toast shows the server's message", "A new controller secret is stored")
+
     def choose_file(self, path: str) -> None:
         """Puts `path` into the restore file input, as choosing it in the file dialog does."""
         found = self.page.call("Runtime.evaluate", {"expression": "document.getElementById('restore-file')"})
@@ -961,6 +1053,17 @@ class Run:
         self.check("and is forgotten", self.js("localStorage.getItem('exitwarden_token')") is None)
         self.submit_login(stub_server.PASSWORD)
         self.wait("after logging in again", visible("#app"))
+        self.tab("settings")
+        asked, since = len(self.page.dialogs), self.mark()
+        self.expect_error(401, "/api/state")
+        self.click('[data-action="sessions-end"]')
+        self.wait_sent("ending every session asks, then sends", "POST", "/api/sessions/end", since)
+        self.check("the question says that the caller logs in again",
+                   self.dialog_since(asked) == ["结束所有已登录的会话（包括当前会话）？之后需要重新登录。"],
+                   self.dialog_since(asked))
+        self.wait("with every session ended, the login is shown", f"{visible('#login form')} && !{visible('#app')}")
+        self.submit_login(stub_server.PASSWORD)
+        self.wait("and logging in again opens the panel", visible("#app"))
         self.js("location.reload(), true")
         time.sleep(0.5)
         self.wait("a reload with a token opens the panel without the login",

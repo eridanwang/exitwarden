@@ -1,8 +1,20 @@
 // What the node dialogs ask for and what they send. Pure; importing this module touches nothing.
 
+/**
+ * The transports each protocol can be carried by, as the server renders them (proxies.TRANSPORTS):
+ * h2 is HTTP/2, http is TCP with an HTTP header. A transport a protocol does not have would be
+ * dialled as plain TCP and fail, so the edit dialog refuses it.
+ */
+export const TRANSPORTS = {
+  vless: ['tcp', 'ws', 'httpupgrade', 'grpc', 'h2', 'http', 'xhttp'],
+  vmess: ['tcp', 'ws', 'httpupgrade', 'grpc', 'h2', 'http'],
+  trojan: ['tcp', 'ws', 'httpupgrade', 'grpc'],
+};
+
 const COMMON = [['name', '名称'], ['server', '服务器'], ['port', '端口', 'number']];
-const TRANSPORT = [['network', '传输(tcp/ws/grpc)'], ['ws_path', 'ws 路径'], ['ws_host', 'ws Host'],
-  ['grpc_service_name', 'grpc 服务名']];
+// The path and host are those of every transport that has them (ws, httpupgrade, h2, http, xhttp).
+const transportFields = (type) => [['network', `传输(${TRANSPORTS[type].join('/')})`], ['ws_path', '路径(ws/h2/http 等)'],
+  ['ws_host', 'Host(ws/h2/http 等)'], ['grpc_service_name', 'grpc 服务名']];
 const ALPN = ['alpn', 'ALPN(逗号分隔,如 h3,h2)'];
 
 /** The text fields of the edit dialog for each protocol, as [key, label, input type]. */
@@ -12,10 +24,12 @@ export const FIELDS_BY_TYPE = {
     ['down', '下行(留空默认)'], ALPN, ['fingerprint', '证书指纹(64位hex)'],
     ['pin_sha256', '公钥固定 pinSHA256(仅记录·mihomo 不强制)']],
   vless: [...COMMON, ['uuid', 'UUID'], ['sni', 'SNI'], ['flow', 'flow'], ['client_fingerprint', '指纹(chrome..)'],
-    ['reality_pbk', 'reality 公钥'], ['reality_sid', 'reality shortId'], ALPN, ...TRANSPORT],
+    ['reality_pbk', 'reality 公钥'], ['reality_sid', 'reality shortId'], ALPN, ...transportFields('vless'),
+    ['xhttp_mode', 'xhttp 模式(auto/packet-up/stream-up/stream-one)']],
   vmess: [...COMMON, ['uuid', 'UUID'], ['alter_id', 'alterId', 'number'], ['cipher', '加密(auto..)'],
-    ['sni', 'SNI'], ALPN, ...TRANSPORT],
-  trojan: [...COMMON, ['password', '密码'], ['sni', 'SNI'], ['client_fingerprint', '指纹'], ALPN, ...TRANSPORT],
+    ['sni', 'SNI'], ALPN, ...transportFields('vmess')],
+  trojan: [...COMMON, ['password', '密码'], ['sni', 'SNI'], ['client_fingerprint', '指纹'], ALPN,
+    ...transportFields('trojan')],
   ss: [...COMMON, ['cipher', '加密方式'], ['password', '密码']],
   tuic: [...COMMON, ['uuid', 'UUID'], ['password', '密码'], ['sni', 'SNI'], ALPN,
     ['congestion', '拥塞控制(bbr)'], ['udp_relay_mode', 'UDP中继(native)']],
@@ -38,13 +52,13 @@ export const CHAIN_TYPES = ['http', 'socks5'];
  */
 export const UDP_TYPES = ['vless', 'vmess', 'trojan', 'ss'];
 
-// The transports the server renders. h2, http or quic would be dialled as plain TCP and fail, so
-// the edit dialog refuses them.
-const TRANSPORTS = ['', 'tcp', 'ws', 'grpc', 'httpupgrade'];
-
-/** Whether the transport field's value is one the server renders (an empty value means tcp). */
-export function transportSupported(value) {
-  return TRANSPORTS.includes(String(value).trim().toLowerCase());
+/**
+ * Whether the transport field's value is one the server renders for a node of `type` (an empty
+ * value means tcp).
+ */
+export function transportSupported(type, value) {
+  const transport = String(value).trim().toLowerCase();
+  return transport === '' || (TRANSPORTS[type] || ['tcp']).includes(transport);
 }
 
 /**

@@ -5,11 +5,14 @@ import { api, endSession, hasSession, logIn, loginRequired, onUnauthorized } fro
 import { defineActions, el, listenForActions } from './dom.js';
 import * as nodeForms from './nodeforms.js';
 import * as nodes from './nodes.js';
+import * as notifications from './notifications.js';
+import * as panelAccess from './panelaccess.js';
 import * as rules from './rules.js';
 import * as settings from './settings.js';
 import { loadState } from './state.js';
 import * as status from './status.js';
 import * as subs from './subs.js';
+import * as toolbox from './toolbox.js';
 import * as tools from './tools.js';
 import * as traffic from './traffic.js';
 
@@ -68,7 +71,8 @@ async function boot() {
 
 onUnauthorized(showLogin);
 listenForActions();
-for (const view of [status, subs, nodes, nodeForms, rules, traffic, settings, tools]) view.init();
+for (const view of [status, subs, nodes, nodeForms, rules, traffic, settings, notifications, panelAccess, tools,
+  toolbox]) view.init();
 defineActions({ logout: logOut });
 el('login').querySelector('form').addEventListener('submit', logInWithForm);
 document.querySelector('.tabs').addEventListener('click', (event) => {

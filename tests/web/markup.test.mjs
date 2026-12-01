@@ -72,7 +72,7 @@ test('the stylesheet does not hide text to draw other text in its place', () => 
 
 test('the pure modules load without a DOM', async () => {
   assert.equal(typeof document, 'undefined');
-  for (const name of ['format', 'classify', 'presets', 'nodefields', 'settingfields', 'icons']) {
+  for (const name of ['format', 'classify', 'presets', 'nodefields', 'settingfields', 'icons', 'inspect']) {
     await import(`../../web/js/${name}.js`);
   }
 });

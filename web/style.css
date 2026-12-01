@@ -840,6 +840,33 @@ input[type="checkbox"]:focus-visible { outline: none; box-shadow: var(--focus); 
 .farewell { max-width: 560px; margin: 80px auto; padding: 0 16px; text-align: center; line-height: 1.7; }
 
 /* --------------------------------------------------------------------------
+   Config diff, rule tester, and the notice that the panel moved to HTTPS
+   -------------------------------------------------------------------------- */
+.diff-line { display: block; }
+.diff-head { color: #9fb3ad; }
+.diff-hunk { color: #8fb8e8; }
+.diff-add { color: #8be0ad; }
+.diff-del { color: #ff9ea6; }
+#rt-value { flex: 1 1 220px; min-width: 0; }
+label.rt-option { align-items: center; margin-bottom: 0; }
+#rt-port { width: 96px; margin-top: 0; }
+/* A rule line shares its row with the icon and breaks where it must, also on a phone. */
+.st-row .rt-line {
+  flex: 1 1 0;
+  min-width: 0;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+.moved {
+  padding: 10px 12px;
+  color: var(--text);
+  background: var(--warn-soft);
+  border: 1px solid #e8c58d;
+  border-radius: var(--r-sm);
+  word-break: break-all;
+}
+
+/* --------------------------------------------------------------------------
    Responsive behavior
    -------------------------------------------------------------------------- */
 @media (max-width: 1260px) {

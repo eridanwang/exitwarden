@@ -11,6 +11,8 @@
  *   choice  select
  *   text    text input, trimmed when saved; an empty setting shows the default
  *   lines   textarea with one entry per line; blank lines are dropped
+ *   checks  an element that holds a checkbox per value; the setting is the list of the values
+ *           ticked, and a setting the state lacks shows the default
  */
 export const SETTING_FIELDS = [
   ['set-up', 'default_up', 'mbps', 20],
@@ -41,6 +43,10 @@ export const SETTING_FIELDS = [
   ['set-ctrl', 'external_controller', 'text', ''],
   ['set-webhook', 'webhook_url', 'text', ''],
   ['set-cloudflared', 'cloudflared_coexist', 'bool', false],
+  // Notifications
+  ['set-webhook-format', 'webhook_format', 'choice', 'json'],
+  ['set-webhook-events', 'webhook_events', 'checks', ['subscription', 'kill_switch', 'exit_ip', 'apply']],
+  ['set-webhook-chat', 'webhook_chat_id', 'text', ''],
 ];
 
 /** The non-blank lines of a textarea's text, trimmed. */
@@ -60,6 +66,7 @@ export function settingsToForm(settings) {
     else if (kind === 'int0') form[id] = value ?? fallback;
     else if (kind === 'bool') form[id] = fallback ? value !== false : Boolean(value);
     else if (kind === 'lines') form[id] = (Array.isArray(value) ? value : []).join('\n');
+    else if (kind === 'checks') form[id] = [...(Array.isArray(value) ? value : fallback)];
     else form[id] = value || fallback;
   }
   return form;
@@ -67,14 +74,22 @@ export function settingsToForm(settings) {
 
 /**
  * The body for PUT /api/webui from the panel access form: `port`, `bind` and `password` as the
- * inputs hold them, `clear` for the tick that removes the password. The tick sends an empty
- * password; otherwise a password is sent only when one was typed, and the stored one stays.
+ * inputs hold them, `clear` for the tick that removes the password, `https` for the HTTPS box when
+ * the form has one. The tick sends an empty password; otherwise a password is sent only when one
+ * was typed, and the stored one stays.
  */
 export function accessUpdate(form) {
   const body = { port: parseInt(form.port, 10) || 8088, bind: form.bind.trim() };
   if (form.clear) body.password = '';
   else if (form.password !== '') body.password = form.password;
+  if (form.https !== undefined) body.https = Boolean(form.https);
   return body;
+}
+
+/** The panel's address on `hostname` (as location.hostname gives it) with the scheme and port. */
+export function panelAddress(https, hostname, port) {
+  const host = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname;
+  return `${https ? 'https' : 'http'}://${host}:${port}/`;
 }
 
 /**
@@ -91,6 +106,7 @@ export function formToSettings(form) {
     else if (kind === 'bool') settings[key] = Boolean(value);
     else if (kind === 'text') settings[key] = String(value).trim();
     else if (kind === 'lines') settings[key] = lines(value);
+    else if (kind === 'checks') settings[key] = [...value];
     else settings[key] = value;
   }
   return settings;
