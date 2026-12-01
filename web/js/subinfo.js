@@ -26,8 +26,11 @@ export function usageText(usage, now = Date.now()) {
   const parts = [];
   const used = (Number(usage.upload) || 0) + (Number(usage.download) || 0);
   const total = Number(usage.total) || 0;
-  if (total > 0) parts.push(`已用 ${humanBytes(used)} / ${humanBytes(total)}（${Math.round((used / total) * 100)}%）`);
-  else if ('upload' in usage || 'download' in usage) parts.push(`已用 ${humanBytes(used)}`);
+  if (total > 0) {
+    parts.push(`已用 ${humanBytes(used)} / ${humanBytes(total)}（${Math.round((used / total) * 100)}%）`);
+  } else if ('upload' in usage || 'download' in usage) {
+    parts.push(`已用 ${humanBytes(used)}`);
+  }
   if (usage.expire) {
     parts.push(expired(usage, now) ? `已于 ${dayOf(usage.expire)} 到期` : `${dayOf(usage.expire)} 到期`);
   }
@@ -37,10 +40,14 @@ export function usageText(usage, now = Date.now()) {
 // The switches of the edit dialog, by node field; the text fields have their labels in
 // FIELDS_BY_TYPE.
 const SWITCH_LABELS = {
-  skip_cert_verify: '跳过证书校验', tls: 'TLS', udp: 'UDP 中继', fast_open: 'fast-open', dialer_proxy: '前置代理',
+  skip_cert_verify: '跳过证书校验', tls: 'TLS', udp: 'UDP 中继', fast_open: 'fast-open',
+  dialer_proxy: '前置代理',
 };
 
-/** The fields of a subscription's node that the user has edited, by the labels of the edit dialog. */
+/**
+ * The fields of a subscription's node that the user has edited, named as the edit dialog names
+ * them.
+ */
 export function editedFields(node) {
   const labels = { ...SWITCH_LABELS };
   for (const [key, label] of FIELDS_BY_TYPE[node.type] || FIELDS_BY_TYPE.hysteria2) {

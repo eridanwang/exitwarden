@@ -199,9 +199,11 @@ class UpdateTest(support.TestCase):
         got = self.downloads(mihomo.PINNED_VERSION)
         ok, message = deploy.update(log=lambda m: None)
         self.check("a binary of another version is replaced by the pinned one, and mihomo restarted",
-                   ok and got == [mihomo.PINNED_VERSION] and mihomo.version_of(paths.MIHOMO_BIN) == mihomo.PINNED_VERSION
+                   ok and got == [mihomo.PINNED_VERSION]
+                   and mihomo.version_of(paths.MIHOMO_BIN) == mihomo.PINNED_VERSION
                    and "systemctl restart mihomo" in fake.events and "running" in message, message)
-        self.check("the binary from before is not left lying around", not os.path.exists(paths.MIHOMO_BIN + ".previous"))
+        self.check("the binary from before is not left lying around",
+                   not os.path.exists(paths.MIHOMO_BIN + ".previous"))
 
     def test_binary_is_put_back_when_mihomo_does_not_come_up(self):
         fake = self.set_up("v1.18.0")
@@ -217,12 +219,12 @@ class UpdateTest(support.TestCase):
         self.downloads(mihomo.PINNED_VERSION)
         self.patch(mihomo, "test_config", lambda text=None, binary=None: (False, "unknown field"))
         ok, message = deploy.update(log=lambda m: None)
-        self.check("a new binary that does not accept the config in use is not installed",
+        self.check("a downloaded binary that does not accept the config in use is not installed",
                    not ok and mihomo.version_of(paths.MIHOMO_BIN) == "v1.18.0" and "unknown field" in message
                    and not os.path.exists(paths.MIHOMO_BIN + ".new"), message)
 
     def test_command_line(self):
-        """`exitwarden update` has no code update: exitwarden is updated by its new install.sh."""
+        """`exitwarden update` has no code update: the install.sh of a version updates exitwarden."""
         help_text = io.StringIO()
         with contextlib.redirect_stdout(help_text), self.assertRaises(SystemExit):
             cli.build_parser().parse_args(["update", "--help"])

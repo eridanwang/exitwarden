@@ -179,7 +179,7 @@ def pihy2_leftovers_note() -> str:
     return ("pi-hy2's files are left in place: " + ", ".join(PIHY2_LEFTOVERS) + ". They are no "
             "longer used. Remove them with: rm -rf " + " ".join(PIHY2_LEFTOVERS)
             + " && systemctl daemon-reload. Do not run `pihy2 uninstall`: it would stop and "
-            "disable the mihomo service, which is exitwarden's now.")
+            "disable the mihomo service, which belongs to exitwarden after the takeover.")
 
 
 def uninstall(purge: bool = False, log=print) -> None:
@@ -219,7 +219,7 @@ def uninstall(purge: bool = False, log=print) -> None:
         log("mihomo.service was not written by exitwarden and is left in place, as it is")
     # The config.yaml that was backed up when exitwarden took over is put back, with a purge as
     # well; otherwise a config the user keeps by hand would still be the generated one afterwards.
-    apply.config_loaded()                 # there is no pending load to remember any more
+    apply.config_loaded()                 # with mihomo gone, no load is pending
     _mihomo.forget_last_good()
     cfg_bak = paths.MIHOMO_CONFIG + ".exitwarden-bak"
     if os.path.exists(cfg_bak):
@@ -269,8 +269,8 @@ def _purge(log) -> None:
     if paths.MIHOMO_DIR in record["created"]:
         shutil.rmtree(paths.MIHOMO_DIR, ignore_errors=True)
     elif os.path.isdir(paths.MIHOMO_DIR):
-        # Only exitwarden's files go: its config (one that it replaced is back in its place by
-        # now) and what an interrupted write left behind.
+        # Only exitwarden's files go: its config (one that it replaced was put back above) and
+        # what an interrupted write left behind.
         if (paths.MIHOMO_CONFIG in record["created"]
                 or (os.path.exists(paths.MIHOMO_CONFIG) and _is_exitwardens_config())):
             try:
@@ -360,11 +360,11 @@ def spawn_uninstall(purge: bool = False, delay: int = 1, log=print) -> tuple[boo
 def update(log=print, latest: bool = False) -> tuple[bool, str]:
     """Bring the mihomo binary to the version exitwarden is tested with (mihomo.PINNED_VERSION),
     or with `latest` to the latest release, and restart mihomo with it when it runs. A working
-    binary of that version is kept as it is. A new binary is verified and must accept the config
-    on disk before it replaces the installed one, which is kept until mihomo is up with the new
-    one and put back when it does not come up. Returns (ok, message).
+    binary of that version is kept as it is. A downloaded binary is verified and must accept the
+    config on disk before it replaces the installed one, which is kept until mihomo is up with the
+    replacement and put back when it does not come up. Returns (ok, message).
 
-    exitwarden itself is updated by running the install.sh of its new version."""
+    exitwarden itself is updated by running the install.sh of the version to install."""
     from . import apply
     from .store import Store
     settings = Store().data["settings"]
@@ -425,13 +425,13 @@ def _replace_binary(new_binary: str, version: str, current: str, settings: dict,
 
 
 def upgrade(store, log=print) -> tuple[bool, str]:
-    """Put this version's code into effect on a host where an older exitwarden is deployed, as
-    after running the install.sh of a new version: write the units again, restart the services
-    that run exitwarden's code (the panel and the kill switch's watchdog), and apply the config,
-    which this version may render differently. Returns the result of the apply."""
+    """Put this version's code into effect on a host where another version of exitwarden is
+    deployed, as after running the install.sh of a later one: write the units again, restart the
+    services that run exitwarden's code (the panel and the kill switch's watchdog), and apply the
+    config, which this version may render differently. Returns the result of the apply."""
     from . import apply
-    old = installed.deployed_version() or "an earlier version"
-    log(f"exitwarden {old} is deployed and this is {__version__}: putting it into effect")
+    deployed = installed.deployed_version() or "an earlier version"
+    log(f"exitwarden {deployed} is deployed and this is {__version__}: putting it into effect")
     install_services_with_timer(store.data.get("sub_interval_hours", 12), log)
     host.service_action("exitwarden-web", "restart", log)
     if os.path.exists(paths.GUARD_SERVICE):

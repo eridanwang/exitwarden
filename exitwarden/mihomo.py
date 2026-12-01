@@ -135,8 +135,8 @@ def release(latest: bool = False) -> tuple[str, str, str]:
 
 def download(url: str, version: str, sha256: str, mirror: str = "", log=print) -> str:
     """Download a release (see release), verify it against `sha256` and unpack it next to
-    MIHOMO_BIN, without putting it in place. Returns the path of the new binary; place() puts it
-    in place. A mirror can be used for any release: what it delivers is verified by a checksum
+    MIHOMO_BIN, without putting it in place. Returns the path of the downloaded binary; place()
+    puts it in place. A mirror can be used for any release: what it delivers is verified by a checksum
     that did not come through it.
     Safeguards: the download goes to a unique file made by mkstemp (O_EXCL), which rules out a
     symlink planted under a fixed name in /tmp and a collision between two runs; unpacking stops

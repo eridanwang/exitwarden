@@ -67,8 +67,8 @@ def one_at_a_time(log=print, timeout: float | None = None):
             said.append(True)
             log(f"Another apply is running; waiting up to {int(timeout)} s for it to finish")
 
-    busy = ApplyBusy(f"Not applied: another apply has held the lock {lock_file()} for more than "
-                     f"{int(timeout)} s. Try again once it has finished.")
+    busy = ApplyBusy(f"Another apply has held the lock {lock_file()} for more than {int(timeout)} s, "
+                     "so this one did not start. Try again once it has finished.")
     if not _APPLY_LOCK.acquire(blocking=False):
         note_wait()
         if not _APPLY_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
@@ -173,7 +173,7 @@ def apply_config(store, restart: bool = True, log=print) -> tuple[bool, str]:
     last good config, and when mihomo does not come up with the written one, the last good one is
     put back and mihomo restarted with it (_roll_back).
     One apply runs at a time across processes (one_at_a_time). An apply that waited renders the
-    state as it is saved now, when another writer saved it meanwhile.
+    state as another writer saved it meanwhile, if one did.
     A node or user rule that mihomo rejects is left out and named in the returned message (see
     validated_render). The kill switch's watchdog and firewall are brought in line last; the
     firewall goes in before mihomo loads a config, so that nothing leaves directly while mihomo
@@ -295,7 +295,7 @@ def _load(settings: dict, current: str, text: str, unloaded: bool, log) -> str:
 
     A reload through the controller keeps the process and its open connections. It is used when
     mihomo runs the config that was on disk before, which therefore has the same controller
-    address and secret that the request is made with, and the new config keeps them, since a
+    address and secret that the request is made with, and the config written keeps them, since a
     reload leaves the controller as it is. mihomo is restarted when it does not run, when it runs
     a config that was never loaded, when the controller's address or secret changes, and when the
     reload fails. Returns "reloaded" or "restarted" once mihomo is up, "" when it does not come
@@ -320,8 +320,8 @@ def _roll_back(settings: dict, log) -> tuple[str, str]:
     why = host.journal("mihomo", 20)
     good = mihomo.last_good()
     if good is None:
-        summary = ("mihomo did not come up with the new config, and there is no earlier config to "
-                   "put back")
+        summary = ("mihomo did not come up with the config written, and there is no earlier config "
+                   "to put back")
         _log.warning("%s", summary)
         return summary, (summary + ". The config stays written. A common cause is that the "
                          "controller, proxy or DNS port is in use (9090, 7890 or 1053, for "
@@ -337,12 +337,12 @@ def _roll_back(settings: dict, log) -> tuple[str, str]:
     r = host.service_action("mihomo", "restart", log)
     if r.returncode == 0 and mihomo.wait_up(probe):
         config_loaded()
-        summary = ("mihomo did not come up with the new config, so the last good config was put "
-                   "back and mihomo restarted with it")
+        summary = ("mihomo did not come up with the config written, so the last good config was "
+                   "put back and mihomo restarted with it")
         _log.warning("%s", summary)
         return summary, summary + ". Recent log of the failed start:\n" + why
-    summary = ("mihomo did not come up with the new config, nor with the last good config that "
-               "was put back")
+    summary = ("mihomo did not come up with the config written, nor with the last good config "
+               "that was put back")
     _log.error("%s", summary)
     return summary, summary + ". Recent log:\n" + host.journal("mihomo", 20)
 

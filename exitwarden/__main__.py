@@ -434,8 +434,8 @@ def build_parser():
     rs.set_defaults(func=cmd_restore)
 
     update_text = ("install the mihomo version exitwarden is tested with, in place of a binary of "
-                   "another version; to update exitwarden itself, run the install.sh of its new "
-                   "version")
+                   "another version; to update exitwarden itself, run the install.sh of the version "
+                   "to install")
     up = sub.add_parser("update", help=update_text, description=update_text[0].upper() + update_text[1:])
     up.add_argument("--latest", action="store_true",
                     help="install the latest mihomo release instead, verified against the SHA-256 "

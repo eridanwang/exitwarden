@@ -62,7 +62,7 @@ class LocalEditTest(support.TestCase):
         renamed = [dict(moved[0], name="HK-01 [x2]"), dict(OFFERED[1])]
         st.set_subscription_nodes(sid, renamed)
         refreshed = st.get_node(hk["id"])
-        self.check("when the subscription renames the node, the record takes its new name and the user's stays",
+        self.check("when the subscription renames the node, the record takes that name and the user's stays",
                    refreshed["name"] == "My HK" and refreshed["local_edits"]["name"] == "HK-01 [x2]", str(refreshed))
 
     def test_dialog_that_changes_nothing_records_nothing(self):
@@ -73,7 +73,7 @@ class LocalEditTest(support.TestCase):
                    str(st.get_node(hk["id"])))
         st.update_node(hk["id"], dialog(hk, sni="hk.example.org"))
         st.update_node(hk["id"], dialog(st.get_node(hk["id"]), sni=""))
-        self.check("a field edited back to the subscription's value is no local edit any more",
+        self.check("a field edited back to the subscription's value is not a local edit",
                    "local_edits" not in st.get_node(hk["id"]), str(st.get_node(hk["id"])))
         own = st.add_node(support.node(name="own"))
         st.update_node(own["id"], {"name": "own renamed"})
@@ -129,7 +129,8 @@ class UsageTest(support.TestCase):
                    == "traffic 5.00 GB of 100.00 GB used, expires on 2026-12-31")
         self.check("an expiry that has passed",
                    subscription.usage_text({"expire": int(now) - 86400}, now) == "expired on 2026-05-31")
-        self.check("without a total, the traffic used", subscription.usage_text({"download": 512}) == "traffic 512 B used")
+        self.check("without a total, the traffic used",
+                   subscription.usage_text({"download": 512}) == "traffic 512 B used")
         self.check("no figures, no text", subscription.usage_text({}) == "")
 
     def test_figures_are_kept_with_the_subscription(self):
@@ -167,7 +168,8 @@ class UsageTest(support.TestCase):
                    len(nodes) == 1 and usage == {"upload": 1, "download": 2, "total": 30, "expire": 1735689600},
                    f"{nodes} {usage}")
         self.check("an error that quotes a share link carries no credential",
-                   errors and "tr-secret" not in " ".join(errors) and "trojan://******" in " ".join(errors), str(errors))
+                   errors and "tr-secret" not in " ".join(errors) and "trojan://******" in " ".join(errors),
+                   str(errors))
 
     def test_update_of_a_stored_subscription(self):
         st = store.Store()

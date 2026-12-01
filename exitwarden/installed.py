@@ -106,7 +106,7 @@ def forget(path: str) -> None:
     if path in record["created"] or path in record["replaced"]:
         record["created"] = [p for p in record["created"] if p != path]
         record["replaced"].pop(path, None)
-        _save(record, f"that {path} is no longer exitwarden's")
+        _save(record, f"that {path} was taken away")
 
 
 def deployed_version() -> str:

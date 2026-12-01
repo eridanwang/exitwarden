@@ -210,19 +210,19 @@ def _as_subscribed(node: dict) -> dict:
     return view
 
 
-def _carry_edits(old: dict, new: dict) -> None:
-    """Give `new`, a refreshed node that keeps the id of `old`, the local edits of `old`: each
-    edited field keeps the user's value, and its record takes the subscription's value from
-    `new`."""
+def _carry_edits(before: dict, refreshed: dict) -> None:
+    """Give `refreshed`, a node from a refresh that keeps the id of `before`, the local edits of
+    `before`: each edited field keeps the user's value, and its record takes the subscription's
+    value from `refreshed`."""
     record = {}
-    for key in old.get("local_edits") or {}:
-        record[key] = new.get(key)
-        if key in old:
-            new[key] = old[key]
+    for key in before.get("local_edits") or {}:
+        record[key] = refreshed.get(key)
+        if key in before:
+            refreshed[key] = before[key]
         else:
-            new.pop(key, None)
+            refreshed.pop(key, None)
     if record:
-        new["local_edits"] = record
+        refreshed["local_edits"] = record
 
 
 # The format of state.json that this version writes. A state of an older format is upgraded by
@@ -651,8 +651,8 @@ class Store:
         # current-exit marker refer to nodes by id. Matching goes from exact to loose: same name,
         # server, port and type; then same server, port and type (the node was renamed); then same
         # name and type (it moved to another server). The loose passes match only when exactly one
-        # old and one new node share the key. An old node is compared as the subscription gave it,
-        # without the user's edits, and a node that keeps its id keeps those edits.
+        # old and one new node share the key. A node of the state is compared as the subscription
+        # gave it, without the user's edits, and a node that keeps its id keeps those edits.
         current = self.data["nodes"]
         first = next((i for i, n in enumerate(current) if n.get("sub") == sid), None)
         free = [(_as_subscribed(n), n) for n in current if n.get("sub") == sid]

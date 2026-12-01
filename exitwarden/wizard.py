@@ -75,7 +75,7 @@ class _Answers:
         self.pending = []
 
     def change(self, fn) -> None:
-        """Make the change `fn` (a function of a Store) now, and again at the next save."""
+        """Make the change `fn` (a function of a Store) at once, and again at the next save."""
         fn(self.store)
         self.pending.append(fn)
 
@@ -265,7 +265,7 @@ def _do_restore_defaults():
         store.save()
     _p(f"  {C_OK}Settings restored to their defaults{C_END}")
     if os.path.exists(paths.MIHOMO_BIN) and ask_yn(
-            "Apply the config now, so that the defaults take effect?", True):
+            "Apply the config, so that the defaults take effect?", True):
         ok, msg = apply.apply_config(store, log=_step_log)
         _p("  " + msg)
 
@@ -458,7 +458,7 @@ def _fetch_only_source(answers, sub):
     _p(f"{C_WARN}The subscription is the only source of nodes, so this first fetch goes out "
        f"directly from this host, not through a proxy. Its later updates go through the "
        f"proxy.{C_END}")
-    if not ask_yn("Fetch it now, directly from this host?", True):
+    if not ask_yn("Fetch it directly from this host, before the proxy runs?", True):
         _p("Then paste a share link to start with; the subscription is fetched through it once "
            "mihomo is up")
         return sub if _paste_links(answers) else None

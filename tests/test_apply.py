@@ -105,7 +105,8 @@ class FakeMihomo:
                 f.write(text)
         test.patch(host, "run", self.run)
         test.patch(controller, "request", self.request)
-        test.patch(mihomo, "test_config", lambda text=None, binary=None: (True, "configuration file test is successful"))
+        test.patch(mihomo, "test_config",
+                   lambda text=None, binary=None: (True, "configuration file test is successful"))
         test.patch(mihomo, "UP_TIMEOUT", 0.2)
         test.patch(shutil, "which", support.which_with_nft)
         test.patch(notify, "notify", lambda settings, title, msg, event="general": self.alerts.append((event, msg)))
@@ -295,7 +296,7 @@ class TransactionTest(support.TestCase):
         self.check("the apply fails and says that the last good config is back",
                    not ok and "the last good config was put back and mihomo restarted with it" in message, message)
         self.check("with mihomo's log", "start failed" in message, message)
-        self.check("mihomo was restarted with the new config, then with the last good one",
+        self.check("mihomo was restarted with the config written, then with the last good one",
                    fake.count(RESTART) == 2 and fake.config == good, str(fake.events))
         self.check("the last good config is on disk again and counts as loaded",
                    config_on_disk() == good and not os.path.exists(apply._unloaded_marker()))
@@ -396,7 +397,7 @@ class OneApplyAtATimeTest(support.TestCase):
         self.addCleanup(release)
         ok, message = apply.apply_config(st, log=lambda m: None)
         self.check("after the timeout the apply gives up with a message that names the lock file",
-                   not ok and apply.lock_file() in message and "another apply" in message
+                   not ok and apply.lock_file() in message and "Another apply" in message
                    and RESTART not in fake.events and not os.path.exists(paths.MIHOMO_CONFIG), message)
 
     def test_apply_renders_the_state_saved_meanwhile(self):
