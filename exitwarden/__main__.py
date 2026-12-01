@@ -12,12 +12,13 @@
   selftest           self-test of the running deployment (installation, services, config, exit)
   restore-defaults   restore the default settings (nodes, subscriptions, rules and the panel
                      password stay)
-  uninstall          uninstall (--purge also deletes the binary, the config and the state)
+  uninstall          uninstall (--purge also deletes the state, and the mihomo binary and config
+                     that exitwarden installed)
   version            print the version
   logs               show exitwarden's own log
   backup             print the whole state as JSON, for a backup
   restore            restore the state from a backup file (--apply applies it)
-  update             make sure a working mihomo binary is installed (--code also updates the code)
+  update             install the mihomo version exitwarden is tested with (--latest: the latest)
   import-pihy2       take over the state of a pi-hy2 installation (--apply applies it)
   guard              kill switch watchdog (run as a service; --once checks a single time)
 """
@@ -45,9 +46,9 @@ def cmd_web(args):
 
 
 def cmd_apply(args):
-    with state_lock():                       # excludes panel and subscription-timer writes
-        store = Store()
-        ok, msg = apply.apply_config(store, restart=not args.no_restart)
+    # The state lock is not held: an apply only reads the state, and one apply runs at a time
+    # under the apply lock, which leaves the panel and the subscription timer free to save.
+    ok, msg = apply.apply_config(Store(), restart=not args.no_restart)
     print(msg)
     sys.exit(0 if ok else 1)
 
@@ -136,13 +137,13 @@ def cmd_add(args):
         store = Store()
         added = store.add_nodes(nodes)
         store.save()
-        for n in added:
-            print(f"Added node {n['name']} ({n['server']}:{n['port']})")
-        if args.apply:
-            ok, msg = apply.apply_config(store)
-            print(msg)
-            if not ok:                       # a failed apply shows in the exit code
-                sys.exit(1)
+    for n in added:
+        print(f"Added node {n['name']} ({n['server']}:{n['port']})")
+    if args.apply:
+        ok, msg = apply.apply_config(store)      # outside the state lock, like every apply
+        print(msg)
+        if not ok:                           # a failed apply shows in the exit code
+            sys.exit(1)
 
 
 def cmd_uninstall(args):
@@ -326,8 +327,7 @@ def cmd_guard(args):
 
 
 def cmd_update(args):
-    code = args.code or args.code_only
-    ok, msg = deploy.update(mihomo=not args.code_only, code=code)
+    ok, msg = deploy.update(latest=args.latest)
     print(msg)
     if not ok:
         sys.exit(1)
@@ -348,7 +348,7 @@ def build_parser():
 
     a = sub.add_parser("apply", help="generate the config again and apply it")
     a.add_argument("--no-restart", action="store_true",
-                   help="write the config without restarting mihomo")
+                   help="write the config without loading it into mihomo (no reload or restart)")
     a.set_defaults(func=cmd_apply)
 
     s = sub.add_parser("status", help="show service status and the selected exit")
@@ -400,7 +400,8 @@ def build_parser():
 
     un = sub.add_parser("uninstall", help="uninstall")
     un.add_argument("--purge", action="store_true",
-                    help="also delete the binary, the config and the state")
+                    help="also delete the state, and the mihomo binary and config if exitwarden "
+                         "installed them (ones that were there before stay)")
     un.set_defaults(func=cmd_uninstall)
 
     sub.add_parser("version", help="print the version").set_defaults(func=cmd_version)
@@ -422,13 +423,13 @@ def build_parser():
     rs.add_argument("--apply", action="store_true", help="apply the config right after restoring")
     rs.set_defaults(func=cmd_restore)
 
-    up = sub.add_parser("update", help="make sure a working mihomo binary is installed "
-                                       "(--code also updates the code)")
-    up.add_argument("--code", action="store_true",
-                    help="also update the exitwarden code with git pull (only when /opt/exitwarden "
-                         "is a git checkout)")
-    up.add_argument("--code-only", action="store_true",
-                    help="update the code only, leave the mihomo binary alone")
+    update_text = ("install the mihomo version exitwarden is tested with, in place of a binary of "
+                   "another version; to update exitwarden itself, run the install.sh of its new "
+                   "version")
+    up = sub.add_parser("update", help=update_text, description=update_text[0].upper() + update_text[1:])
+    up.add_argument("--latest", action="store_true",
+                    help="install the latest mihomo release instead, verified against the SHA-256 "
+                         "that GitHub reports for it")
     up.set_defaults(func=cmd_update)
 
     imp = sub.add_parser("import-pihy2", help="take over the state of a pi-hy2 installation")

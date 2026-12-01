@@ -10,18 +10,21 @@ Modules:
     config_gen    nodes, routing rules and settings to mihomo's config.yaml
     store         the persisted state (nodes, rules, settings) in /etc/exitwarden/state.json
     paths         the fixed locations exitwarden uses on the host
+    installed     the record of what exitwarden installed on the host, for uninstalling
     host          running commands and controlling services
     controller    mihomo's controller API
     net           outbound HTTP that cannot be pointed at the local network
     notify        alerts: the log, and the webhook when one is set
-    mihomo        the mihomo binary and its config file
-    subscription  fetching subscriptions
+    mihomo        the mihomo binary and its config file, reloading mihomo, whether it is up
+    subscription  fetching subscriptions, with their traffic and expiry figures
     killswitch    the kill switch outside the mihomo config: firewall table and watchdog unit
     backup        backup, restore, and taking over a pi-hy2 state
-    deploy        the systemd units and the subscription timer, uninstalling, updating
+    deploy        the systemd units and the subscription timer, taking over from pi-hy2,
+                  uninstalling, updating
     health        what can be observed about a deployment: conflicts, exit IP, self-test
-    apply         rendering, checking and applying a config
-    wizard        interactive command-line wizard for the first deployment
+    apply         rendering, checking and applying a config, one apply at a time
+    wizard        interactive command-line wizard for the first deployment, and deploying
+                  from a backup
     webui         management panel: HTTP server, login, guard, static files, routing table
     api_state     panel API: state, status, config preview, export, backup, restore
     api_nodes     panel API: nodes, the selected exit, latency, subscriptions

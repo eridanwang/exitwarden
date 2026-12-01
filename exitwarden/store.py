@@ -408,6 +408,7 @@ def _new_state() -> dict:
 class Store:
     def __init__(self, path: str = STATE_FILE):
         self.path = path
+        self._disk = None              # the file's bytes as this store last read or wrote them
         self.data = self.load()
 
     # ---------------------------------------------------------------- load and save
@@ -419,6 +420,7 @@ class Store:
         a copy of the file as it was is kept next to it, and the repaired state is saved. Only a
         file that is not JSON, or whose top level is not an object, is set aside and replaced by a
         fresh state. A state of a newer format raises NewerStateError and is left as it is."""
+        self._disk = None
         if not os.path.exists(self.path):
             return _new_state()        # a fresh install: no file yet is normal, not corruption
         try:
@@ -434,6 +436,7 @@ class Store:
             # vanished can be traced.
             self._backup_corrupt(e)
             return _new_state()
+        self._disk = raw
         repairs: list = []
         state = migrate_state(data, repairs)
         if repairs:
@@ -501,14 +504,25 @@ class Store:
             except OSError:
                 pass
         tmp = self.path + ".tmp"
+        raw = json.dumps(self.data, ensure_ascii=False, indent=2).encode("utf-8")
         # Created with O_CREAT and mode 0600: the file is owner-only from the moment it exists,
         # with no window in which others can read it.
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
             f.flush()
             os.fsync(f.fileno())          # a power loss must not leave it half written
         os.replace(tmp, self.path)        # atomic: no reader sees a half-written file
+        self._disk = raw
+
+    def changed_on_disk(self) -> bool:
+        """Whether the state file holds a state other than the one this store last read or wrote:
+        another process or request has saved since. False when there is no file."""
+        try:
+            with open(self.path, "rb") as f:
+                return f.read() != self._disk
+        except OSError:
+            return False
 
     # ---------------------------------------------------------------- nodes
     def _next_id(self) -> str:

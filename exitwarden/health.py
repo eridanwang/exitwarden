@@ -128,6 +128,12 @@ def self_test(store, probe_ip: bool = True) -> dict:
                                   "the settings and installing it again.")
     else:
         add("binary_runnable", "mihomo binary runs", "skip", "Not installed")
+    if bin_ok:
+        version = mihomo.version_of(paths.MIHOMO_BIN)
+        add("binary_version", "mihomo version", "ok" if version == mihomo.PINNED_VERSION else "warn",
+            version if version == mihomo.PINNED_VERSION else
+            f"{version or 'An unknown version'} is installed; exitwarden is tested with "
+            f"{mihomo.PINNED_VERSION}, which `exitwarden update` installs")
 
     tun = os.path.exists(paths.TUN_DEVICE_NODE)
     add("tun", "TUN device", "ok" if tun else "warn",
@@ -200,23 +206,27 @@ def self_test(store, probe_ip: bool = True) -> dict:
     # udp: false from disable_proxy_udp or the node's own setting), the config must hold the
     # NETWORK,udp fallback rule: without it UDP falls through to DIRECT and exposes the real public
     # IP (mihomo issues #2426 and #1573). The udp field of the selected exit alone does not tell,
-    # since an http exit has no such field, so the check renders the config and tests this
-    # invariant.
+    # since an http exit has no such field, so the check tests this invariant on the config on
+    # disk, which is what mihomo runs, and not on a fresh render of the state.
     if running:
-        from . import config_gen, proxies
+        from . import proxies, yaml_lite
         _uerr = ""
         try:
-            _ucfg = config_gen.build_config(
-                store.nodes_active_first(), store.data.get("rules", []), settings)
-        except Exception as e:
+            with open(paths.MIHOMO_CONFIG, encoding="utf-8") as f:
+                _ucfg = yaml_lite.load(f.read())
+            if not isinstance(_ucfg, dict):
+                raise ValueError("it holds no mapping")
+        except (OSError, ValueError) as e:            # yaml_lite.YamlError is a ValueError
             _ucfg = {}
             _uerr = str(e)
-        _incapable = [p.get("name", "?") for p in _ucfg.get("proxies", [])
-                      if proxies.proxy_udp_incapable(p)]
-        _netudp = [r for r in _ucfg.get("rules", []) if r.startswith("NETWORK,udp,")]
+        _incapable = [p.get("name", "?") for p in _ucfg.get("proxies") or []
+                      if isinstance(p, dict) and proxies.proxy_udp_incapable(p)]
+        _netudp = [r for r in _ucfg.get("rules") or []
+                   if isinstance(r, str) and r.startswith("NETWORK,udp,")]
         if not _ucfg:
             add("udp_guard", "UDP leak protection", "warn",
-                f"Rendering the config failed, so this could not be checked: {_uerr}")
+                f"The config on disk {paths.MIHOMO_CONFIG} could not be read, so this could not be "
+                f"checked: {_uerr}")
         elif not _incapable:
             add("udp_guard", "UDP leak protection", "ok",
                 "Every exit carries UDP, so UDP goes through the proxy and the real IP is not "

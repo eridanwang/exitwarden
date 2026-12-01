@@ -47,7 +47,7 @@ def mihomo_archive() -> str:
     arch = host.detect_arch()
     if arch not in mihomo.PINNED_SHA256:
         sys.exit(f"the lab needs a mihomo release with a pinned checksum, and there is none for {arch}")
-    url, _version = mihomo.fallback_url(arch)
+    url, _version = mihomo.pinned_url(arch)
     path = os.path.join(CACHE, os.path.basename(url))
     if not os.path.exists(path):
         os.makedirs(CACHE, exist_ok=True)
