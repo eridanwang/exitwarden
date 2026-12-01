@@ -16,8 +16,8 @@ def text_of(name):
 class ReleaseTest(support.TestCase):
 
     def test_version(self):
-        """The changelog in the README lists the releases newest first, each under its version."""
-        newest = re.search(r"^### (\d+(?:\.\d+)+)$", text_of("README.md"), re.M)
+        """CHANGELOG.md lists the releases newest first, each under its version."""
+        newest = re.search(r"^## (\d+(?:\.\d+)+)$", text_of("CHANGELOG.md"), re.M)
         self.check("the version matches the newest changelog entry",
                    bool(newest) and newest.group(1) == exitwarden.__version__,
                    f"{exitwarden.__version__} vs {newest.group(1) if newest else None}")

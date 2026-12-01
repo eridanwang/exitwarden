@@ -7,18 +7,25 @@ on:
 
 jobs:
   smoke:
+    # The regression suite on the newest Python the project is tested with.
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # The versions the README names for the offline suite; install.sh accepts 3.7 and newer.
-        python-version: ["3.8", "3.12"]
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
+      - name: Install PyYAML (cross-check only, not a runtime dependency)
+        run: pip install pyyaml
+      - name: Run the offline regression suite
+        run: python3 -m unittest discover -s tests -t .
+
+  smoke-oldest:
+    # The regression suite on the oldest Python that install.sh accepts, from the official image.
+    runs-on: ubuntu-latest
+    container: python:3.9-slim
+    steps:
+      - uses: actions/checkout@v4
       - name: Install PyYAML (cross-check only, not a runtime dependency)
         run: pip install pyyaml
       - name: Run the offline regression suite
@@ -35,6 +42,10 @@ jobs:
           node-version: 22
       - name: Run the panel's Node tests
         run: node --test tests/web/
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Check the whole panel in a headless browser against a stub backend
+        run: unshare --user --map-root-user --net sh -c 'ip link set lo up; python3 tests/web/run_browser.py'
 
   netlab:
     # exitwarden against a real mihomo in network namespaces; see tests/netlab/run.py.

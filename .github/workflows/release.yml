@@ -1,0 +1,27 @@
+name: release
+
+# A tag v<version> on a commit whose exitwarden/__init__.py has that version publishes a GitHub
+# release with the source archive, its SHA256SUMS and the version's changelog entry as notes.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the regression suite
+        run: python3 -m unittest discover -s tests -t .
+      - name: Build the release files
+        run: python3 tools/release.py --out dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "${GITHUB_REF_NAME}" = "v$(python3 -c 'import exitwarden; print(exitwarden.__version__)')"
+          gh release create "${GITHUB_REF_NAME}" dist/exitwarden-*.tar.gz dist/SHA256SUMS \
+            --title "exitwarden ${GITHUB_REF_NAME#v}" --notes-file dist/RELEASE_NOTES.md

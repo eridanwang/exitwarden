@@ -5,3 +5,4 @@ __pycache__/
 /state.json
 *.tmp
 /.netlab/
+dist/
