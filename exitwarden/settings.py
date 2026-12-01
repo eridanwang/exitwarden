@@ -188,6 +188,35 @@ class LoopbackAddress(Kind):
         self._refuse()
 
 
+class DnsServer(Kind):
+    """One DNS server in a form that `_valid_dns` accepts, or the empty string."""
+
+    text = "empty or a DNS server such as 192.168.1.1"
+
+    def convert(self, value):
+        if isinstance(value, str) and (not value.strip() or _valid_dns(value.strip())):
+            return value.strip()
+        self._refuse()
+
+
+class HostPort(Kind):
+    """host:port, the host a name or an IP address (an IPv6 address in brackets)."""
+
+    text = "a host and port such as stun.example.com:3478"
+
+    def convert(self, value):
+        if isinstance(value, str):
+            try:
+                parts = urllib.parse.urlsplit("//" + value.strip())
+                port = parts.port
+            except ValueError:
+                self._refuse()
+            if (parts.hostname and port and not (parts.path or parts.query or parts.fragment
+                                                 or parts.username)):
+                return value.strip()
+        self._refuse()
+
+
 class Secret(Kind):
     """The controller secret: any string. store makes a new one when it is empty."""
 
@@ -274,6 +303,16 @@ def _valid_hijack(entry: str) -> bool:
     return bool(re.fullmatch(r"(?:(?:tcp|udp)://)?[^\s/,]+:\d{1,5}", entry))
 
 
+def _valid_probe_url(entry: str) -> bool:
+    """An http:// or https:// URL with a host, which mihomo fetches through a node."""
+    try:
+        parts = urllib.parse.urlsplit(entry)
+        parts.port                                   # raises ValueError for a port that is not one
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname) and "," not in entry
+
+
 BOOL = Bool()
 DNS_SERVERS = List(_valid_dns, "a DNS server (use an IP, IP:port, or an https, tls or udp URL)",
                    "a list of DNS servers")
@@ -288,7 +327,7 @@ TABLE = (
     Setting("log_level", Choice("silent", "error", "warning", "info", "debug"), "warning",
             "How much mihomo logs"),
     Setting("ipv6", BOOL, False, "Proxy IPv6 too; when off, mihomo answers no AAAA queries"),
-    Setting("dns_respect_rules", BOOL, False,
+    Setting("dns_respect_rules", BOOL, True,
             "Send mihomo's own DNS queries through the routing rules (DoH through the proxy)"),
     Setting("tun_stack", Choice("system", "gvisor", "mixed"), "system",
             "Network stack of the TUN device"),
@@ -342,6 +381,48 @@ TABLE = (
             "Seconds between health checks of the exit node"),
     Setting("kill_switch_firewall", BOOL, True,
             "Also block direct traffic while mihomo is not running (nftables)"),
+    # Leak protection
+    Setting("ipv6_guard", BOOL, True,
+            "While IPv6 is not proxied, reject IPv6 to the internet from this host and from gateway "
+            "devices (nftables)"),
+    Setting("lan_domains", List(rules.domain_name_ok, "a domain name such as lan",
+                                "a list of domain names such as lan"),
+            ["lan", "home.arpa", "localdomain", "internal"],
+            "Domains of the local network: resolved by its resolver, never given fake-ip addresses"),
+    Setting("lan_dns", DnsServer(), "",
+            "The local network's resolver for the LAN domains (empty: the default gateway)"),
+    Setting("fake_ip_filter", List(rules.name_pattern_ok, "a name pattern such as +.example.com",
+                                   "a list of name patterns such as +.example.com"),
+            ["*.lan", "*.local", "+.pool.ntp.org", "time.*.com"],
+            "Names that get their real addresses instead of fake-ip ones (the LAN domains are added)"),
+    Setting("hosts", List(rules.hosts_entry_ok, "a name=address entry such as nas.example=192.168.1.5",
+                          "a list of name=address entries"), [],
+            "Fixed addresses for names, as name=address"),
+    Setting("udp_fallback", Choice("front", "reject"), "front",
+            "UDP of an exit that cannot carry it: through a node that can (front), or dropped (reject)"),
+    Setting("route_exclude", List(rules.excluded_range_ok, "an address range such as 10.8.0.0/16",
+                                  "a list of address ranges such as 10.8.0.0/16"), [],
+            "Address ranges that bypass the proxy and are reached with this host's own address"),
+    Setting("kill_switch_fails", Int(1, 20), 2,
+            "Failed checks in a row before the kill switch blocks"),
+    Setting("kill_switch_allow_ntp", BOOL, True,
+            "Let NTP through the kill switch's firewall, so that the clock can be set"),
+    Setting("kill_switch_probe_urls", List(_valid_probe_url, "an http:// or https:// URL",
+                                           "a list of http:// or https:// URLs"),
+            ["http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204"],
+            "Test URLs fetched through the exit node; a check fails when none of them answers"),
+    Setting("kill_switch_failover", BOOL, False,
+            "When the exit node fails, select another node that answers before blocking"),
+    Setting("exit_ip_check_minutes", Int(0, 1440), 10,
+            "Minutes between the watchdog's exit IP lookups through the proxy (0: off)"),
+    Setting("exit_ip_url", Url(("http", "https"), "empty or an http:// or https:// URL"),
+            "https://api.ipify.org",
+            "Service that answers with the exit IP (empty: https://api.ipify.org)"),
+    Setting("expected_exit", List(rules.address_or_range_ok, "an address or range such as 203.0.113.7",
+                                  "a list of addresses or ranges"), [],
+            "Addresses the exit IP must be in; outside them the kill switch blocks (empty: any)"),
+    Setting("stun_server", HostPort(), "stun.l.google.com:19302",
+            "STUN server of the leak self-test's UDP exit check, as host:port"),
 )
 
 # The settings by name, read-only.

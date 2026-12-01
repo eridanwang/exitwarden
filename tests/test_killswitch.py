@@ -12,8 +12,12 @@ GATE = "MATCH,%s" % config_gen.KILL_SWITCH_GROUP
 
 
 def lines_of_chain(rules, chain):
-    """The lines inside `chain` of the nftables rules, without their indentation."""
-    return [line.strip() for line in rules.split("chain %s {" % chain)[1].split("}")[0].strip().splitlines()]
+    """The lines inside `chain` of the nftables rules, without their indentation; [] when the
+    rules have no such chain."""
+    if "chain %s {\n" % chain not in rules:
+        return []
+    body = rules.split("chain %s {\n" % chain, 1)[1].split("\n    }\n", 1)[0]
+    return [line.strip() for line in body.splitlines()]
 
 
 class GateTest(support.TestCase):
@@ -39,13 +43,15 @@ class GateTest(support.TestCase):
         self.check("mihomo marks its own traffic for the firewall",
                    cfg.get("routing-mark") == config_gen.GUARD_MARK
                    and cfg["tun"].get("device") == config_gen.TUN_DEVICE)
-        cfg = config_gen.build_config(support.two_nodes(), [], dict(on, kill_switch_firewall=False))
-        self.check("no mark without the firewall layer", "routing-mark" not in cfg and "device" not in cfg["tun"])
+        cfg = config_gen.build_config(support.two_nodes(), [],
+                                      dict(on, kill_switch_firewall=False, ipv6_guard=False))
+        self.check("no mark without a part of the firewall layer",
+                   "routing-mark" not in cfg and "device" not in cfg["tun"])
         self.check("without nodes traffic is blocked, not sent direct",
                    config_gen.build_config([], [], on)["rules"][-1] == "MATCH,REJECT")
 
     def test_config_without_the_kill_switch(self):
-        cfg = config_gen.build_config(support.two_nodes(), [], support.settings())
+        cfg = config_gen.build_config(support.two_nodes(), [], support.settings(ipv6_guard=False))
         self.check("off: no gate, no group, DIRECT selectable, no mark",
                    GATE not in cfg["rules"]
                    and all(g["name"] != config_gen.KILL_SWITCH_GROUP for g in cfg["proxy-groups"])
@@ -66,41 +72,43 @@ class FirewallRulesTest(support.TestCase):
     """The nftables table that keeps traffic from leaving directly while mihomo is not running."""
 
     def test_rules(self):
-        rules = killswitch.ruleset()
+        rules = killswitch.ruleset(support.settings(kill_switch=True, ipv6_guard=False))
         self.check("firewall rules replace their own table",
                    rules.count("table inet exitwarden") == 3 and "delete table inet exitwarden" in rules)
         self.check("firewall: tunnel, mihomo's mark, replies and NTP, then reject",
-                   lines_of_chain(rules, "wan") == [
+                   lines_of_chain(rules, "kill_switch") == [
                        'oifname "Meta" accept', "meta mark 0x00007068 accept", "ct direction reply accept",
                        "udp dport 123 accept", "reject with icmpx type admin-prohibited"], rules)
         self.check("firewall: local networks accepted before that",
-                   "192.168.0.0/16" in rules.split("chain egress {")[1].split("jump wan")[0]
-                   and "fe80::/10" in rules)
+                   "192.168.0.0/16" in lines_of_chain(rules, "local")[1] and "fe80::/10" in rules)
         self.check("firewall: sent and forwarded packets both pass the rules",
-                   rules.count("jump egress") == 2 and "hook output priority 0" in rules
+                   rules.count("jump kill_switch") == 2 and "hook output priority 0" in rules
                    and "hook forward priority 0" in rules)
         self.check("firewall: redirects from this host are dropped before anything is accepted",
                    lines_of_chain(rules, "output") == [
                        "type filter hook output priority 0; policy accept;", "icmp type redirect drop",
-                       "icmpv6 type nd-redirect drop", "jump egress"], rules)
+                       "icmpv6 type nd-redirect drop", "jump local", "jump kill_switch"], rules)
 
     def test_rules_with_cloudflare_tunnel_coexistence(self):
-        rules = killswitch.ruleset()
-        with_edge = killswitch.ruleset({"cloudflared_coexist": True})
+        on = support.settings(kill_switch=True, ipv6_guard=False)
+        rules = killswitch.ruleset(on)
+        with_edge = killswitch.ruleset(dict(on, cloudflared_coexist=True))
+        edge = "198.41.192.0/24, 198.41.200.0/24, 198.41.218.0/24, 198.41.219.0/24"
         self.check("firewall: with Cloudflare Tunnel coexistence the tunnel port on the edge ranges is accepted",
-                   all(f"ip daddr {{ 198.41.192.0/24, 198.41.200.0/24 }} {proto} dport 7844 accept" in with_edge
-                       for proto in ("tcp", "udp"))
-                   and with_edge.index("dport 7844") < with_edge.index("reject with"), with_edge)
-        self.check("firewall: without coexistence no edge range is accepted",
-                   "198.41." not in rules and "198.41." not in killswitch.ruleset({"cloudflared_coexist": False}))
-        rest = "\n".join(line for line in with_edge.splitlines() if "dport 7844" not in line) + "\n"
-        self.check("firewall: coexistence changes nothing else in the rules", rest == rules)
+                   lines_of_chain(with_edge, "edge") == [f"ip daddr {{ {edge} }} {proto} dport 7844 accept"
+                                                         for proto in ("tcp", "udp")]
+                   and lines_of_chain(with_edge, "kill_switch")[-2:] == [
+                       "jump edge", "reject with icmpx type admin-prohibited"], with_edge)
+        self.check("firewall: without coexistence no edge range is accepted", "198.41." not in rules)
+        rest = with_edge.split("    chain edge {")[0] + "    chain kill_switch {" + with_edge.split(
+            "    chain kill_switch {")[1].replace("        jump edge\n", "")
+        self.check("firewall: coexistence changes nothing else in the rules", rest == rules, rest)
 
 
 class SyncTest(support.TestCase):
 
     def test_off_and_never_set_up(self):
-        killswitch.sync(support.settings(), log=lambda m: None)
+        killswitch.sync(support.settings(ipv6_guard=False), log=lambda m: None)
         self.check("off and never set up: no host command is run",
                    support.HOST_CALLS == [], str(support.HOST_CALLS))
 
@@ -136,7 +144,7 @@ class SyncTest(support.TestCase):
         self.check("bringing an unchanged kill switch in line starts the watchdog but does not restart it",
                    ["systemctl", "start", "exitwarden-guard"] in ran
                    and ["systemctl", "restart", "exitwarden-guard"] not in ran, str(ran))
-        killswitch.sync(dict(on, kill_switch_firewall=False), log=lambda m: None)
+        killswitch.sync(dict(on, kill_switch_firewall=False, ipv6_guard=False), log=lambda m: None)
         self.check("the firewall layer can be turned off on its own",
                    not os.path.exists(paths.KILLSWITCH_SERVICE) and not os.path.exists(killswitch.rules_file())
                    and os.path.exists(paths.GUARD_SERVICE))

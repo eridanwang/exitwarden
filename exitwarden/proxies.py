@@ -216,10 +216,10 @@ def proxy_udp_incapable(p: dict) -> bool:
     """Whether this mihomo proxy must not be handed UDP.
 
     When UDP is routed to such an outbound, mihomo neither relays nor drops it but goes on to the
-    next rule. In an exitwarden config nothing follows MATCH, so the UDP ends up unmatched, and
-    mihomo sends unmatched UDP DIRECT: it leaves through the physical interface with the host's
-    real public IP (WebRTC, QUIC and every other UDP flow leak). This is how a chained
-    residential exit leaks the real IP (mihomo issues #2426 and #1573).
+    next rule. Unless a NETWORK,udp rule further down takes it (see build_config), the UDP ends up
+    unmatched, and mihomo sends unmatched UDP DIRECT: it leaves through the physical interface
+    with the host's real public IP (WebRTC, QUIC and every other UDP flow leak). This is how a
+    chained residential exit leaks the real IP (mihomo issues #2426 and #1573).
 
     The test:
       * An outbound with dialer-proxy (a chained http or socks5 exit) never counts as capable:

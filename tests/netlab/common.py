@@ -152,3 +152,28 @@ def protocol_links(address: str) -> dict:
         "tuic": f"tuic://{L.NODE_UUID}:{L.NODE_PASSWORD}@{address}:{L.PORTS['tuic']}?congestion_control=bbr&alpn=h3"
                 f"&sni={L.NODE_NAME}&allow_insecure=1#tuic",
     }
+
+
+def stop_mihomo(lab) -> None:
+    """Stop the pi's mihomo through the panel and wait until it has stopped."""
+    lab.panel("POST", "/api/service", {"action": "stop"})
+    lab.wait(lambda: lab.pi.run(["systemctl", "is-active", "mihomo"]).stdout.strip() != "active", "mihomo to stop")
+
+
+def start_mihomo(lab) -> None:
+    """Start the pi's mihomo through the panel and wait until traffic flows through node-a."""
+    lab.panel("POST", "/api/service", {"action": "start"})
+    lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a", lab.snapshot, timeout=60)
+
+
+def leak_checks(lab) -> dict:
+    """The leak self-test as the panel runs it: (status, detail) of each check, by its key."""
+    body = lab.panel("POST", "/api/selftest/leak", timeout=90).get("body") or {}
+    result = body.get("result") if isinstance(body, dict) else None
+    return {c["key"]: (c["status"], c["detail"]) for c in (result or {}).get("checks", [])}
+
+
+def gate_history(lab) -> list:
+    """The gate's history as the panel shows it, newest first."""
+    body = lab.panel("GET", "/api/killswitch/history").get("body") or {}
+    return body.get("history", []) if isinstance(body, dict) else []

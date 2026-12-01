@@ -8,9 +8,9 @@
 `pi` is the machine under test: a host on a home network, with its own system directories, where
 exitwarden gets installed. `client` is another device on that network. `router` is the home
 router: it switches the home network, forwards to the internet with source NAT, and answers DNS.
-`inet` is the internet: the sites, the public and the domestic resolvers, an NTP address and the
-Cloudflare Tunnel edge addresses, all served by services.py, which logs every request with the
-address it came from. `node-a` and `node-b` are proxy nodes: mihomo with one listener per protocol
+`inet` is the internet: the sites, the public and the domestic resolvers, an NTP address, a STUN
+server, an office network and the Cloudflare Tunnel edge addresses, all served by services.py,
+which logs every request with the address it came from. `node-a` and `node-b` are proxy nodes: mihomo with one listener per protocol
 and transport (see PORTS). `exit` is a plain SOCKS5/HTTP proxy for chained exits.
 
 Seen from the internet, everything that leaves the home network directly comes from HOME, the
@@ -42,6 +42,10 @@ SITE, SITE6 = "11.0.2.50", "2001:db8:2::50"
 RESOLVER = "11.0.2.53"
 DOMESTIC = ("223.5.5.5", "119.29.29.29")    # the resolvers exitwarden uses for direct traffic by default
 EDGE = ("198.41.192.167", "198.41.200.13")  # Cloudflare Tunnel edge addresses
+EDGE_US = "198.41.218.10"                   # an edge address of Cloudflare's US region
+OFFICE = "11.0.5.80"                        # a network that may bypass the proxy (route_exclude)
+STUN_PORT = 19302                           # the port of exitwarden's default STUN server
+LAN_NAME, LAN_HOST = "printer.lan", "192.168.1.77"   # a name of the home network
 NODE_A, NODE_B, EXIT = "11.0.1.10", "11.0.1.11", "11.0.3.20"
 NODE_PASSWORD = "lab-secret"
 NODE_UUID = "11111111-2222-3333-4444-555555555555"
@@ -63,6 +67,9 @@ NAMES = {
         "node-b.test": {"A": [NODE_B]},
         "exit.test": {"A": [EXIT]},
         "argotunnel.com": {"A": list(EDGE)},
+        "region1.v2.argotunnel.com": {"A": [EDGE[0]]},
+        "region2.v2.argotunnel.com": {"A": [EDGE[1]]},
+        LAN_NAME: {"A": [LAN_HOST]},
     },
 }
 
@@ -189,7 +196,7 @@ class Lab:
         i.sh(f"ip addr add {ISP}/30 dev home; ip -6 addr add 2001:db8::1/64 dev home nodad; "
              f"ip -6 route add {HOME6}:/64 via 2001:db8::2; "
              "sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1; "
-             + "; ".join(f"ip addr add {a}/32 dev lo" for a in (SITE, RESOLVER, *DOMESTIC, *EDGE))
+             + "; ".join(f"ip addr add {a}/32 dev lo" for a in (SITE, RESOLVER, *DOMESTIC, *EDGE, EDGE_US, OFFICE))
              + f"; ip -6 addr add {SITE6}/128 dev lo nodad")
         for machine, port, address in ((self.node_a, "to-node-a", NODE_A), (self.node_b, "to-node-b", NODE_B),
                                        (self.exit, "to-exit", EXIT)):
@@ -206,15 +213,17 @@ class Lab:
         with open(os.path.join(LAB, "names.json"), "w") as f:
             json.dump(NAMES, f)
         common = ["--table", os.path.join(LAB, "names.json")]
-        udp = [f"{SITE}:9000:udp", f"[{SITE6}]:9000:udp", f"{SITE}:123:ntp", f"{SITE}:443:quic"]
+        udp = [f"{SITE}:9000:udp", f"[{SITE6}]:9000:udp", f"{SITE}:123:ntp", f"{SITE}:443:quic",
+               f"{OFFICE}:9000:office-udp"]
         tcp = []
-        for edge in EDGE:
+        for edge in (*EDGE, EDGE_US):
             udp.append(f"{edge}:7844:edge")
             tcp += [f"{edge}:7844:edge", f"{edge}:8443:edge-other-port"]
         self.inet.spawn([sys.executable, "-I", "-B", os.path.join(HERE, "services.py"),
                          "--log", self.hit_log(self.inet), "--ready", os.path.join(self.inet.dir, "ready"),
                          "--www", os.path.join(self.inet.dir, "www"), *common,
-                         "--http", SITE, "--http", f"[{SITE6}]", "--tls", SITE,
+                         "--http", SITE, "--http", f"[{SITE6}]", "--http", OFFICE, "--tls", SITE,
+                         "--stun", f"{SITE}:{STUN_PORT}",
                          *[x for a in (RESOLVER, *DOMESTIC) for x in ("--dns", a)],
                          *[x for item in udp for x in ("--udp", item)],
                          *[x for item in tcp for x in ("--tcp", item)]], "services.log")

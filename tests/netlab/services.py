@@ -8,14 +8,16 @@ from the home network.
 
     services.py --log FILE --ready FILE [--www DIR] [--table FILE]
                 [--http ADDRESS]... [--tls ADDRESS]... [--dns ADDRESS]...
-                [--udp ADDRESS:PORT:NAME]... [--tcp ADDRESS:PORT:NAME]...
+                [--udp ADDRESS:PORT:NAME]... [--tcp ADDRESS:PORT:NAME]... [--stun ADDRESS:PORT]...
 
---http  answers on port 80: 204 for /generate_204, the file of that name from --www when there is
-        one, otherwise a JSON object that repeats the request and names the peer.
+--http  answers on port 80: 204 for /generate_204, the peer's address as plain text for /ip, the
+        file of that name from --www when there is one, otherwise a JSON object that repeats the
+        request and names the peer.
 --tls   accepts on port 443, notes the server name of the TLS greeting and closes.
 --dns   answers on port 53, UDP and TCP, from the table (see Table).
 --udp   answers each datagram with a JSON object that names the peer.
 --tcp   sends such an object to whoever connects and closes.
+--stun  answers a STUN binding request (RFC 5389) with the peer's address in XOR-MAPPED-ADDRESS.
 
 An IPv6 address is written in brackets where a port follows.
 """
@@ -105,8 +107,10 @@ def http_server(family, host: str, log: Log, www):
                 self.end_headers()
                 return
             payload, kind = None, "application/json"
+            if path == "/ip":
+                payload, kind = (peer + "\n").encode(), "text/plain; charset=utf-8"
             name = os.path.normpath("/" + path).lstrip("/")
-            if www and name and os.path.isfile(os.path.join(www, name)):
+            if payload is None and www and name and os.path.isfile(os.path.join(www, name)):
                 with open(os.path.join(www, name), "rb") as f:
                     payload, kind = f.read(), "text/plain; charset=utf-8"
             if payload is None:
@@ -187,6 +191,30 @@ def udp_loop(sock, service: str, log: Log):
             pass
 
 
+STUN_COOKIE = 0x2112A442
+
+
+def stun_loop(sock, log: Log):
+    """Answer each binding request with the peer's address and port in XOR-MAPPED-ADDRESS."""
+    local, port = sock.getsockname()[0], sock.getsockname()[1]
+    while True:
+        data, peer = sock.recvfrom(2048)
+        if len(data) < 20 or struct.unpack("!HHI", data[:8]) != (0x0001, 0, STUN_COOKIE):
+            continue
+        log.hit("stun", peer[0], local, port=port)
+        transaction = data[8:20]
+        v6 = ":" in peer[0]
+        raw = socket.inet_pton(socket.AF_INET6 if v6 else socket.AF_INET, peer[0])
+        mask = struct.pack("!I", STUN_COOKIE) + transaction
+        value = struct.pack("!BBH", 0, 2 if v6 else 1, peer[1] ^ (STUN_COOKIE >> 16)) + bytes(
+            b ^ m for b, m in zip(raw, mask))
+        body = struct.pack("!HH", 0x0020, len(value)) + value
+        try:
+            sock.sendto(struct.pack("!HHI", 0x0101, len(body), STUN_COOKIE) + transaction + body, peer)
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------------ DNS
 def dns_answer(query: bytes, peer: str, local: str, table: Table, log: Log):
     if len(query) < 17:
@@ -247,7 +275,7 @@ def main():
     p.add_argument("--ready", required=True)
     p.add_argument("--www")
     p.add_argument("--table")
-    for flag in ("--http", "--tls", "--dns", "--udp", "--tcp"):
+    for flag in ("--http", "--tls", "--dns", "--udp", "--tcp", "--stun"):
         p.add_argument(flag, action="append", default=[])
     a = p.parse_args()
     log, table, jobs = Log(a.log), Table(a.table), []
@@ -275,6 +303,10 @@ def main():
                 start(loop, sock, name, log)
             else:
                 start(tcp_loop, sock, name, log, True)
+    for item in a.stun:
+        address, port = item.rsplit(":", 1)
+        family, host = split_address(address)
+        start(stun_loop, bound(socket.SOCK_DGRAM, family, host, int(port)), log)
     with open(a.ready, "w") as f:
         f.write("ready\n")
     for thread in jobs:

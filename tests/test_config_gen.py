@@ -19,16 +19,16 @@ class SettingsTest(support.TestCase):
     def test_dns_section(self):
         """The DNS section of the config.
 
-        It states `ipv6` itself, sends its own queries through the rules only when asked to, and
+        It states `ipv6` itself, sends its own queries through the rules unless told not to, and
         resolves names that leave directly with the resolvers of the node addresses."""
         cfg = config_gen.build_config(
             [{"id": "n1", "type": "hysteria2", "name": "x", "server": "1.1.1.1", "port": 443, "password": "p"}],
             [], support.settings())
         self.check("dns ipv6 explicit follows top", cfg["dns"].get("ipv6") is False)
-        self.check("respect-rules omitted by default", "respect-rules" not in cfg["dns"])
-        self.check("respect-rules emitted when on",
-                   config_gen.build_config([], [], support.settings(dns_respect_rules=True))
-                   ["dns"].get("respect-rules") is True)
+        self.check("respect-rules on by default", cfg["dns"].get("respect-rules") is True)
+        self.check("respect-rules omitted when off",
+                   "respect-rules" not in config_gen.build_config(
+                       [], [], support.settings(dns_respect_rules=False))["dns"])
         cfg = config_gen.build_config([support.node()], [], support.settings())
         self.check("names leaving DIRECT use the node-address resolvers",
                    cfg["dns"].get("direct-nameserver") == cfg["dns"]["proxy-server-nameserver"])
@@ -64,11 +64,12 @@ class SettingsTest(support.TestCase):
     def test_cloudflare_tunnel_coexistence(self):
         cfg = config_gen.build_config([support.node()], [], support.settings())
         self.check("no cloudflared entries by default",
-                   "hosts" not in cfg and not any("198.41." in r for r in cfg["rules"]))
+                   "hosts" not in cfg and not any("198.41." in r for r in cfg["rules"])
+                   and "+.argotunnel.com" not in cfg["dns"]["fake-ip-filter"])
         cfg = config_gen.build_config([support.node()], [], support.settings(cloudflared_coexist=True))
-        self.check("cloudflared coexistence adds hosts and direct ranges",
-                   "region1.v2.argotunnel.com" in cfg.get("hosts", {})
-                   and "IP-CIDR,198.41.192.0/24,DIRECT,no-resolve" in cfg["rules"])
+        self.check("cloudflared coexistence sends the tunnel's port on the edge direct",
+                   "AND,((IP-CIDR,198.41.192.0/24,no-resolve),(DST-PORT,7844)),DIRECT" in cfg["rules"]
+                   and "hosts" not in cfg, str(cfg["rules"]))
 
     def test_access_from_the_lan(self):
         cfg = config_gen.build_config([support.node()], [], support.settings())
@@ -77,7 +78,9 @@ class SettingsTest(support.TestCase):
         cfg = config_gen.build_config([support.node()], [], support.settings(gateway_mode=True))
         self.check("gateway mode admits private clients only",
                    cfg["allow-lan"] is True and "192.168.0.0/16" in cfg["lan-allowed-ips"]
-                   and "0.0.0.0/0" not in cfg["lan-allowed-ips"] and cfg["dns"]["listen"] == "0.0.0.0:1053")
+                   and "0.0.0.0/0" not in cfg["lan-allowed-ips"])
+        self.check("the DNS listener stays on loopback, also in gateway mode",
+                   cfg["dns"]["listen"] == "127.0.0.1:1053")
 
     def test_default_exit(self):
         """The first entry of the PROXY selector is the exit after a start of mihomo."""

@@ -1,5 +1,6 @@
 """Routing rules: a rule's value and type as a mihomo rule line, the address ranges that always go
-direct, the Cloudflare Tunnel edge, and the rule presets.
+direct, the Cloudflare Tunnel edge, the rule presets, and the names and address ranges that the
+leak protection settings hold.
 
   * Routing rules may use wildcards. A rule's type is detected from its value (suffix, keyword,
     wildcard, IP-CIDR) or given explicitly (also exact domain, GEOIP, GEOSITE, process name).
@@ -19,20 +20,82 @@ SAFE_DIRECT_CIDRS = [
     "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10",
 ]
 
-# Edge ranges of Cloudflare Tunnel (cloudflared), sent direct when `cloudflared_coexist` is on.
-# cloudflared discovers its edge with its own DNS resolver, which bypasses /etc/hosts; under
-# fake-ip hijacking it gets a fake IP and the tunnel enters the proxy, where the TLS handshake to
-# port 7844 is so unreliable (EOF, timeouts) that the tunnel keeps reconnecting. cfg["hosts"]
-# gives it the real edge IPs, and these ranges send the traffic to those IPs direct.
-EDGE_DIRECT_CIDRS = ["198.41.192.0/24", "198.41.200.0/24"]
-EDGE_PORT = 7844                 # cloudflared connects to the edge on this port, over TCP and UDP
+# Cloudflare Tunnel (cloudflared) next to the TUN device, when `cloudflared_coexist` is on. Only
+# the tunnel's own traffic goes direct: port 7844, over TCP and UDP, to the edge ranges of
+# Cloudflare's default regions and its US region (the ranges Cloudflare publishes in "Cloudflare
+# Tunnel with firewall"). Through the proxy the tunnel's TLS handshake to port 7844 is so
+# unreliable (EOF, timeouts) that the tunnel keeps reconnecting. The IPv6 ranges are used with
+# IPv6 on. cloudflared finds the edge by looking up EDGE_NAMES with a resolver of its own, which
+# the TUN's DNS hijack answers; those names stay out of fake-ip, so that it gets real addresses.
+EDGE_DIRECT_CIDRS = ["198.41.192.0/24", "198.41.200.0/24", "198.41.218.0/24", "198.41.219.0/24"]
+EDGE_DIRECT_CIDRS6 = ["2606:4700:a0::/48", "2606:4700:a8::/48", "2606:4700:a1::/48",
+                      "2606:4700:a9::/48"]
+EDGE_PORT = 7844
+EDGE_NAMES = ["+.argotunnel.com", "+.cftunnel.com"]
 
-# argotunnel edge discovery names -> real edge IPs (anycast and stable; the two regions back each
-# other up).
-EDGE_HOSTS = {
-    "region1.v2.argotunnel.com": "198.41.192.167",
-    "region2.v2.argotunnel.com": "198.41.200.13",
-}
+
+def edge_rule_lines(ipv6: bool) -> list:
+    """The rule lines that send the tunnel's port on the edge ranges direct."""
+    lines = [f"AND,((IP-CIDR,{c},no-resolve),(DST-PORT,{EDGE_PORT})),DIRECT"
+             for c in EDGE_DIRECT_CIDRS]
+    if ipv6:
+        lines += [f"AND,((IP-CIDR6,{c},no-resolve),(DST-PORT,{EDGE_PORT})),DIRECT"
+                  for c in EDGE_DIRECT_CIDRS6]
+    return lines
+
+
+# ---------------------------------------------------------------- names and address ranges
+_LABEL = r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)"
+
+
+def domain_name_ok(value: str) -> bool:
+    """Whether `value` is a domain name such as lan or home.arpa: labels of letters, digits,
+    hyphens and underscores, separated by dots."""
+    return len(value) <= 253 and bool(re.fullmatch(rf"{_LABEL}(?:\.{_LABEL})*", value))
+
+
+def name_pattern_ok(value: str) -> bool:
+    """Whether `value` is a name pattern of mihomo's domain matching, as fake-ip-filter and hosts
+    take it: a domain name whose labels may be `*` (any one label), optionally led by `+.` (the
+    name and every name below it) or `.` (every name below it). At least one label is a name."""
+    body = value[2:] if value.startswith("+.") else value[1:] if value.startswith(".") else value
+    labels = body.split(".")
+    return (0 < len(body) <= 253 and any(label != "*" for label in labels)
+            and all(label == "*" or re.fullmatch(_LABEL, label) for label in labels))
+
+
+def parse_hosts_entry(value) -> tuple | None:
+    """A `hosts` entry, name=address, as (name in lower case, address); None when it is none."""
+    name, sep, address = str(value).partition("=")
+    name = name.strip().lower()
+    if not sep or not name_pattern_ok(name):
+        return None
+    try:
+        return name, str(ipaddress.ip_address(address.strip()))
+    except ValueError:
+        return None
+
+
+def hosts_entry_ok(value: str) -> bool:
+    return parse_hosts_entry(value) is not None
+
+
+def address_range(value):
+    """An address or a range in CIDR notation as an ip_network; None when it is neither."""
+    try:
+        return ipaddress.ip_network(str(value).strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def address_or_range_ok(value: str) -> bool:
+    return address_range(value) is not None
+
+
+def excluded_range_ok(value: str) -> bool:
+    """A range that may bypass the proxy: any address range but a default route."""
+    net = address_range(value)
+    return net is not None and net.prefixlen > 0
 
 # Rule presets: key -> (name, description, [mihomo rule lines]). GEOSITE and GEOIP need geodata
 # files, which mihomo downloads at run time (through the proxy), so presets are best enabled once

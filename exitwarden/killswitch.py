@@ -1,100 +1,172 @@
-"""The kill switch outside the mihomo config: bringing the firewall table and the watchdog's unit
-in line with the settings, and reporting their status. The watchdog's loop is in guard.
+"""The firewall layer and the kill switch's state outside the mihomo config: the nftables table that
+keeps traffic from leaving outside the proxy and its boot-time unit, the watchdog's unit, the
+pause, the history of the gate and the exit IP the watchdog saw, and their status. The watchdog's
+loop is in guard.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
 import shutil
 import sys
+import time
 
 from . import host, paths
 
 # The kill switch has two parts outside the mihomo config (see config_gen for the part inside it):
 #   * the watchdog service, which checks the exit node and steers the KILL-SWITCH selector;
-#   * a firewall table, which keeps traffic from leaving directly while mihomo is not running.
+#   * a part of the firewall table, which keeps traffic from leaving directly while mihomo is not
+#     running.
+# The firewall table, `inet exitwarden`, holds every rule that keeps traffic from leaving outside
+# the proxy. It is loaded while at least one of its parts is wanted (see firewall_parts).
 
 NFT_TABLE = "exitwarden"
+HISTORY_SIZE = 100                        # gate changes kept in the history
+
+# Destinations that are never proxied: loopback, private, link-local, CGNAT and multicast ranges.
+LOCAL_V4 = ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+            "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"]
+LOCAL_V6 = ["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"]
+
+
+def _state_file(name: str) -> str:
+    from .store import STATE_DIR
+    return os.path.join(STATE_DIR, name)
 
 
 def rules_file() -> str:
-    from .store import STATE_DIR
-    return os.path.join(STATE_DIR, "killswitch.nft")
+    """The firewall rules as the settings want them; the boot-time unit loads this file."""
+    return _state_file("killswitch.nft")
+
+
+def paused_rules_file() -> str:
+    """The firewall rules loaded while the kill switch is paused; never loaded at boot."""
+    return _state_file("killswitch-paused.nft")
+
+
+def firewall_parts(settings: dict) -> list:
+    """The parts of the firewall table that the settings want:
+      * kill_switch: sent and forwarded packets to non-local addresses leave only through the TUN
+        device, as mihomo's marked traffic, or as replies;
+      * ipv6_guard: while IPv6 is not proxied, sent and forwarded IPv6 packets to non-local
+        addresses are rejected;
+      * gateway_guard: in gateway mode, forwarded packets to non-local addresses leave only
+        through the TUN device, also while mihomo is stopped and with the kill switch off.
+    A part whose switch is missing from `settings` is not wanted, so that a partial settings
+    object such as {"kill_switch": False} wants none."""
+    parts = []
+    if settings.get("kill_switch") and settings.get("kill_switch_firewall", True):
+        parts.append("kill_switch")
+    if settings.get("ipv6_guard") and not settings.get("ipv6"):
+        parts.append("ipv6_guard")
+    if settings.get("gateway_mode"):
+        parts.append("gateway_guard")
+    return parts
 
 
 def firewall_wanted(settings: dict) -> bool:
-    return bool(settings.get("kill_switch")) and bool(settings.get("kill_switch_firewall", True))
+    return bool(firewall_parts(settings))
 
 
-def ruleset(settings: dict | None = None) -> str:
-    """nftables rules of the firewall layer. Packets this host sends or forwards to anything but
-    local networks are accepted only if they enter the mihomo tunnel device, carry the mark of
-    mihomo's own connections (`routing-mark` in the rendered config), answer a connection that
-    was opened from outside, or are NTP. Everything else is rejected, so nothing else leaves
-    directly while mihomo is stopped, restarting or has crashed.
-    NTP is let through because a Raspberry Pi has no battery-backed clock: with a clock that is
-    far off, the TLS handshake to the node fails, and the clock could never be corrected.
-    With Cloudflare Tunnel coexistence on, the tunnel's port on the edge ranges is let through as
-    well: those ranges are direct for every program while mihomo runs, and a tunnel that is the
-    way into this host should not go down with mihomo.
+def _local_sets(settings: dict) -> tuple:
+    """The local destinations of each family, with the ranges that bypass the proxy, merged so
+    that no two elements of an nftables set overlap."""
+    from . import config_gen
+    nets = [ipaddress.ip_network(c) for c in LOCAL_V4 + LOCAL_V6 + config_gen.excluded_ranges(settings)]
+    return tuple(", ".join(str(n) for n in ipaddress.collapse_addresses(n for n in nets if n.version == v))
+                 for v in (4, 6))
+
+
+def ruleset(settings: dict | None = None, paused_until: float | None = None) -> str:
+    """nftables rules of the firewall layer. Local destinations are accepted first: the local
+    network, loopback and multicast, and the ranges that bypass the proxy. Then each part that
+    the settings want (see firewall_parts) decides about the rest.
+    The kill switch part lets NTP through when the settings allow it: a Raspberry Pi has no
+    battery-backed clock, and with a clock that is far off the TLS handshake to the node fails and
+    the clock could never be corrected. With Cloudflare Tunnel coexistence on, the tunnel's port
+    on the edge ranges is let through as well: those ranges are direct for every program while
+    mihomo runs, and a tunnel that is the way into this host should not go down with mihomo.
+    With `paused_until`, an epoch time, the kill switch part lets everything pass until then; the
+    kernel's clock ends the pause, also when no process of exitwarden runs.
     ICMP redirects from this host are dropped: with gateway mode on they would tell a LAN device
     to send around this host what the rules here have just refused to forward.
     The first two lines make loading the file repeatable."""
     from . import config_gen, rules
-    edge = ""
-    if (settings or {}).get("cloudflared_coexist"):
-        ranges = ", ".join(rules.EDGE_DIRECT_CIDRS)
-        edge = (f"        ip daddr {{ {ranges} }} tcp dport {rules.EDGE_PORT} accept\n"
-                f"        ip daddr {{ {ranges} }} udp dport {rules.EDGE_PORT} accept\n")
-    return f"""#!/usr/sbin/nft -f
-# Generated by exitwarden (kill switch). Change it through the exitwarden settings, not by hand.
-table inet {NFT_TABLE}
-delete table inet {NFT_TABLE}
-table inet {NFT_TABLE} {{
-    chain wan {{
-        oifname "{config_gen.TUN_DEVICE}" accept
-        meta mark {config_gen.GUARD_MARK:#010x} accept
-        ct direction reply accept
-        udp dport 123 accept
-{edge}        reject with icmpx type admin-prohibited
-    }}
-    chain egress {{
-        oifname "lo" accept
-        ip daddr {{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
-        ip6 daddr {{ ::1, fc00::/7, fe80::/10, ff00::/8 }} accept
-        jump wan
-    }}
-    chain output {{
-        type filter hook output priority 0; policy accept;
-        icmp type redirect drop
-        icmpv6 type nd-redirect drop
-        jump egress
-    }}
-    chain forward {{
-        type filter hook forward priority 0; policy accept;
-        jump egress
-    }}
-}}
-"""
+    s = settings or {}
+    parts = firewall_parts(s)
+    mark = f"meta mark {config_gen.GUARD_MARK:#010x} accept"
+    tun = f'oifname "{config_gen.TUN_DEVICE}" accept'
+    reject = "reject with icmpx type admin-prohibited"
+    local4, local6 = _local_sets(s)
+    chains = [("local", ['oifname "lo" accept', f"ip daddr {{ {local4} }} accept",
+                         f"ip6 daddr {{ {local6} }} accept"])]
+    edge = bool(s.get("cloudflared_coexist"))
+    if edge:
+        lines = []
+        for family, ranges in (("ip", rules.EDGE_DIRECT_CIDRS),
+                               ("ip6", rules.EDGE_DIRECT_CIDRS6 if s.get("ipv6") else [])):
+            if ranges:
+                lines += [f"{family} daddr {{ {', '.join(ranges)} }} {proto} dport {rules.EDGE_PORT} accept"
+                          for proto in ("tcp", "udp")]
+        chains.append(("edge", lines))
+    if "kill_switch" in parts:
+        lines = [f"meta time < {int(paused_until)} return"] if paused_until else []
+        lines += [tun, mark, "ct direction reply accept"]
+        if s.get("kill_switch_allow_ntp", True):
+            lines.append("udp dport 123 accept")
+        chains.append(("kill_switch", lines + (["jump edge"] if edge else []) + [reject]))
+    if "ipv6_guard" in parts:
+        chains.append(("ipv6_guard", ["meta nfproto ipv4 return", mark, "ct direction reply accept",
+                                      reject]))
+    if "gateway_guard" in parts:
+        chains.append(("gateway_guard", [tun, "ct direction reply accept"]
+                       + (["jump edge"] if edge else []) + [reject]))
+    jumps = {"output": ["kill_switch", "ipv6_guard"],
+             "forward": ["kill_switch", "gateway_guard", "ipv6_guard"]}
+    chains.append(("output", ["type filter hook output priority 0; policy accept;",
+                              "icmp type redirect drop", "icmpv6 type nd-redirect drop", "jump local"]
+                   + [f"jump {part}" for part in jumps["output"] if part in parts]))
+    chains.append(("forward", ["type filter hook forward priority 0; policy accept;", "jump local"]
+                   + [f"jump {part}" for part in jumps["forward"] if part in parts]))
+    body = "".join(f"    chain {name} {{\n" + "".join(f"        {line}\n" for line in lines) + "    }\n"
+                   for name, lines in chains)
+    return (f"#!/usr/sbin/nft -f\n"
+            f"# Generated by exitwarden (firewall layer). Change it through the exitwarden settings, "
+            f"not by hand.\n"
+            f"table inet {NFT_TABLE}\n"
+            f"delete table inet {NFT_TABLE}\n"
+            f"table inet {NFT_TABLE} {{\n{body}}}\n")
 
 
 def load_firewall(settings: dict | None = None, log=print) -> bool:
-    """Load the firewall table now and have it loaded at every boot before the network is up."""
+    """Load the firewall table at once and have it loaded at every boot before the network is up.
+    While the kill switch is paused, the table loaded here lets traffic past its kill switch part
+    until the pause ends; the one that the boot-time unit loads never does."""
     nft = shutil.which("nft")
     if not nft:
-        log("Kill switch: the nft command is not installed, so direct traffic is not blocked "
-            "while mihomo is stopped (install nftables, then apply again)")
+        log("Firewall: the nft command is not installed, so the firewall does not keep traffic "
+            "from leaving outside the proxy (install nftables, then apply again)")
         return False
+    settings = settings or {}
     rules = rules_file()
     os.makedirs(os.path.dirname(rules), mode=0o700, exist_ok=True)
     host.write_if_changed(rules, ruleset(settings))
-    r = host.run([nft, "-f", rules])
+    until = paused_until() if "kill_switch" in firewall_parts(settings) else None
+    load = rules
+    if until:
+        load = paused_rules_file()
+        host.write_text(load, ruleset(settings, paused_until=until))
+    elif os.path.exists(paused_rules_file()):
+        os.remove(paused_rules_file())
+    r = host.run([nft, "-f", load])
     if r.returncode != 0:
-        log(f"Kill switch: loading the firewall rules failed: {(r.stderr or r.stdout).strip()}")
+        log(f"Firewall: loading the rules failed: {(r.stderr or r.stdout).strip()}")
         return False
     # Not stopped at shutdown (no Conflicts=shutdown.target): the table stays until the kernel halts.
     unit = f"""[Unit]
-Description=exitwarden kill switch firewall (no direct internet traffic outside the proxy)
+Description=exitwarden firewall (no traffic to the internet outside the proxy)
 DefaultDependencies=no
 After=local-fs.target
 Wants=network-pre.target
@@ -117,10 +189,10 @@ WantedBy=sysinit.target
 
 
 def remove_firewall(log=print) -> None:
-    """Remove the firewall table, its rules file and the unit that loads it. Does nothing, and
+    """Remove the firewall table, its rules files and the unit that loads it. Does nothing, and
     runs no command, when the firewall layer was never set up."""
-    rules = rules_file()
-    if not (os.path.exists(paths.KILLSWITCH_SERVICE) or os.path.exists(rules)):
+    files = [f for f in (rules_file(), paused_rules_file()) if os.path.exists(f)]
+    if not (os.path.exists(paths.KILLSWITCH_SERVICE) or files):
         return
     if os.path.exists(paths.KILLSWITCH_SERVICE):
         host.service_action("exitwarden-killswitch", "disable", log)
@@ -130,15 +202,15 @@ def remove_firewall(log=print) -> None:
     nft = shutil.which("nft")
     if nft:
         host.run([nft, "delete", "table", "inet", NFT_TABLE])
-    if os.path.exists(rules):
-        os.remove(rules)
+    for f in files:
+        os.remove(f)
 
 
 def sync(settings: dict, log=print, load_firewall_now: bool = True) -> None:
     """Bring the watchdog service and the firewall layer in line with the settings. Repeatable;
-    with the kill switch off and never set up it runs no command.
+    with nothing wanted and nothing set up it runs no command.
     The firewall rules accept mihomo's own traffic by its mark, which mihomo carries only once it
-    runs the config rendered with the kill switch on. A caller that has not restarted mihomo with
+    runs the config rendered for these settings. A caller that has not restarted mihomo with
     that config passes load_firewall_now=False; rules loaded earlier stay loaded either way."""
     if settings.get("kill_switch"):
         py = sys.executable or "/usr/bin/python3"
@@ -178,8 +250,8 @@ WantedBy=mihomo.service
     elif load_firewall_now:
         load_firewall(settings, log)
     else:
-        log("Kill switch: the firewall rules are loaded by the next apply after mihomo has been "
-            "restarted with this config")
+        log("Firewall: the rules are loaded by the next apply after mihomo has been restarted "
+            "with this config")
 
 
 def status(settings: dict) -> dict:
@@ -190,6 +262,110 @@ def status(settings: dict) -> dict:
     info = {"enabled": True,
             "gate": {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(guard.gate(settings), "unknown"),
             "watchdog": host.service_status("exitwarden-guard")["active"] or "unknown"}
-    if firewall_wanted(settings):
+    if "kill_switch" in firewall_parts(settings):
         info["firewall"] = host.run(["systemctl", "is-active", "exitwarden-killswitch"]).stdout.strip() or "unknown"
+    until = paused_until()
+    if until:
+        info["paused_until"] = until
+    seen = exit_ip_record()
+    if seen.get("ip"):
+        info["exit_ip"] = seen
     return info
+
+
+# ---------------------------------------------------------------- state kept between processes
+def _read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def _write_json(path: str, value) -> None:
+    """Write `value` to `path` atomically, readable by its owner only."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+
+def pause_file() -> str:
+    return _state_file("killswitch-pause.json")
+
+
+def pause_record() -> dict:
+    """The pause as it was set: {"since", "until", "minutes"}, also after it has ended; {} when
+    there is none."""
+    return _read_json(pause_file(), {})
+
+
+def paused_until(now: float | None = None):
+    """The epoch time at which the pause ends, or None when the kill switch is not paused."""
+    try:
+        until = float(pause_record().get("until"))
+    except (TypeError, ValueError):
+        return None
+    return until if until > (time.time() if now is None else now) else None
+
+
+def set_pause(minutes: int, now: float | None = None) -> float:
+    """Record a pause of `minutes` that starts at `now` (the current time by default); returns
+    the time it ends."""
+    now = time.time() if now is None else now
+    until = now + 60 * minutes
+    _write_json(pause_file(), {"since": now, "until": until, "minutes": minutes})
+    return until
+
+
+def clear_pause() -> None:
+    try:
+        os.remove(pause_file())
+    except OSError:
+        pass
+
+
+def history_file() -> str:
+    return _state_file("killswitch-history.json")
+
+
+def history() -> list:
+    """The gate's changes, oldest first: {"time", "from", "to", "reason"}, where from and to are
+    open, blocked, paused or unknown."""
+    return [e for e in _read_json(history_file(), []) if isinstance(e, dict)]
+
+
+def record_gate(old: str, new: str, reason: str, now: float | None = None) -> None:
+    """Add a change of the gate to the history, which keeps the last HISTORY_SIZE of them."""
+    entries = history() + [{"time": round(time.time() if now is None else now), "from": old,
+                            "to": new, "reason": reason}]
+    try:
+        _write_json(history_file(), entries[-HISTORY_SIZE:])
+    except OSError:
+        pass
+
+
+def exit_ip_file() -> str:
+    return _state_file("exit-ip.json")
+
+
+def exit_ip_record() -> dict:
+    """The exit IP the watchdog saw last: {"ip", "checked", "since"}; {} before the first lookup."""
+    return _read_json(exit_ip_file(), {})
+
+
+def save_exit_ip(ip: str, now: float | None = None) -> str:
+    """Record `ip` as the exit IP seen at `now` (the current time by default); returns the one
+    recorded before ("" for none)."""
+    now = time.time() if now is None else now
+    before = exit_ip_record()
+    previous = str(before.get("ip") or "")
+    since = before.get("since") if previous == ip else now
+    try:
+        _write_json(exit_ip_file(), {"ip": ip, "checked": now, "since": since})
+    except OSError:
+        pass
+    return previous

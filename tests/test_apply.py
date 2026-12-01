@@ -147,7 +147,7 @@ class ApplyTest(support.TestCase):
         self.check("when mihomo did not start, the next apply tries the restart again",
                    not failed and ok and "systemctl restart mihomo" in events, f"{failure} / {message}")
 
-        st.data["settings"]["kill_switch"] = False
+        st.data["settings"].update(kill_switch=False, ipv6_guard=False)
         events.clear()
         ok, message = apply.apply_config(st, log=lambda m: None)
         self.check("switching off removes the firewall table before mihomo restarts",

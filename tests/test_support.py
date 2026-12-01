@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from tests import support
-from exitwarden import controller, deploy, host, killswitch, log, paths, proxies, store
+from exitwarden import controller, deploy, health, host, killswitch, log, paths, proxies, store
 
 
 class ProtectionTest(support.TestCase):
@@ -75,6 +75,13 @@ class ProtectionTest(support.TestCase):
     def test_uninstall_process_is_not_started(self):
         with self.assertRaises(AssertionError):
             deploy.spawn_uninstall(purge=False)
+
+    def test_proxy_port_resolver_and_stun_are_not_reached(self):
+        """The exit IP lookups go nowhere: the host may run a proxy of its own on the port."""
+        self.check("a lookup through the proxy port fails",
+                   health.exit_ip(support.settings())[0] == "" and "test run" in health.exit_ip(support.settings())[1])
+        self.check("the system resolver answers nothing", health.system_lookup("example.com")[0] == "")
+        self.check("the STUN lookup answers nothing", health.stun_exit_ip("stun.example.com:3478")[0] == "")
 
 
 class AfterTestTest(support.TestCase):

@@ -9,7 +9,8 @@
   settings           list the settings, show one, or change one (NAME VALUE)
   add                add nodes from links (--apply applies them)
   sub                subscriptions: list, add, update, del
-  selftest           self-test of the running deployment (installation, services, config, exit)
+  selftest           self-test of the running deployment (installation, services, config, exit;
+                     --leak checks the ways traffic could leave outside the proxy)
   restore-defaults   restore the default settings (nodes, subscriptions, rules and the panel
                      password stay)
   uninstall          uninstall (--purge also deletes the binary, the config and the state)
@@ -20,6 +21,7 @@
   update             make sure a working mihomo binary is installed (--code also updates the code)
   import-pihy2       take over the state of a pi-hy2 installation (--apply applies it)
   guard              kill switch watchdog (run as a service; --once checks a single time)
+  killswitch         pause the kill switch for some minutes, resume it, or show the gate's history
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 
 from . import (__version__, apply, backup, config_gen, deploy, health, host, killswitch, notify,
                paths, settings, subscription)
@@ -63,10 +66,12 @@ def cmd_status(args):
     ks = killswitch.status(store.data["settings"])
     if ks["enabled"]:
         print(f"Kill switch   : gate {ks['gate']}, watchdog {ks['watchdog']}"
-              + (f", firewall {ks['firewall']}" if "firewall" in ks else ""))
+              + (f", firewall {ks['firewall']}" if "firewall" in ks else "")
+              + (time.strftime(", paused until %H:%M", time.localtime(ks["paused_until"]))
+                 if "paused_until" in ks else ""))
     if args.ip:
         # The timeout and the retries are bounded, so that a dead exit does not hold the command up.
-        print(f"Exit IP       : {health.current_ip(timeout=6, retries=2)}")
+        print(f"Exit IP       : {health.current_ip(timeout=6, retries=2, settings=store.data['settings'])}")
     print("\nRecent mihomo log:")
     print(host.journal("mihomo", 15))
 
@@ -150,7 +155,8 @@ def cmd_uninstall(args):
 
 
 def cmd_selftest(args):
-    result = health.self_test(Store(), probe_ip=not args.quick)
+    result = (health.leak_test(Store()) if args.leak
+              else health.self_test(Store(), probe_ip=not args.quick))
     sym = {"ok": "ok", "warn": "warn", "fail": "FAIL", "skip": "skip"}
     for c in result["checks"]:
         line = f"  {sym.get(c['status'], '?'):<4} {c['label']}"
@@ -327,10 +333,34 @@ def cmd_guard(args):
         guard.run()
         return
     seen = guard.Watchdog().step(Store().data["settings"])
-    gate = {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(seen["gate"], "not available")
+    gate = "paused" if seen.get("paused") else guard.STATES.get(seen["gate"], "not available")
     answer = {True: "answers", False: "does not answer", None: "not probed"}[seen["healthy"]]
-    print(f"gate: {gate}   exit: {seen['exit'] or '-'} ({answer})"
-          + (f"   -> moved to {'open' if seen['action'] == guard.OPEN else 'blocked'}" if seen["action"] else ""))
+    print(f"Gate: {gate}")
+    print(f"Exit: {seen['exit'] or 'none'} ({answer})")
+    if seen.get("exit_ip"):
+        print(f"Exit IP: {seen['exit_ip']}")
+    if seen["action"]:
+        print(f"Moved the gate to {guard.STATES[seen['action']]}")
+
+
+def cmd_killswitch(args):
+    from . import guard
+    if args.ks_action == "history":
+        entries = killswitch.history()
+        if not entries:
+            print("The gate has not changed yet")
+        for e in entries:
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e.get('time', 0)))}  "
+                  f"{e.get('from', '?')} -> {e.get('to', '?')}  {e.get('reason', '')}")
+        return
+    settings_now = Store().data["settings"]
+    if args.ks_action == "pause":
+        ok, msg = guard.pause(settings_now, args.minutes)
+    else:
+        ok, msg = guard.resume(settings_now)
+    print(msg)
+    if not ok:
+        sys.exit(1)
 
 
 def cmd_update(args):
@@ -399,6 +429,8 @@ def build_parser():
 
     stp = sub.add_parser("selftest", help="self-test of the running deployment")
     stp.add_argument("--quick", action="store_true", help="skip the exit IP probe, which is slow")
+    stp.add_argument("--leak", action="store_true",
+                     help="check the ways traffic could leave outside the proxy instead")
     stp.set_defaults(func=cmd_selftest)
 
     rd = sub.add_parser("restore-defaults",
@@ -449,6 +481,15 @@ def build_parser():
     gd.add_argument("--once", action="store_true",
                     help="check the exit node once, move the gate if needed, and print the result")
     gd.set_defaults(func=cmd_guard)
+
+    ks = sub.add_parser("killswitch", help="pause the kill switch, resume it, or show the gate's history")
+    kss = ks.add_subparsers(dest="ks_action", required=True)
+    ksp = kss.add_parser("pause", help="open the gate and let traffic past the kill switch's firewall "
+                                       "part for some minutes")
+    ksp.add_argument("minutes", type=int, help="minutes until the kill switch is on again (1 to 1440)")
+    ksp.set_defaults(func=cmd_killswitch)
+    kss.add_parser("resume", help="end a pause at once").set_defaults(func=cmd_killswitch)
+    kss.add_parser("history", help="show the gate's last changes").set_defaults(func=cmd_killswitch)
     return p
 
 

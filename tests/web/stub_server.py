@@ -9,10 +9,11 @@ given; the password is "stub-password". tests/web/run_browser.py imports it and 
 It serves web/ with the security headers of the real panel, its Content Security Policy
 included, and answers every request the panel makes from a state in memory: nodes of every
 protocol, two subscriptions, rules and presets, settings with the kill switch on; a status with
-two host warnings; traffic, logs, a self-test result and a config preview. Writes change that
-state, so the page shows what it saved, and every API request is recorded with its body. Like the
-real panel it wants a token for the API and the X-Requested-With header on each request. Nothing
-here runs a command or reads a file outside web/.
+two host warnings; traffic, logs, a self-test and a leak self-test result, the kill switch's
+history and pause, and a config preview. Writes change that state, so the page shows what it
+saved, and every API request is recorded with its body. Like the real panel it wants a token for
+the API and the X-Requested-With header on each request. Nothing here runs a command or reads a
+file outside web/.
 """
 
 from __future__ import annotations
@@ -39,13 +40,19 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; cha
 # secret, which it never sends).
 DEFAULT_SETTINGS = {
     "mixed_port": 7890, "allow_lan": False, "gateway_mode": False, "log_level": "warning", "ipv6": False,
-    "dns_respect_rules": False, "tun_stack": "system", "tun_dns_hijack": ["any:53"], "tun_auto_redirect": True,
+    "dns_respect_rules": True, "tun_stack": "system", "tun_dns_hijack": ["any:53"], "tun_auto_redirect": True,
     "fake_ip_range": "198.18.0.1/16", "dns_nameservers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
     "dns_china": ["223.5.5.5", "119.29.29.29"], "default_up": "20 Mbps", "default_down": "100 Mbps",
     "tcp_concurrent": True, "keep_alive_interval": 30, "keep_alive_idle": 600, "disable_proxy_udp": False,
     "auto_interval": 300, "auto_tolerance": 50, "presets": [], "final": "PROXY", "github_mirror": "",
     "webhook_url": "", "external_controller": "127.0.0.1:9090", "cloudflared_coexist": False,
     "kill_switch": False, "kill_switch_interval": 30, "kill_switch_firewall": True,
+    "ipv6_guard": True, "lan_domains": ["lan", "home.arpa", "localdomain", "internal"], "lan_dns": "",
+    "fake_ip_filter": ["*.lan", "*.local", "+.pool.ntp.org", "time.*.com"], "hosts": [], "udp_fallback": "front",
+    "route_exclude": [], "kill_switch_fails": 2, "kill_switch_allow_ntp": True,
+    "kill_switch_probe_urls": ["http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204"],
+    "kill_switch_failover": False, "exit_ip_check_minutes": 10, "exit_ip_url": "https://api.ipify.org",
+    "expected_exit": [], "stun_server": "stun.l.google.com:19302",
 }
 
 PRESET_CATALOG = [
@@ -105,6 +112,28 @@ SELF_TEST = {
     ],
     "summary": {"ok": 3, "warn": 1, "fail": 1, "skip": 1},
 }
+
+LEAK_TEST = {
+    "ok": False,
+    "checks": [
+        {"key": "ipv4", "label": "IPv4 goes into the TUN device", "status": "ok", "detail": "IPv4 to 1.1.1.1 goes into Meta"},
+        {"key": "ipv6", "label": "IPv6 is rejected while it is not proxied", "status": "ok",
+         "detail": "IPv6 is not proxied, and the IPv6 guard rejects IPv6 to the internet"},
+        {"key": "dns", "label": "Names resolve to fake-ip addresses", "status": "ok",
+         "detail": "The system resolver answers api.ipify.org with 198.18.0.9, from mihomo's fake-ip range"},
+        {"key": "firewall", "label": "Firewall parts are loaded", "status": "fail", "detail": "Not loaded: kill switch"},
+        {"key": "exit", "label": "TCP and UDP leave through the same exit", "status": "warn",
+         "detail": "TCP leaves from 203.0.113.45; the exit over UDP could not be seen: no answer"},
+    ],
+    "summary": {"ok": 3, "warn": 1, "fail": 1, "skip": 0},
+}
+
+# The gate's history, oldest first, as the backend keeps it.
+GATE_HISTORY = [
+    {"time": 1796000000, "from": "unknown", "to": "blocked", "reason": "Exit node Tokyo-01 does not answer "
+                                                                        "(2 failed checks in a row)"},
+    {"time": 1796000090, "from": "blocked", "to": "open", "reason": "Exit node Tokyo-01 answers"},
+]
 
 LINK_TYPES = {"hysteria2": "hysteria2", "hy2": "hysteria2", "vless": "vless", "vmess": "vmess",
               "trojan": "trojan", "ss": "ss", "tuic": "tuic"}
@@ -201,6 +230,8 @@ class Backend:
         self.traffic_polls = 0
         self.next_node = 10
         self.next_sub = 3
+        self.paused_until = None     # the end of a pause of the kill switch, in epoch seconds
+        self.history = [dict(e) for e in GATE_HISTORY]
         self.requests = []           # {"method", "path", "body"} of every API request
         self.refused = []            # requests without X-Requested-With, or to no endpoint
 
@@ -220,6 +251,8 @@ class Backend:
             kill_switch = {"enabled": True, "gate": "open", "watchdog": "active"}
             if settings.get("kill_switch_firewall", True):
                 kill_switch["firewall"] = "active"
+            if self.paused_until:
+                kill_switch["paused_until"] = self.paused_until
         running = self.mihomo == "active"
         return {"ok": True, "mihomo": {"active": self.mihomo, "enabled": "enabled"},
                 "webui": {"active": "active", "enabled": "enabled"}, "ip": "203.0.113.45" if running else "",
@@ -266,6 +299,9 @@ class Backend:
             return 200, {"ok": True, "logs": LOG_LINES}
         if path == "/api/backup":
             return 200, {"ok": True, "state": dict(copy.deepcopy(self.data), version=1)}
+        if path == "/api/killswitch/history":
+            return 200, {"ok": True, "history": list(reversed(self.history)), "paused_until": self.paused_until,
+                         "exit_ip": {"ip": "203.0.113.45", "checked": 1796000100, "since": 1796000000}}
         return None
 
     def post(self, path: str, body: dict):
@@ -330,6 +366,22 @@ class Backend:
             return 200, {"ok": True, "count": total, "applied": "Config applied" if total else ""}
         if path == "/api/selftest":
             return 200, {"ok": True, "result": SELF_TEST}
+        if path == "/api/selftest/leak":
+            return 200, {"ok": True, "result": LEAK_TEST}
+        if path == "/api/killswitch/pause":
+            minutes = body.get("minutes")
+            if not isinstance(minutes, int) or not 1 <= minutes <= 1440:
+                return 400, {"ok": False, "error": "A pause lasts from 1 to 1440 minutes"}
+            self.paused_until = 1796000400 + 60 * minutes
+            self.history.append({"time": 1796000400, "from": "open", "to": "paused",
+                                 "reason": f"Paused for {minutes} minutes by the user"})
+            return 200, {"ok": True, "message": f"The kill switch is paused for {minutes} minutes"}
+        if path == "/api/killswitch/resume":
+            if not self.paused_until:
+                return 400, {"ok": False, "error": "The kill switch is not paused"}
+            self.paused_until = None
+            self.history.append({"time": 1796000500, "from": "paused", "to": "open", "reason": "Resumed by the user"})
+            return 200, {"ok": True, "message": "The kill switch is on again"}
         if path == "/api/restore-defaults":
             d["settings"] = copy.deepcopy(DEFAULT_SETTINGS)
             return 200, {"ok": True, "message": "Default settings restored; apply the config for them to take effect"}

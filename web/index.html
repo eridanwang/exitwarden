@@ -207,9 +207,40 @@
           <label class="row"><input id="set-killswitch" type="checkbox"> 出口节点不可达时阻断外网流量</label>
           <label>检测间隔 (秒) <input id="set-ksinterval" type="number" min="5" max="3600"></label>
           <label class="row"><input id="set-ksfirewall" type="checkbox"> mihomo 自身未运行时也阻断直连流量（需要 nftables）</label>
-          <p class="muted small">按上述间隔检测出口节点。连续两次检测失败后，除局域网流量外的所有连接都会被拒绝，包括规则里设为直连的流量；之后第一次检测成功即解除阻断。
+          <label>连续失败几次后阻断 <input id="set-ksfails" type="number" min="1" max="20"></label>
+          <label class="row"><input id="set-ksntp" type="checkbox"> mihomo 未运行时仍放行 NTP 校时（树莓派没有电池时钟，校准时间后才能连上节点）</label>
+          <label>检测地址（每行一个，任一能访问即算节点正常）
+            <textarea id="set-ksurls" rows="2"></textarea></label>
+          <label class="row"><input id="set-ksfailover" type="checkbox"> 当前节点失效时，先切换到其它能用的节点，都不能用才阻断</label>
+          <p class="muted small">按上述间隔检测出口节点。连续失败达到设定次数后，除局域网流量外的所有连接都会被拒绝，包括规则里设为直连的流量；之后第一次检测成功即解除阻断。
             阻断期间，本面板、SSH 以及局域网内的其它设备仍可访问。
             保存后点“应用配置并重启”。</p>
+        </fieldset>
+        <fieldset>
+          <legend>防泄漏</legend>
+          <label class="row"><input id="set-ipv6guard" type="checkbox"> 未代理 IPv6 时，拒绝本机与网关设备直连 IPv6 外网（需要 nftables）</label>
+          <label>出口不支持 UDP 时
+            <select id="set-udpfallback">
+              <option value="front">UDP 改走前置节点（front）</option>
+              <option value="reject">丢弃 UDP，TCP 与 UDP 出口始终一致（reject）</option>
+            </select>
+          </label>
+          <label>局域网域名（每行一个；由局域网 DNS 解析，不分配 fake-ip）
+            <textarea id="set-landomains" rows="2"></textarea></label>
+          <label>局域网 DNS（留空=默认网关）<input id="set-landns" type="text" placeholder="如 192.168.1.1"></label>
+          <label>fake-ip 过滤（每行一个域名模式，解析出真实地址；局域网域名会自动加入）
+            <textarea id="set-fakeipfilter" rows="3"></textarea></label>
+          <label>静态解析（每行一条，格式 域名=地址）
+            <textarea id="set-hosts" rows="2" placeholder="nas.example=192.168.1.5"></textarea></label>
+          <label>绕过代理的网段（每行一个，如公司或 VPN 网段；以本机真实 IP 直连）
+            <textarea id="set-routeexclude" rows="2" placeholder="10.8.0.0/16"></textarea></label>
+          <label>出口 IP 检查间隔（分钟，0=关闭；由断网保护的节点监测执行）
+            <input id="set-exitipmin" type="number" min="0" max="1440"></label>
+          <label>出口 IP 查询地址 <input id="set-exitipurl" type="text"></label>
+          <label>预期出口（每行一个 IP 或网段；留空=不限制；出口 IP 不在其中时断网保护阻断）
+            <textarea id="set-expectedexit" rows="2" placeholder="203.0.113.7"></textarea></label>
+          <label>STUN 服务器（泄漏自检比较 UDP 出口用）<input id="set-stun" type="text"></label>
+          <p class="muted small">绕过代理的网段不经过代理，对方会看到本机真实 IP，只填确实需要直连的网段。保存后点“应用配置并重启”。</p>
         </fieldset>
         <fieldset>
           <legend>DNS</legend>
@@ -221,7 +252,7 @@
           <label>TUN DNS 劫持目标（每行一个，如 <code>any:53</code>；<b>清空=不劫持</b>，与本机 Pi-hole/dnsmasq 共存）
             <textarea id="set-hijack" rows="2" placeholder="any:53"></textarea></label>
           <label class="row"><input id="set-autoredirect" type="checkbox"> 启用 nftables auto-redirect（与 Docker/firewalld 冲突或无 nft 时关掉）</label>
-          <label class="row"><input id="set-respectrules" type="checkbox"> DNS 解析走代理规则（让 DoH 经代理出网，更防泄漏；默认关，开启后解析可能略慢）</label>
+          <label class="row"><input id="set-respectrules" type="checkbox"> DNS 解析走代理规则（让 DoH 经代理出网，更防泄漏；解析可能略慢）</label>
         </fieldset>
         <fieldset>
           <legend>高级</legend>
@@ -277,6 +308,28 @@
         <div id="selftest-out" class="selftest hidden"></div>
         <p class="muted small">“运行自检”体检当前<b>安装 / 服务 / 配置 / 节点 / 出口</b>是否正常，逐项给出通过/警告/失败。
           “恢复默认设置”把<b>设置页各项与分流预设、兜底策略</b>恢复出厂值（<b>不影响</b>节点、订阅、路由规则、面板密码与 clash 密钥），恢复后需点右上角“应用配置并重启”才生效。</p>
+      </fieldset>
+
+      <!-- Leak self-test, and the kill switch's pause and history (js/leak.js) -->
+      <fieldset class="mt-18">
+        <legend>泄漏自检</legend>
+        <div class="bar">
+          <button id="btn-leaktest" class="btn" data-action="leak-test">运行泄漏自检</button>
+        </div>
+        <div id="leak-out" class="selftest hidden"></div>
+        <p class="muted small">检查 IPv4 与 IPv6 是否进入 TUN 或被拦截、系统 DNS 是否返回 fake-ip 地址、设置要求的防火墙部分是否已加载、网关模式的转发防护，以及 TCP 与 UDP 的出口 IP 是否一致。</p>
+        <div class="bar mt-10">
+          <label>暂停断网保护 <input id="ks-pause-minutes" type="number" min="1" max="1440" value="30"> 分钟</label>
+          <button class="btn warn" data-action="ks-pause">暂停</button>
+          <button class="btn" data-action="ks-resume">恢复</button>
+          <span id="ks-pause-state" class="muted small"></span>
+        </div>
+        <p class="muted small">暂停期间闸门放行，防火墙的断网保护部分也不起作用（mihomo 停止时流量会直连）；到时间后自动恢复。</p>
+        <div class="bar mt-10">
+          <span class="muted small">闸门记录（最近 100 条）<span id="ks-exit-ip"></span></span>
+          <button class="btn small" data-action="ks-history">刷新记录</button>
+        </div>
+        <div id="ks-history" class="selftest"></div>
       </fieldset>
 
       <!-- Dangerous actions -->

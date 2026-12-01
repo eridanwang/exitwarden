@@ -114,8 +114,19 @@ SETTINGS = [
     ("gvisor stack", {"tun_stack": "gvisor"}),
     ("mixed stack", {"tun_stack": "mixed"}),
     ("no auto-redirect", {"tun_auto_redirect": False}),
+    ("DNS outside the rules", {"dns_respect_rules": False}),
+    ("UDP dropped where an exit cannot carry it", {"udp_fallback": "reject"}),
+    ("UDP dropped, fallback direct", {"udp_fallback": "reject", "final": "DIRECT"}),
+    ("ranges that bypass the proxy", {"route_exclude": ["10.8.0.0/16", "2001:db8:9::/48"]}),
+    ("fixed addresses", {"hosts": ["nas.example=192.168.1.5", "nas.example=fd00::5", "+.lab.example=10.1.2.3"]}),
+    ("a resolver for the LAN domains", {"lan_dns": "192.168.1.1", "lan_domains": ["lan", "corp.example"],
+                                        "fake_ip_filter": ["+.example.org", "time.*.com"]}),
+    ("an expected exit", {"kill_switch": True, "expected_exit": ["203.0.113.0/24"]}),
+    ("Cloudflare Tunnel coexistence with IPv6", {"cloudflared_coexist": True, "ipv6": True, "lan_dns": "192.168.1.1"}),
     ("everything at once", {"kill_switch": True, "gateway_mode": True, "ipv6": True, "dns_respect_rules": True,
-                            "disable_proxy_udp": True, "cloudflared_coexist": True}),
+                            "disable_proxy_udp": True, "cloudflared_coexist": True, "udp_fallback": "reject",
+                            "route_exclude": ["10.8.0.0/16"], "hosts": ["nas.example=192.168.1.5"],
+                            "lan_dns": "192.168.1.1", "expected_exit": ["203.0.113.7"]}),
 ]
 
 
@@ -142,6 +153,13 @@ def settings_matrix(ctx):
                 {"value": v, "type": "auto", "policy": p} for v, p in (
                     ("*.cn", "DIRECT"), ("github.com", "PROXY"), ("netflix", "PROXY"), ("ex*ple.com", "DIRECT"),
                     ("1.2.3.0/24", "DIRECT"), ("10.9.8.7", "REJECT"), ("2001:db8::/32", "PROXY")))),
+            ("rules of every kind, with their UDP dropped where an exit cannot carry it", lambda s: (
+                s.data["settings"].update(udp_fallback="reject"),
+                s.data["rules"].extend({"value": v, "type": t, "policy": "PROXY"} for v, t in (
+                    ("github.com", "auto"), ("netflix", "auto"), ("ex*ple.com", "auto"), ("2001:db8::/32", "auto"),
+                    ("Google Chrome", "process-name"), ("example.net", "domain"))),
+                s.data["rules"].append({"value": "example.org", "type": "auto", "policy": "NODE",
+                                        "node": s.data["nodes"][4]["id"]}))),
             ("no nodes at all", lambda s: s.data.update(nodes=[], active="")),
             ("no nodes, kill switch on", lambda s: (s.data.update(nodes=[], active=""),
                                                      s.data["settings"].update(kill_switch=True))),
@@ -205,5 +223,6 @@ def rejected_entries(ctx):
     st.add_nodes([_node("hy2")])
     st.data["settings"]["presets"] = ["ads"]
     ok, text, skipped, out = apply.validated_render(st)
-    ctx.check("a preset that needs geodata is not left out: the config is refused, with the reason",
-              not ok and not skipped and "GeoSite" in out and "level=" not in out, out[-400:])
+    ctx.check("without geodata a preset's line is left out by name, with the reason in plain words",
+              ok and [(s["kind"], s["name"]) for s in skipped] == [("preset", "GEOSITE,category-ads-all,REJECT")]
+              and "GeoSite" in skipped[0]["reason"] and clean(skipped[0]["reason"]), f"{skipped} {out[-400:]}")

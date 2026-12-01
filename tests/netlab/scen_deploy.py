@@ -95,7 +95,7 @@ def health(ctx):
               status.stdout)
     once = lab.exitwarden("guard", "--once")
     ctx.check("a single watchdog check reports an open gate and a node that answers",
-              "gate: open" in once.stdout and "answers" in once.stdout, once.stdout + once.stderr)
+              "Gate: open" in once.stdout and "answers" in once.stdout, once.stdout + once.stderr)
     settle(lab, kill_switch=False)
 
 

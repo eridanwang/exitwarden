@@ -4,7 +4,7 @@
     probe.py http URL [--dns SERVER] [--family 4|6] [--timeout S]
     probe.py udp HOST PORT [--timeout S]
     probe.py tcp HOST PORT [--connect-only] [--timeout S]
-    probe.py dns SERVER NAME [--type A|AAAA] [--tcp] [--timeout S]
+    probe.py dns SERVER NAME [--type A|AAAA] [--tcp] [--port N] [--timeout S]
     probe.py panel BASE METHOD PATH [JSON] [--password P]
     probe.py watch --out FILE --stop FILE [--interval S] [--http URL]... [--udp HOST:PORT]...
 
@@ -45,7 +45,8 @@ def failure(stage: str, exc: BaseException) -> dict:
     return {"ok": False, "stage": stage, "error": kind, "detail": str(exc)[:200]}
 
 
-def dns_query(server: str, name: str, qtype: str = "A", tcp: bool = False, timeout: float = 3.0) -> list:
+def dns_query(server: str, name: str, qtype: str = "A", tcp: bool = False, timeout: float = 3.0,
+              port: int = 53) -> list:
     """Ask one server and return the addresses in its answer. Raises OSError on any failure."""
     family = socket.AF_INET6 if ":" in server else socket.AF_INET
     number = {"A": 1, "AAAA": 28}[qtype]
@@ -55,7 +56,7 @@ def dns_query(server: str, name: str, qtype: str = "A", tcp: bool = False, timeo
     query += struct.pack("!HH", number, 1)
     with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as s:
         s.settimeout(timeout)
-        s.connect((server, 53))
+        s.connect((server, port))
         if tcp:
             s.sendall(struct.pack("!H", len(query)) + query)
             size = struct.unpack("!H", s.recv(2))[0]
@@ -217,6 +218,7 @@ def main():
     d.add_argument("name")
     d.add_argument("--type", default="A")
     d.add_argument("--tcp", action="store_true")
+    d.add_argument("--port", type=int, default=53)
     d.add_argument("--timeout", type=float, default=3.0)
     n = sub.add_parser("panel")
     n.add_argument("base")
@@ -240,7 +242,7 @@ def main():
         result = do_tcp(a.host, a.port, a.timeout, a.connect_only)
     elif a.command == "dns":
         try:
-            result = {"ok": True, "answers": dns_query(a.server, a.name, a.type, a.tcp, a.timeout)}
+            result = {"ok": True, "answers": dns_query(a.server, a.name, a.type, a.tcp, a.timeout, a.port)}
         except (OSError, struct.error, IndexError) as e:
             result = failure("exchange", e)
     elif a.command == "panel":
