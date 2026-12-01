@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <!-- The shield of the i-shield symbol in index.html, filled so that it reads at tab size. -->
+  <path d="M12 2.75 4.75 5.5v5.75c0 4.6 3.05 8.35 7.25 9.95 4.2-1.6 7.25-5.35 7.25-9.95V5.5Z" fill="#126847" stroke="#126847"/>
+  <path d="m8.75 12.25 2.25 2.25 4.25-4.5" fill="none" stroke="#fff"/>
+</svg>
