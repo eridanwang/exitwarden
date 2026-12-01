@@ -219,7 +219,8 @@ def _cmd_sub_mutate(args, action):
             print("  " + e)
         if not nodes:
             notify.notify(Store().data["settings"], "Subscription update failed",
-                          f"{sub['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                          f"{sub['name']}: {'; '.join(errs[:2]) or 'No nodes found'}",
+                          event="subscription")
         print(f"Added subscription {sub['id']} with {cnt} node(s)")
         if args.apply and not _apply_outside_lock():
             sys.exit(1)                      # a failed apply shows in the exit code
@@ -241,7 +242,8 @@ def _cmd_sub_mutate(args, action):
                             s["id"], "; ".join(errs[:2]) or "No nodes found")
                         store.save()
                 notify.notify(Store().data["settings"], "Subscription update failed",
-                              f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                              f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}",
+                              event="subscription")
                 continue
             with state_lock():                            # the lock covers the write-back only
                 store = Store()

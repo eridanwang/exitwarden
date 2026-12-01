@@ -582,6 +582,11 @@ def kill_switch_gate(ctx):
     ctx.check("the webhook is called once the outage is over, through the node",
               told[0]["method"] == "POST" and told[0]["peer"] == L.NODE_A and "blocked for" in told[0].get("body", ""),
               told)
+    try:
+        event = json.loads(told[0].get("body") or "{}").get("event")
+    except ValueError:
+        event = None
+    ctx.check("the webhook names the event it reports: the kill switch", event == "kill_switch", told)
     lab.configure(webhook_url="")
 
 

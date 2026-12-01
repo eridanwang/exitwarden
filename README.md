@@ -243,7 +243,9 @@ Things to know:
 - In gateway mode the same holds for the devices that use this host as their gateway: what the
   host would forward for them is blocked too.
 - While traffic is blocked nothing leaves the host, a webhook call included. The webhook is called
-  when the outage ends and says how long it lasted.
+  when the outage ends and says how long it lasted. Each webhook call posts a JSON object with
+  `title`, `message` and `event`: `kill_switch` for this report, `subscription` for a subscription
+  update that failed.
 - With the firewall part on, the host has no internet access of its own while mihomo is stopped.
   `exitwarden update` cannot download in that state; switch the kill switch off first.
 - Remote access that needs the internet itself (Tailscale, WireGuard to a public peer, a Cloudflare

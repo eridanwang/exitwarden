@@ -49,7 +49,8 @@ class WatchdogTest(support.TestCase):
         mihomo starts with the gate closed. Two failed checks in a row close it again, and the
         first check that succeeds opens it."""
         mihomo, notes = self.mihomo(), []
-        dog = guard.Watchdog(notify=lambda settings, title, msg: notes.append(msg), clock=lambda: 1000.0)
+        dog = guard.Watchdog(notify=lambda settings, title, msg, event="general": notes.append((event, msg)),
+                             clock=lambda: 1000.0)
         seen = dog.step(self.settings)
         self.check("a node that answers opens the gate",
                    seen["action"] == guard.OPEN and mihomo.gate == "PASS", str(seen))
@@ -65,15 +66,16 @@ class WatchdogTest(support.TestCase):
         mihomo.node_up = True
         self.check("the first check that succeeds restores traffic",
                    dog.step(self.settings)["action"] == guard.OPEN and mihomo.gate == "PASS")
-        self.check("the outage is reported once, when it ends",
-                   len(notes) == 1 and "node-a" in notes[0] and "blocked for" in notes[0], str(notes))
+        self.check("the outage is reported once, when it ends, as a kill switch event",
+                   len(notes) == 1 and notes[0][0] == "kill_switch" and "node-a" in notes[0][1]
+                   and "blocked for" in notes[0][1], str(notes))
         self.check("the panel status shows the gate", killswitch.status(self.settings)["gate"] == "open")
 
     def test_one_test_site_out_of_reach(self):
         """A check fails only when none of the test sites can be fetched through the node."""
         mihomo = self.mihomo(guard.OPEN)
         mihomo.unreachable_site = "gstatic.com"
-        dog = guard.Watchdog(notify=lambda settings, title, msg: None)
+        dog = guard.Watchdog(notify=lambda settings, title, msg, event="general": None)
         self.check("one unreachable test site does not count as the node being down",
                    guard.observe(self.settings)["healthy"] is True
                    and [dog.step(self.settings)["action"] for _ in range(3)] == [None] * 3
@@ -83,7 +85,7 @@ class WatchdogTest(support.TestCase):
         """mihomo may still run a config that was rendered with the kill switch off."""
         mihomo = self.mihomo()
         mihomo.has_gate = False
-        seen = guard.Watchdog(notify=lambda settings, title, msg: None).step(self.settings)
+        seen = guard.Watchdog(notify=lambda settings, title, msg, event="general": None).step(self.settings)
         self.check("a running config without the gate is left alone",
                    seen["gate"] is None and seen["action"] is None)
 

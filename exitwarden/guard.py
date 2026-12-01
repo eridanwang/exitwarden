@@ -119,7 +119,8 @@ class Watchdog:
             self.notify(settings, "Kill switch",
                         "exit node %s answers again, traffic is restored (it was blocked for %d s, since %s)" % (
                             seen["exit"], max(0, int(self.clock() - since)),
-                            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))))
+                            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))),
+                        event="kill_switch")
         return seen
 
 

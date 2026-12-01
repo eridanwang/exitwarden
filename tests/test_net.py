@@ -1,6 +1,7 @@
 """Requests the tool makes itself (net and notify): the addresses a host name is pinned to, the
 webhook, and the fetch of a subscription."""
 
+import json
 import socket
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
@@ -85,6 +86,12 @@ class RequestTest(support.TestCase):
                    bool(seen) and seen[-1][:2] == ("POST", "/send?key=K&x=1"), str(seen[-1:]))
         self.check("the Host header carries a non-default port",
                    bool(seen) and seen[-1][2] == "hooks.example.test:%d" % port, str(seen[-1:]))
+        self.check("the alert is posted as JSON, with the event general unless another is named",
+                   bool(seen) and json.loads(seen[-1][3]) == {"title": "t", "message": "m", "event": "general"},
+                   str(seen[-1:]))
+        notify.notify({"webhook_url": "http://hooks.example.test:%d/send" % port}, "t", "m", event="subscription")
+        self.check("the event named by the caller is posted",
+                   json.loads(seen[-1][3]).get("event") == "subscription", str(seen[-1:]))
         self.check("a subscription is fetched through the pinned connection",
                    net.fetch_text("http://hooks.example.test:%d/sub?token=T" % port) == "ok"
                    and seen[-1][1] == "/sub?token=T")

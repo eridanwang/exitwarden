@@ -139,7 +139,8 @@ def post_subs(req):
             store.save()
     if not nodes:   # reported in the log and, when a webhook is set, to the webhook
         notify.notify(req.store().data["settings"], "Subscription update failed",
-                      f"{sub.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                      f"{sub.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}",
+                      event="subscription")
     if cnt:
         apply.apply_config(req.store())   # 4) unlocked: apply
     return req.json({"ok": True, "sub": sub, "count": cnt, "errors": errs})
@@ -161,7 +162,8 @@ def post_subs_update(req):
                         s["id"], "; ".join(errs[:2]) or "No nodes found")
                     store.save()
             notify.notify(req.store().data["settings"], "Subscription update failed",
-                          f"{s.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}")
+                          f"{s.get('name', '')}: {'; '.join(errs[:2]) or 'No nodes found'}",
+                          event="subscription")
             continue
         with req.locked():               # locked for the write-back only, not for the fetch
             store = req.store()
