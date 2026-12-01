@@ -1,12 +1,16 @@
-"""The persisted state: what a load repairs, what a refresh of a subscription keeps, restoring the
-default settings, the panel password, and the mode of the state file's directory."""
+"""The persisted state: the format version and its migrations, what a load repairs, what a refresh
+of a subscription keeps, restoring the default settings, the panel password, and the mode of the
+state file's directory."""
 
+import contextlib
+import io
 import json
 import os
 import stat
 
 from tests import support
-from exitwarden import config_gen, settings, store
+from exitwarden import __main__ as cli
+from exitwarden import backup, config_gen, settings, store
 
 SS_NODE = {"type": "ss", "name": "x", "server": "a.com", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"}
 
@@ -25,6 +29,43 @@ def stored(content):
     with open(path, "w") as f:
         json.dump(content, f)
     return store.Store(path)
+
+
+def written(content):
+    """The path of a new state file that holds `content`: as JSON, or a string as it is."""
+    path = support.tmp_path()
+    with open(path, "w") as f:
+        if isinstance(content, str):
+            f.write(content)
+        else:
+            json.dump(content, f)
+    return path
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def kept_beside(path):
+    """The files that a load or a repair left next to the state file."""
+    folder, name = os.path.split(path)
+    return sorted(other[len(name):] for other in os.listdir(folder) if other.startswith(name + "."))
+
+
+def state_as_written():
+    """A Store whose file holds a state as exitwarden writes it: a subscription and its node,
+    another node, a rule, settings that are not the defaults, and a panel password."""
+    st = store.Store(support.tmp_path())
+    sub = st.add_subscription("airport", "https://sub.example.net/x")
+    st.set_subscription_nodes(sub["id"], [{"type": "hysteria2", "name": "HK", "server": "hk.example.net",
+                                           "port": 443, "password": "p"}])
+    st.add_node(SS_NODE)
+    st.set_rules([{"value": "example.org", "type": "auto", "policy": "DIRECT"}])
+    st.set_settings({"kill_switch": True, "dns_china": ["1.1.1.1"], "presets": ["ads"]})
+    st.data["webui"].update(port=9000, password=store.hash_password("pw"))
+    st.save()
+    return st
 
 
 class LoadTest(support.TestCase):
@@ -90,6 +131,165 @@ class LoadTest(support.TestCase):
                    second["rules"] == store.DEFAULT_RULES and len(first["rules"]) == len(store.DEFAULT_RULES) + 1
                    and "192.0.2.1" not in settings.default("dns_china")
                    and "192.0.2.1" not in second["settings"]["dns_china"])
+
+
+class FormatVersionTest(support.TestCase):
+
+    def test_fresh_state(self):
+        self.check("a fresh state has the current format",
+                   store.Store(support.tmp_path()).data["version"] == store.STATE_VERSION == 2)
+        self.check("each format before the current one has its migration",
+                   len(store.MIGRATIONS) == store.STATE_VERSION - 1)
+
+    def test_migrations_run_from_the_format_of_the_state(self):
+        ran = []
+        self.patch(store, "MIGRATIONS", [lambda state, n=n: ran.append(n) for n in (1, 2, 3)])
+        self.patch(store, "STATE_VERSION", 4)
+        data = stored({"version": 2, "nodes": []}).data
+        self.check("the migrations from the format of the state on run, in order",
+                   ran == [2, 3] and data["version"] == 4, str(ran))
+        del ran[:]
+        stored({"nodes": []})
+        self.check("a state without a version is of format 1", ran == [1, 2, 3], str(ran))
+
+    def test_first_migration_drops_the_mux_setting(self):
+        state = {"settings": {"mux_enabled": True, "ipv6": True}}
+        store.MIGRATIONS[0](state)
+        self.check("format 1 to 2 drops mux_enabled", state == {"settings": {"ipv6": True}})
+        store.MIGRATIONS[0]({"settings": "not an object"})
+
+    def test_state_of_format_1_is_not_a_repair(self):
+        path = written(support.pihy2_state())
+        before = read(path)
+        data = store.Store(path).data
+        self.check("a state of format 1 is upgraded on load", data["version"] == store.STATE_VERSION)
+        self.check("and left as it is on disk until the next save", read(path) == before and kept_beside(path) == [])
+
+    def test_state_of_a_newer_format_is_left_alone(self):
+        path = written(dict(support.pihy2_state(), version=store.STATE_VERSION + 1))
+        before = read(path)
+        with self.assertRaises(store.NewerStateError) as caught:
+            store.Store(path)
+        self.check("loading says that a newer exitwarden wrote the state",
+                   "written by a newer exitwarden" in str(caught.exception), str(caught.exception))
+        self.check("the file is neither rewritten nor set aside", read(path) == before and kept_beside(path) == [])
+
+    def test_backup_of_a_newer_format_is_refused(self):
+        st = state_as_written()
+        before = read(st.path)
+        ok, message = backup.restore_state(dict(support.pihy2_state(), version=9), st.path)
+        self.check("a backup of a newer format is refused with the reason",
+                   not ok and "written by a newer exitwarden" in message and read(st.path) == before, message)
+        source = written(dict(support.pihy2_state(), version=9))
+        ok, message = backup.import_pihy2(source, st.path)
+        self.check("so is such a state file to import", not ok and "written by a newer exitwarden" in message
+                   and source in message and read(st.path) == before, message)
+
+    def test_command_line_with_a_state_of_a_newer_format(self):
+        with open(store.STATE_FILE, "w") as f:
+            json.dump({"version": 9, "nodes": []}, f)
+        self.patch(cli, "setup_logging", lambda *args, **kwargs: None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+            cli.main(["sub", "list"])
+        self.check("the command line says so and exits non-zero",
+                   caught.exception.code == 1 and "written by a newer exitwarden" in out.getvalue(), out.getvalue())
+
+
+class RepairTest(support.TestCase):
+    """A state with parts that cannot be used is repaired on load, and the file as it was is kept."""
+
+    def test_state_as_exitwarden_writes_it_is_not_repaired(self):
+        st = state_as_written()
+        before = read(st.path)
+        self.check("a state that exitwarden wrote loads as it was written, and the file stays",
+                   store.Store(st.path).data == st.data and read(st.path) == before and kept_beside(st.path) == [])
+
+    def test_part_of_the_wrong_type_is_replaced_alone(self):
+        parts = ("nodes", "subscriptions", "rules", "settings", "webui")
+        for part, wrong in (("nodes", {"n1": {}}), ("subscriptions", "s1"), ("rules", 5), ("settings", ["x"]),
+                            ("webui", "open")):
+            st = state_as_written()
+            data = json.loads(read(st.path))
+            data[part] = wrong
+            path = written(data)
+            original = read(path)
+            loaded = store.Store(path).data
+            fresh = store._new_state()
+            replaced = ({k: v for k, v in loaded[part].items() if k != "secret"}
+                        == {k: v for k, v in fresh[part].items() if k != "secret"}
+                        if part == "settings" else loaded[part] == ([] if part != "webui" else fresh[part]))
+            self.check(f"{part} of the wrong type is replaced", replaced, str(loaded[part]))
+            self.check(f"with {part} replaced, the other parts stay",
+                       all(loaded[other] == st.data[other] for other in parts if other != part))
+            self.check(f"with {part} replaced, the file as it was is kept next to it",
+                       kept_beside(path) == [".before-repair"] and read(path + ".before-repair") == original)
+            self.check(f"with {part} replaced, the repaired state is saved",
+                       json.loads(read(path)) == loaded and store.Store(path).data == loaded
+                       and kept_beside(path) == [".before-repair"])
+
+    def test_entries_that_cannot_be_used(self):
+        st = state_as_written()
+        data = json.loads(read(st.path))
+        data["nodes"] += ["not a node", dict(data["nodes"][1], name="twin")]
+        data["settings"].update(kill_switch_interval=1, no_such_setting=True)
+        data["settings"]["dns_china"].append("no server")
+        data["webui"]["port"] = "eighty"
+        data["subscriptions"][0]["count"] = "many"
+        data["extra"] = 1
+        loaded = store.Store(written(data)).data
+        ids = [n["id"] for n in loaded["nodes"]]
+        self.check("a node that is not an object is dropped, and a repeated id is reissued",
+                   [n["name"] for n in loaded["nodes"]] == ["HK", "x", "twin"] and len(set(ids)) == 3
+                   and ids[:2] == [n["id"] for n in st.data["nodes"]], str(loaded["nodes"]))
+        self.check("a setting that cannot be used gets its default, the others stay",
+                   loaded["settings"]["kill_switch_interval"] == 30 and loaded["settings"]["kill_switch"] is True
+                   and loaded["settings"]["dns_china"] == ["1.1.1.1"] and loaded["settings"]["presets"] == ["ads"]
+                   and "no_such_setting" not in loaded["settings"])
+        self.check("a panel port that cannot be used is replaced, the password stays",
+                   loaded["webui"]["port"] == 8088 and loaded["webui"]["password"] == st.data["webui"]["password"])
+        self.check("so is the count of a subscription", loaded["subscriptions"][0]["count"] == 0)
+        self.check("a key that is not part of the state is dropped, the rules stay",
+                   "extra" not in loaded and loaded["rules"] == st.data["rules"])
+
+    def test_values_that_break_a_conversion(self):
+        path = written('{"nodes": [{"id": "n1", "type": "ss", "name": "a", "server": "a.example.com", "port": 1'
+                       + "0" * 400 + ', "cipher": "aes-256-gcm", "password": "p"}],'
+                       ' "subscriptions": [{"id": "s1", "name": "x", "url": "u", "count": Infinity}],'
+                       ' "webui": {"port": Infinity, "bind": "0.0.0.0", "password": ""},'
+                       ' "_seq": "abc", "_subseq": [1], "sub_interval_hours": NaN,'
+                       ' "settings": {"mixed_port": 1e400, "secret": 7}}')
+        loaded = store.Store(path).data
+        self.check("such a state is repaired, not set aside", kept_beside(path) == [".before-repair"])
+        self.check("each such value is replaced",
+                   loaded["nodes"][0]["port"] == 443 and loaded["subscriptions"][0]["count"] == 0
+                   and loaded["webui"]["port"] == 8088 and loaded["sub_interval_hours"] == 12
+                   and loaded["settings"]["mixed_port"] == 7890 and loaded["_seq"] == 1 and loaded["_subseq"] == 1
+                   and isinstance(loaded["settings"]["secret"], str) and loaded["settings"]["secret"], str(loaded))
+
+    def test_repeated_repairs_keep_every_copy(self):
+        path = written({"nodes": "first", "settings": {"secret": "s"}})
+        first = read(path)
+        store.Store(path)
+        data = json.loads(read(path))
+        data["rules"] = "second"
+        with open(path, "w") as f:
+            json.dump(data, f)
+        second = read(path)
+        store.Store(path)
+        self.check("a later repair keeps its copy under a name of its own",
+                   kept_beside(path) == [".before-repair", ".before-repair.1"]
+                   and read(path + ".before-repair") == first and read(path + ".before-repair.1") == second)
+        self.check("the copies are readable by their owner only",
+                   all(stat.S_IMODE(os.stat(path + name).st_mode) == 0o600 for name in kept_beside(path)))
+
+    def test_file_that_is_no_state_object_is_set_aside(self):
+        for label, content in (("not JSON", "{broken"), ("a list", "[1, 2]"), ("a string", '"text"')):
+            path = written(content)
+            data = store.Store(path).data
+            self.check(f"a file that is {label} is set aside and a fresh state is used",
+                       kept_beside(path) == [".bad"] and read(path + ".bad") == content.encode()
+                       and data["nodes"] == [] and not os.path.exists(path))
 
 
 class SettingsAndRulesTest(support.TestCase):

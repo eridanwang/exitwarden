@@ -23,7 +23,7 @@ try:
 except ImportError:                    # pragma: no cover
     fcntl = None
 
-from . import config_gen, parser
+from . import config_gen, parser, values
 from . import settings as _settings      # settings is the name of locals and a parameter here
 from .log import get_logger
 
@@ -65,16 +65,17 @@ def state_lock():
 
 
 def _id_num(id_str) -> int:
-    """The number at the end of an id (n12 -> 12, s3 -> 3), or 0 when there is none."""
-    m = re.search(r"(\d+)$", str(id_str or ""))
+    """The number at the end of an id (n12 -> 12, s3 -> 3), or 0 when there is none. Of a longer
+    run of digits only the last 18 count, which keeps a hand-made id from overflowing int()."""
+    m = re.search(r"(\d{1,18})$", str(id_str or ""))
     return int(m.group(1)) if m else 0
 
 
 # The safe form of an id: letters, digits, _ and - only. A malicious backup or a hand-edited state
 # can carry an id with quotes and brackets (x');evil// for example), which would be stored XSS in
-# the panel's inline onclick handlers. _migrate, the one place every loaded state passes through,
-# reissues an id that does not match as n<N> or s<N>; that is more dependable than escaping at
-# every use in the panel.
+# the panel's inline onclick handlers. migrate_state, the one place every loaded state passes
+# through, reissues an id that does not match as n<N> or s<N>; that is more dependable than
+# escaping at every use in the panel.
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")     # used with fullmatch
 
 # The panel password is stored as a salted PBKDF2 hash,
@@ -138,45 +139,155 @@ def _clean_rules(rules) -> list:
     return out
 
 
-def _clean_webui(w: dict) -> dict:
-    """Panel access settings with a port the server can bind and an address it can listen on."""
+def _clean_webui(w: dict, repairs: list) -> dict:
+    """Panel access settings with a port the server can bind and an address it can listen on.
+    A port or an address that cannot be used is replaced, and named in `repairs`."""
     port = w.get("port")
     try:
         port = 0 if isinstance(port, bool) else int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         port = 0
     if not 1 <= port <= 65535:
+        repairs.append("webui.port: not usable, replaced by 8088")
         port = 8088
     bind = _as_str(w.get("bind")).strip()
     if bind != "localhost":
         try:
             ipaddress.ip_address(bind)
         except ValueError:
+            repairs.append("webui.bind: not usable, replaced by 0.0.0.0")
             bind = "0.0.0.0"
     return {"port": port, "bind": bind, "password": _as_str(w.get("password"))}
 
+# The format of state.json that this version writes. A state of an older format is upgraded by
+# MIGRATIONS when it is loaded or restored; one of a newer format is refused (NewerStateError).
+STATE_VERSION = 2
 
-def _clean_state(base: dict) -> None:
-    """Bring the value types of a structurally valid state to what the panel, the generator and
-    the services expect (in place). State reaches this from a hand-edited file or a restore."""
+
+class NewerStateError(Exception):
+    """A state written by a newer exitwarden, in a format this one does not know. Such a state is
+    neither used nor rewritten."""
+
+
+def _drop_mux_setting(state: dict) -> None:
+    """Format 1 has the setting mux_enabled, which format 2 does not have."""
+    if isinstance(state.get("settings"), dict):
+        state["settings"].pop("mux_enabled", None)
+
+
+# The migrations in order: MIGRATIONS[i] upgrades a state of format i + 1 to format i + 2, in
+# place. A migration runs before the state is cleaned, so it cannot rely on the type of any part.
+MIGRATIONS = [_drop_mux_setting]
+
+
+def _upgrade(data: dict) -> None:
+    """Run the migrations from the format of `data` up to STATE_VERSION, in place. A state without
+    a usable version is taken for format 1."""
+    version = max(1, values.safe_int(data.get("version"), 1))
+    if version > STATE_VERSION:
+        raise NewerStateError(f"The state was written by a newer exitwarden (state format "
+                              f"{version}; this version reads formats up to {STATE_VERSION})")
+    for migrate in MIGRATIONS[version - 1:]:
+        migrate(data)
+    data["version"] = STATE_VERSION
+
+
+def migrate_state(data, repairs: list | None = None) -> dict:
+    """A state as read from state.json or a backup, upgraded to STATE_VERSION and brought to the
+    shape and value types that the panel, the generator and the services expect.
+
+    The migrations run first. Then a part of the wrong type (nodes, subscriptions, rules,
+    settings, webui) is replaced by an empty or default one, an entry that cannot be used is
+    dropped or replaced, and everything else is kept. Each such repair goes to `repairs`, one line
+    each, when a list is given; a missing part or field is filled in without a note.
+    Raises NewerStateError for a state of a newer format, and ValueError when `data` is not an
+    object."""
+    if not isinstance(data, dict):
+        raise ValueError("The top level of the state is not an object")
+    if repairs is None:
+        repairs = []
+    _upgrade(data)
+    base = _new_state()
+    for key, value in data.items():
+        if key in base:
+            base[key] = value
+        else:
+            repairs.append(f"{key}: not part of the state, dropped")
+    for key in ("nodes", "subscriptions", "rules"):
+        if not isinstance(base[key], list):
+            repairs.append(f"{key}: not a list, replaced by an empty one")
+            base[key] = []
+        # An entry that is not a dict is dropped: n.get(...) on a string or None would raise.
+        kept = [entry for entry in base[key] if isinstance(entry, dict)]
+        dropped = len(base[key]) - len(kept)
+        if dropped:
+            repairs.append(f"{key}: {dropped} entr{'y' if dropped == 1 else 'ies'} that are not "
+                           "objects dropped")
+        base[key] = kept
+    # settings and webui are completed with their default fields; one that is not a dict counts as
+    # {}. The settings table converts each setting or gives it its default, and drops a key that is
+    # not a setting.
+    for key in ("settings", "webui"):
+        if key in data and not isinstance(data[key], dict):
+            repairs.append(f"{key}: not an object, replaced by the defaults")
+    _s = data.get("settings")
+    base["settings"] = _settings.clean(_s if isinstance(_s, dict) else {}, repairs)
+    if not base["settings"]["secret"]:          # the controller client needs a secret
+        repairs.append("settings.secret: missing, a new one was made")
+        base["settings"]["secret"] = secrets.token_hex(16)
+    _w = data.get("webui")
+    base["webui"] = _clean_webui({**_new_state()["webui"], **(_w if isinstance(_w, dict) else {})},
+                                 repairs)
+    # The counters are raised to the highest id in use, so that an id issued after a hand edit
+    # or the import of a state without _seq cannot collide with an existing one.
+    base["_seq"] = max([values.safe_int(base["_seq"], 0)]
+                       + [_id_num(n.get("id")) for n in base["nodes"]])
+    base["_subseq"] = max([values.safe_int(base["_subseq"], 0)]
+                          + [_id_num(s.get("id")) for s in base["subscriptions"]])
+    # A node whose id is missing, invalid or a duplicate is issued a stable id of its own: with
+    # duplicates an update would hit the wrong node and a delete would remove several.
+    seen_ids: set = set()
+    for n in base["nodes"]:
+        nid = n.get("id")
+        if not nid or not isinstance(nid, str) or nid in seen_ids or not _SAFE_ID_RE.fullmatch(nid):
+            n["id"] = _issue_id(base, "_seq", "n")
+            repairs.append(f"nodes: id {nid!r:.40} replaced by {n['id']}")
+        seen_ids.add(n["id"])
     base["nodes"] = [parser.normalize_node(n) for n in base["nodes"]]
-    base["rules"] = _clean_rules(base.get("rules"))
+    # Subscriptions: missing fields are filled in (a hand-edited state without name, url, count
+    # or updated makes `exitwarden sub list` raise KeyError), and a missing, invalid or
+    # duplicate id is reissued so that get and delete match exactly one subscription.
+    seen_sids: set = set()
     for s in base["subscriptions"]:
-        s["name"] = _as_str(s.get("name")) or "Subscription"
+        sid = s.get("id")
+        if not sid or not isinstance(sid, str) or sid in seen_sids or not _SAFE_ID_RE.fullmatch(sid):
+            s["id"] = _issue_id(base, "_subseq", "s")
+            repairs.append(f"subscriptions: id {sid!r:.40} replaced by {s['id']}")
+        seen_sids.add(s["id"])
+        s["name"] = _as_str(s.get("name", "Subscription")) or "Subscription"
         for k in ("url", "updated", "last_error"):
-            s[k] = _as_str(s.get(k))
+            s[k] = _as_str(s.get(k, ""))
         try:
             s["count"] = max(0, int(s.get("count") or 0))
         except (TypeError, ValueError, OverflowError):
+            repairs.append(f"subscriptions: count of {s['id']} not usable, replaced by 0")
             s["count"] = 0
-    base["webui"] = _clean_webui(base["webui"])
+    base["rules"] = _clean_rules(base["rules"])
     try:
-        hours = int(base.get("sub_interval_hours"))
+        hours = int(base["sub_interval_hours"])
     except (TypeError, ValueError, OverflowError):
+        repairs.append("sub_interval_hours: not usable, replaced by 12")
         hours = 12
     base["sub_interval_hours"] = max(1, hours)
-    base["active"] = _as_str(base.get("active"))
-    base["auto_select"] = bool(base.get("auto_select"))
+    base["active"] = _as_str(base["active"])
+    base["auto_select"] = bool(base["auto_select"])
+    # When `active` names a node that does not exist (after a hand edit or an import), it
+    # falls back to the first node's id, so that it never dangles.
+    ids = {n["id"] for n in base["nodes"]}
+    if base["active"] not in ids:
+        base["active"] = next((n["id"] for n in base["nodes"]), "")
+    return base
+
 
 # The built-in direct rules, written into a fresh state; the user can add and remove rules in the
 # panel. They deliberately need no geodata: GEOIP and GEOSITE require geoip.metadb and GeoSite.dat,
@@ -193,7 +304,7 @@ def _new_state() -> dict:
     settings = _settings.defaults()
     settings["secret"] = secrets.token_hex(16)       # controller secret
     return {
-        "version": 1,
+        "version": STATE_VERSION,
         "nodes": [],          # each has a stable id; a subscription's nodes carry sub=<its id>
         "rules": copy.deepcopy(DEFAULT_RULES),
         "subscriptions": [],  # [{id,name,url,updated,count,last_error}]
@@ -218,18 +329,63 @@ class Store:
 
     # ---------------------------------------------------------------- load and save
     def load(self) -> dict:
+        """The state in the file, upgraded and cleaned by migrate_state; a fresh state when there
+        is no file.
+
+        A state with parts that cannot be used is repaired: those parts are replaced or dropped,
+        a copy of the file as it was is kept next to it, and the repaired state is saved. Only a
+        file that is not JSON, or whose top level is not an object, is set aside and replaced by a
+        fresh state. A state of a newer format raises NewerStateError and is left as it is."""
         if not os.path.exists(self.path):
             return _new_state()        # a fresh install: no file yet is normal, not corruption
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                return self._migrate(json.load(f))
-        except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError) as e:
-            # Corrupt, structurally wrong (the top level is not an object, for example) or
-            # unreadable. The file is renamed to a backup, never over an existing .bad, so that the
-            # next save does not replace salvageable data with an empty state; the reason is
-            # logged, so that a configuration that seems to have vanished can be traced.
+            with open(self.path, "rb") as f:
+                raw = f.read()
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):     # a list, string or number
+                raise ValueError("The top level of the state file is not an object")
+        except (ValueError, OSError) as e:
+            # Not JSON, not an object, or unreadable. The file is renamed to a backup, never over
+            # an existing .bad, so that the next save does not replace salvageable data with an
+            # empty state; the reason is logged, so that a configuration that seems to have
+            # vanished can be traced.
             self._backup_corrupt(e)
             return _new_state()
+        repairs: list = []
+        state = migrate_state(data, repairs)
+        if repairs:
+            self._save_repaired(state, raw, repairs)
+        return state
+
+    def _save_repaired(self, state: dict, raw: bytes, repairs: list) -> None:
+        """Keep `raw`, the file as it was loaded, as <file>.before-repair (or .before-repair.N,
+        the first name no earlier copy has), then save the repaired state. When the file has
+        changed since it was read, someone else has written it, and it is left to them; when the
+        copy cannot be written, the file stays as it is."""
+        try:
+            with open(self.path, "rb") as f:
+                if f.read() != raw:
+                    return
+            kept, i = self.path + ".before-repair", 0
+            while True:
+                try:
+                    fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    break
+                except FileExistsError:   # a copy of an earlier repair is never overwritten
+                    i += 1
+                    kept = f"{self.path}.before-repair.{i}"
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            self.data = state
+            self.save()
+        except OSError as e:
+            _log.error("The state file %s has parts that cannot be used (%s). They are repaired "
+                       "in memory, but the file could not be (%s).",
+                       self.path, "; ".join(repairs), e)
+            return
+        _log.warning("The state file %s had parts that could not be used (%s). They were "
+                     "repaired, and the file as it was is kept as %s.",
+                     self.path, "; ".join(repairs), kept)
 
     def _backup_corrupt(self, err: Exception) -> None:
         bak = self.path + ".bad"
@@ -270,63 +426,6 @@ class Store:
             f.flush()
             os.fsync(f.fileno())          # a power loss must not leave it half written
         os.replace(tmp, self.path)        # atomic: no reader sees a half-written file
-
-    @staticmethod
-    def _migrate(data: dict) -> dict:
-        if not isinstance(data, dict):     # a list, string or number: load backs it up and resets
-            raise ValueError("The top level of state.json is not an object")
-        base = _new_state()
-        base.update({k: v for k, v in data.items() if k in base})
-        # A hand-edited state may hold entries in nodes or subscriptions that are not dicts. They
-        # are dropped first: n.get(...) on a string or None raises AttributeError, and one such
-        # entry would make the whole state count as corrupt.
-        base["nodes"] = [n for n in base.get("nodes", []) if isinstance(n, dict)]
-        base["subscriptions"] = [s for s in base.get("subscriptions", []) if isinstance(s, dict)]
-        # settings and webui are completed with their default fields. A value that is not a dict
-        # counts as {}: unpacking it ({**"pwned"}) raises TypeError, and the whole state would be
-        # discarded as corrupt because of that one field. The settings table converts each
-        # setting or gives it its default, and drops a key that is not a setting.
-        _s = data.get("settings")
-        base["settings"] = _settings.clean(_s if isinstance(_s, dict) else {})
-        sec = base["settings"].get("secret")    # a non-string would break the controller client
-        base["settings"]["secret"] = sec if isinstance(sec, str) and sec else secrets.token_hex(16)
-        _w = data.get("webui")
-        base["webui"] = {**_new_state()["webui"], **(_w if isinstance(_w, dict) else {})}
-        # The counters are raised to the highest id in use, so that an id issued after a hand edit
-        # or the import of a state without _seq cannot collide with an existing one.
-        base["_seq"] = max([base.get("_seq") or 0]
-                           + [_id_num(n.get("id")) for n in base["nodes"]])
-        base["_subseq"] = max([base.get("_subseq") or 0]
-                              + [_id_num(s.get("id")) for s in base["subscriptions"]])
-        # A node whose id is missing, invalid or a duplicate is issued a stable id of its own: with
-        # duplicates an update would hit the wrong node and a delete would remove several.
-        seen_ids: set = set()
-        for n in base["nodes"]:
-            nid = n.get("id")
-            if not nid or not isinstance(nid, str) or nid in seen_ids or not _SAFE_ID_RE.fullmatch(nid):
-                n["id"] = _issue_id(base, "_seq", "n")
-            seen_ids.add(n["id"])
-        # Subscriptions: missing fields are filled in (a hand-edited state without name, url, count
-        # or updated makes `exitwarden sub list` raise KeyError), and a missing, invalid or
-        # duplicate id is reissued so that get and delete match exactly one subscription.
-        seen_sids: set = set()
-        for s in base["subscriptions"]:
-            s.setdefault("name", "Subscription")
-            s.setdefault("url", "")
-            s.setdefault("count", 0)
-            s.setdefault("updated", "")
-            s.setdefault("last_error", "")
-            sid = s.get("id")
-            if not sid or not isinstance(sid, str) or sid in seen_sids or not _SAFE_ID_RE.fullmatch(sid):
-                s["id"] = _issue_id(base, "_subseq", "s")
-            seen_sids.add(s["id"])
-        _clean_state(base)
-        # When `active` names a node that does not exist (after a hand edit or an import), it
-        # falls back to the first node's id, so that it never dangles.
-        ids = {n["id"] for n in base["nodes"]}
-        if base.get("active") not in ids:
-            base["active"] = next((n["id"] for n in base["nodes"]), "")
-        return base
 
     # ---------------------------------------------------------------- nodes
     def _next_id(self) -> str:
@@ -549,8 +648,3 @@ class Store:
             self.nodes_active_first(), self.data["rules"], self.data["settings"],
             auto_first=self.auto_first())
 
-
-# A state dict brought to the current shape and value types; raises ValueError, TypeError or
-# AttributeError when the argument is not usable as a state. This is the function Store.load runs,
-# for callers that hold a state dict instead of a file.
-migrate_state = Store._migrate

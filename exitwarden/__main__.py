@@ -31,7 +31,7 @@ import sys
 from . import (__version__, apply, backup, config_gen, deploy, health, host, killswitch, notify,
                paths, settings, subscription)
 from .log import setup_logging
-from .store import Store, state_lock
+from .store import NewerStateError, Store, state_lock
 
 
 def cmd_install(args):
@@ -459,7 +459,11 @@ def main(argv=None):
     if not getattr(args, "func", None):
         parser.print_help()
         return
-    args.func(args)
+    try:
+        args.func(args)
+    except NewerStateError as e:          # the state is left alone; this version cannot use it
+        print(e)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -299,6 +299,14 @@ At run time, mihomo is at `/usr/local/bin/mihomo`, its config at `/etc/mihomo/co
 exitwarden's state at `/etc/exitwarden/state.json`. The state is the single source of all nodes,
 rules and settings; the config is generated from it.
 
+`state.json` carries the number of its format (`version`); a state of an older format is upgraded
+when it is loaded or restored. A state that a newer exitwarden wrote is left as it is: the
+commands and the panel refuse to use it, and a backup of it is not restored. When parts of a
+state cannot be used (after a hand edit, for example), only those parts are replaced or dropped,
+the file as it was is kept as `state.json.before-repair` (`.before-repair.1` and so on for later
+repairs), and the log names what was repaired. A file that is not JSON, or not a JSON object, is
+renamed to `state.json.bad` and a fresh state is used.
+
 ---
 
 ## Troubleshooting

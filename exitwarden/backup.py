@@ -21,7 +21,8 @@ def _replace_state(data, path: str | None, kind: str) -> tuple[dict | None, str]
     """Put `data` in place of the state. Returns (the state as it is stored, "") or
     (None, the reason it was refused); `kind` says what the data was expected to be.
     restore_state describes what is checked and what stays from the current state."""
-    from .store import Store, state_lock, migrate_state, hash_password, password_is_hashed
+    from .store import (NewerStateError, Store, state_lock, migrate_state, hash_password,
+                        password_is_hashed)
     if isinstance(data, dict) and isinstance(data.get("state"), dict) and "nodes" not in data:
         data = data["state"]
     if not isinstance(data, dict):
@@ -30,6 +31,8 @@ def _replace_state(data, path: str | None, kind: str) -> tuple[dict | None, str]
         return None, f"Not {kind}: it has no node list and settings"
     try:
         migrated = migrate_state(copy.deepcopy(data))
+    except NewerStateError as e:
+        return None, str(e)
     except (ValueError, TypeError, AttributeError) as e:
         return None, f"The content cannot be used as {kind}: {e}"
     with state_lock():
@@ -54,8 +57,9 @@ def restore_state(data, path: str | None = None) -> tuple[bool, str]:
     (used by the tests), the default is the live state.json.
 
     The backup is the state object, or the `/api/backup` response that carries it under "state".
-    It is accepted only if it has a node list and settings and passes the same clean-up as a
-    normal load; anything else is refused and the state stays as it is.
+    It is accepted only if it has a node list and settings and passes the same upgrade and
+    clean-up as a normal load; anything else, a backup written by a newer exitwarden included, is
+    refused and the state stays as it is.
     Two things are kept from the current state: panel access (port, address, password) whenever a
     password is set, so a restore can neither lock the panel nor open it; and the controller
     secret, which the running mihomo was started with. A panel password that the backup holds as

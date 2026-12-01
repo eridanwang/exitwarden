@@ -41,10 +41,11 @@ def _truthy(v: str) -> bool:
 def _int(v, default: int = 0) -> int:
     """Lenient conversion to int that accepts "443", "1.0", None and garbage, so that one bad
     value does not abort the parsing of a whole subscription. Values that float() takes but
-    int() cannot convert ('inf', '1e999', nan) give the default too, as in values.safe_int."""
+    int() cannot convert ('inf', '1e999', nan), and integers too large for float(), give the
+    default too, as in values.safe_int."""
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return int(f) if math.isfinite(f) else default
 
