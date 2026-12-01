@@ -2,20 +2,22 @@
 
 A scenario is a function in one of the modules of _MODULES that receives a Context and reports
 checks. @scenario(order=N) registers it; the scenarios run, and `run.py --list` prints them, in
-the order of those numbers. The helpers that scenarios share are in common.
+the order of those numbers. The report gives the time each scenario took, and the whole run's.
+The helpers that scenarios share are in common.
 """
 
 from __future__ import annotations
 
 import importlib
 import os
+import time
 import traceback
 
 import lab as L
 
 LAB = L.LAB
 _MODULES = ("scen_configs", "scen_deploy", "scen_killswitch", "scen_network", "scen_panel", "scen_leak",
-            "scen_reliability", "scen_panel2")
+            "scen_reliability", "scen_panel2", "scen_lab")
 _SCENARIOS = {}                           # order -> scenario
 
 
@@ -76,8 +78,9 @@ class Report:
 class Context:
     _lab = None
 
-    def __init__(self, mihomo: str, report: Report):
+    def __init__(self, mihomo: str, archive: str, report: Report):
         self.mihomo = mihomo
+        self.archive = archive
         self.report = report
         self.check = report.check
         self.note = report.note
@@ -87,11 +90,18 @@ class Context:
     def lab(self):
         """The network of machines, built when the first scenario asks for it."""
         if Context._lab is None:
-            Context._lab = L.Lab(self.mihomo, self.report.verbose)
+            Context._lab = L.Lab(self.mihomo, self.archive, self.report.verbose)
         return Context._lab
 
 
-def main(mihomo: str, options) -> int:
+def _duration(seconds: float) -> str:
+    minutes, seconds = divmod(round(seconds), 60)
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+
+
+def main(mihomo: str, archive: str, options) -> int:
+    """Run the scenarios that `options` names, or all of them, against the mihomo binary
+    `mihomo`, unpacked from the release archive `archive`."""
     os.environ["EXITWARDEN_DIR"] = os.path.join(LAB, "scratch", "state")
     os.environ["EXITWARDEN_LOG_DIR"] = os.path.join(LAB, "scratch", "log")
     report = Report(options.verbose)
@@ -100,16 +110,21 @@ def main(mihomo: str, options) -> int:
     if unknown:
         print("unknown scenario: " + ", ".join(sorted(unknown)))
         return 2
+    started = time.monotonic()
     for function in wanted:
         print(f"== {function.__name__}: {(function.__doc__ or '').strip().splitlines()[0]}", flush=True)
+        began = time.monotonic()
         try:
-            function(Context(mihomo, report))
+            function(Context(mihomo, archive, report))
         except Exception:
             report.check("the scenario ran to its end", False, traceback.format_exc())
+        report.note(f"({_duration(time.monotonic() - began)})")
     print()
+    took = _duration(time.monotonic() - started)
     if report.failed:
-        print(f"FAILED ({len(report.failed)} of {report.passed + len(report.failed)}): " + "; ".join(report.failed))
+        print(f"FAILED ({len(report.failed)} of {report.passed + len(report.failed)}, in {took}): "
+              + "; ".join(report.failed))
         return 1
-    print(f"ALL PASS ({report.passed} checks)"
+    print(f"ALL PASS ({report.passed} checks in {took})"
           + (f", {len(report.gaps)} known gaps: " + "; ".join(report.gaps) if report.gaps else ""))
     return 0

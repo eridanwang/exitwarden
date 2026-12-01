@@ -6,6 +6,7 @@ leak self-test, the Cloudflare Tunnel edge, and the warning about cloudflared.""
 from __future__ import annotations
 
 import json
+import time
 
 import lab as L
 from common import (deployed, gate_history, leak_checks, new_store, node_id, node_link, settle, start_mihomo,
@@ -14,15 +15,14 @@ from scenarios import scenario
 
 DEFAULT_FILTER = ["*.lan", "*.local", "+.pool.ntp.org", "time.*.com"]
 DEFAULT_PROBES = ["http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204"]
-LOOKUP = {"exit_ip_url": "http://ip.test/ip"}     # the lab's service that answers with the peer
 
 
 def direct_traffic(lab, since) -> list:
-    return [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic", "stun")]
+    return [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic", "stun")]
 
 
 def gate_is(lab, position: str) -> bool:
-    return lab.kill_switch().get("gate") == position
+    return lab.gate() == position
 
 
 def add_chained_exit(lab) -> str:
@@ -368,24 +368,27 @@ def pause_and_history(ctx):
 
 @scenario(order=590)
 def exit_identity(ctx):
-    """The watchdog looks the exit IP up through the proxy, blocks outside the expected exit and reports a change."""
+    """The watchdog looks the exit IP up through the proxy, blocks outside the expected exit, also right after the exit node changes, and reports a change."""
     lab = deployed(ctx)
     since = lab.now()
-    settle(lab, kill_switch=True, expected_exit=[L.NODE_A], exit_ip_check_minutes=1, **LOOKUP)
+    settle(lab, kill_switch=True, expected_exit=[L.NODE_A])
     seen = lab.wait(lambda: ((lab.panel("GET", "/api/killswitch/history").get("body") or {}).get("exit_ip")
                              or {}).get("ip"), "the exit IP to be recorded", timeout=30)
     ctx.check("the exit IP is looked up and recorded", seen == L.NODE_A, seen)
-    asked = lab.hits(since, service="http", path="/ip")
+    asked = lab.hits(since, service="https", host="api.ipify.org")
     ctx.check("through the node", bool(asked) and all(h["peer"] == L.NODE_A for h in asked), summary(asked))
     since = lab.now()
     applied = lab.configure(expected_exit=[L.NODE_B])
     ctx.check("an expected exit that the exit IP is not in applies", applied.get("ok") is True, applied)
-    lab.wait(lambda: any("outside the expected exit" in e.get("reason", "") for e in gate_history(lab)[:2]),
-             "the gate to close for the exit IP", lambda: lab.unit_log("exitwarden-guard"), timeout=100)
-    ctx.check("the gate closes, with the exit IP as the reason", gate_is(lab, "blocked"), lab.kill_switch())
+    closed = _until(lab, lambda: any("outside the expected exit" in e.get("reason", "") for e in gate_history(lab)[:2]),
+                    since + 30)
+    ctx.check("at one of the watchdog's next checks the gate closes, with the exit IP as the reason",
+              closed is not None and gate_is(lab, "blocked"), f"{lab.kill_switch()} {gate_history(lab)[:2]}")
+    ctx.note(f"closed {30 if closed is None else closed:.0f} s after the change (checks every 5 s, exit IP "
+             "lookups every 10 minutes)")
     ctx.check("a site is blocked", lab.pi.probe("http", f"http://{L.SITE}/", "--timeout", 3).get("ok") is False)
     mark = lab.now()
-    asked = lab.wait(lambda: lab.hits(mark, service="http", path="/ip"), "a lookup while the gate is closed",
+    asked = lab.wait(lambda: lab.hits(mark, service="https", host="api.ipify.org"), "a lookup while the gate is closed",
                      timeout=30)
     ctx.check("the lookups go on while the gate is closed, through the node",
               all(h["peer"] == L.NODE_A for h in asked), summary(asked))
@@ -396,27 +399,42 @@ def exit_identity(ctx):
     added = lab.panel("POST", "/api/nodes", {"text": node_link(L.NODE_B, "node-b")})
     second = added["body"]["added"][0]["id"]
     try:
-        settle(lab, kill_switch=True, expected_exit=[], webhook_url="http://hook.test/exit")
+        settle(lab, kill_switch=True, expected_exit=[L.NODE_A], webhook_url="http://hook.test/exit")
         since = lab.now()
-        lab.panel("POST", "/api/active", {"id": second})
-        lab.panel("POST", "/api/apply")
-        lab.wait(lambda: lab.through(L.NODE_B), "traffic through node-b", lab.snapshot, timeout=60)
+        chosen = lab.panel("POST", "/api/active", {"id": second}).get("body") or {}
+        closed = _until(lab, lambda: gate_is(lab, "blocked"), since + 30)
+        ctx.check("a switch to an exit outside the expected exit closes the gate at one of the watchdog's next checks",
+                  chosen.get("live") is True and closed is not None,
+                  f"{chosen} {lab.kill_switch()} {gate_history(lab)[:2]}")
+        ctx.note(f"closed {30 if closed is None else closed:.0f} s after the switch")
         told = lab.wait(lambda: lab.hits(since, service="http", path="/exit"), "the exit IP notification",
-                        lambda: lab.exitwarden("logs", "-n", "30").stdout, timeout=60)
+                        lambda: lab.exitwarden("logs", "-n", "30").stdout, timeout=30)
         body = json.loads(told[-1].get("body") or "{}")
-        ctx.check("a changed exit IP is reported as an exit_ip event",
-                  body.get("event") == "exit_ip" and f"from {L.NODE_A} to {L.NODE_B}" in body.get("message", ""), body)
+        ctx.check("the changed exit IP is reported as an exit_ip event, before the gate closes",
+                  body.get("event") == "exit_ip" and f"from {L.NODE_A} to {L.NODE_B}, which is outside the expected "
+                                                     "exit" in body.get("message", ""), body)
     finally:
         lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
         lab.panel("DELETE", f"/api/nodes/{second}")
-    settle(lab, kill_switch=False, webhook_url="", exit_ip_url="https://api.ipify.org", exit_ip_check_minutes=10)
+    settle(lab, kill_switch=False, webhook_url="", expected_exit=[])
+
+
+def _until(lab, condition, deadline: float):
+    """Seconds from now until `condition()` is true, polled until `deadline` (an epoch time);
+    None when it does not come true by then."""
+    began = lab.now()
+    while not condition():
+        if lab.now() > deadline:
+            return None
+        time.sleep(0.2)
+    return lab.now() - began
 
 
 @scenario(order=600)
 def leak_selftest(ctx):
     """The leak self-test passes on a protected pi, and each check fails when its protection is missing."""
     lab = deployed(ctx)
-    settle(lab, kill_switch=True, **LOOKUP)
+    settle(lab, kill_switch=True)
     result = lab.exitwarden("selftest", "--leak")
     ctx.check("`exitwarden selftest --leak` passes on a protected pi",
               result.returncode == 0 and "FAIL" not in result.stdout, result.stdout + result.stderr)
@@ -482,7 +500,7 @@ def leak_selftest(ctx):
     finally:
         lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
         lab.panel("DELETE", f"/api/nodes/{exit_id}")
-    settle(lab, kill_switch=False, udp_fallback="front", exit_ip_url="https://api.ipify.org")
+    settle(lab, kill_switch=False, udp_fallback="front")
 
 
 @scenario(order=610)

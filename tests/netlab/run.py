@@ -112,7 +112,7 @@ def inside(archive: str, options) -> int:
     seal_filesystem()
     os.makedirs(LAB)
     import scenarios
-    return scenarios.main(unpack(archive), options)
+    return scenarios.main(unpack(archive), archive, options)
 
 
 def main() -> int:

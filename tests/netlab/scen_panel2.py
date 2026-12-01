@@ -144,7 +144,7 @@ def xhttp_node(ctx):
     try:
         applied = lab.panel("POST", "/api/apply").get("body") or {}
         ctx.check("mihomo takes it", applied.get("ok") is True and "skipped" not in str(applied.get("message")), applied)
-        lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open",
+        lab.wait(lambda: lab.gate() == "open", "the gate to open",
                  lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=60)
         chosen = lab.panel("POST", "/api/active", {"id": new}).get("body") or {}
         since = lab.now()
@@ -155,7 +155,7 @@ def xhttp_node(ctx):
         ctx.check("selected without a restart, TCP arrives through the node over xhttp",
                   chosen.get("live") is True and tcp.get("peer") == L.NODE_B, f"{chosen} {tcp}")
         ctx.check("so does UDP", udp.get("peer") == L.NODE_B, udp)
-        direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+        direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
         ctx.check("nothing arrives straight from home", not direct, summary(direct))
     finally:
         lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
@@ -318,7 +318,7 @@ def rotate_secret(ctx):
               done.returncode == 0 and after != before and "mihomo restarted" in done.stdout, done.stdout + done.stderr)
     lab.wait(lambda: _controller_answers(lab, after) == 200, "the controller to take the new secret", timeout=30)
     ctx.check("the controller refuses the old secret", _controller_answers(lab, before) == 401)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the watchdog to open the gate with the new secret",
+    lab.wait(lambda: lab.gate() == "open", "the watchdog to open the gate with the new secret",
              lambda: lab.unit_log("exitwarden-guard"), timeout=60)
     ctx.check("the watchdog steers the gate with the new secret", True)
     delays = (lab.panel("GET", "/api/delays").get("body") or {}).get("delays") or {}

@@ -95,11 +95,11 @@ def cloudflare_tunnel(ctx):
     name = lab.pi.probe("dns", L.ROUTER, "region1.v2.argotunnel.com")
     ctx.check("the edge name resolves to its real address, not a fake-ip one", name.get("answers") == [L.EDGE[0]], name)
     lab.stop_node(lab.node_a)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "blocked", "the gate to close", timeout=90)
+    lab.wait(lambda: lab.gate() == "blocked", "the gate to close", timeout=90)
     ctx.check("gate closed: the tunnel's port on the edge is still reached", lab.pi.probe(*edge).get("peer") == L.HOME)
     ctx.check("gate closed: a site is blocked", lab.pi.probe("http", f"http://{L.SITE}/", "--timeout", 3).get("ok") is False)
     lab.start_node(lab.node_a, L.NODE_A)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open again", timeout=60)
+    lab.wait(lambda: lab.gate() == "open", "the gate to open again", timeout=60)
     lab.panel("POST", "/api/service", {"action": "stop"})
     lab.wait(lambda: lab.pi.run(["systemctl", "is-active", "mihomo"]).stdout.strip() != "active", "mihomo to stop")
     ctx.check("mihomo stopped: the tunnel's port on the edge is reached, TCP",
@@ -162,10 +162,10 @@ def chained_exit(ctx):
     ctx.check("TCP by address leaves through the exit", lab.pi.probe("http", f"http://{L.SITE}/").get("peer") == L.EXIT)
     seen = lab.pi.probe("udp", L.SITE, 9000)
     ctx.check("UDP, which the exit cannot carry, leaves through the node in front", seen.get("peer") == L.NODE_A, seen)
-    direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+    direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
     ctx.check("nothing arrived at the internet straight from home", not direct, summary(direct))
     lab.stop_node(lab.node_a)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "blocked", "the gate to close when the front node dies",
+    lab.wait(lambda: lab.gate() == "blocked", "the gate to close when the front node dies",
              lambda: lab.unit_log("exitwarden-guard"), timeout=90)
     ctx.check("with the front node gone, TCP is blocked",
               lab.pi.probe("http", f"http://{L.SITE}/", "--timeout", 3).get("ok") is False)
@@ -189,7 +189,7 @@ def protocols(ctx):
     applied = lab.panel("POST", "/api/apply").get("body") or {}
     ctx.check("mihomo accepts all of them", applied.get("ok") is True and "skipped" not in str(applied.get("message")),
               applied)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open",
+    lab.wait(lambda: lab.gate() == "open", "the gate to open",
              lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=60)
     try:
         for name in links:
@@ -202,7 +202,7 @@ def protocols(ctx):
             ctx.check(f"{name}: selected without a restart, TCP arrives through the node",
                       chosen.get("live") is True and tcp.get("peer") == L.NODE_B, f"{chosen} {tcp}")
             ctx.check(f"{name}: UDP arrives through the node", udp.get("peer") == L.NODE_B, udp)
-            direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+            direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
             ctx.check(f"{name}: nothing arrives straight from home", not direct, summary(direct))
     finally:
         lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
@@ -220,7 +220,7 @@ def automatic_selection(ctx):
     second = added["body"]["added"][0]["id"]
     chosen = lab.panel("POST", "/api/active", {"id": "AUTO"})
     ctx.check("AUTO can be selected", chosen.get("ok") is True, chosen)
-    applied = lab.configure(dns_nameservers=[L.RESOLVER], kill_switch=True, kill_switch_interval=5, auto_interval=30)
+    applied = lab.configure(kill_switch=True, kill_switch_interval=5, auto_interval=30)
     ctx.check("applying with AUTO as the exit succeeds", applied.get("ok") is True, applied)
     once = lab.exitwarden("guard", "--once").stdout
     ctx.check("after the restart mihomo uses AUTO, although it was chosen while the running config had no such group",
@@ -236,7 +236,7 @@ def automatic_selection(ctx):
              lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=150)
     ctx.check("after the node in use died, traffic flows through the other one", True)
     ctx.note(f"moved over {lab.now() - since:.0f} s after the node stopped")
-    direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+    direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
     ctx.check("nothing arrived at the internet straight from home meanwhile", not direct, summary(direct))
     lab.start_node(nodes[current], current)
     lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
@@ -254,8 +254,9 @@ def geodata(ctx):
     ctx.check("when the geodata cannot be had, the apply goes ahead without the preset and names it, with the reason",
               applied.get("ok") is True and "GEOSITE,category-ads-all,REJECT" in str(applied.get("message"))
               and "GeoSite" in str(applied.get("message")), applied)
-    attempts = lab.hits(since, service="tls")
-    ctx.check("the lab saw mihomo try to download it", bool(attempts), summary(lab.hits(since)))
+    attempts = [h for h in lab.hits(since, service="https", host="github.com") if "/meta-rules-dat/" in h["path"]]
+    ctx.check("the lab saw mihomo try to download it from GitHub, which has no such file here", bool(attempts),
+              summary(lab.hits(since)))
     ctx.check("the attempt came through the node, not straight from home",
               bool(attempts) and all(h["peer"] == L.NODE_A for h in attempts), summary(attempts))
     ctx.check("traffic keeps flowing through the node", lab.through(L.NODE_A))

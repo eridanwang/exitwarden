@@ -5,17 +5,26 @@
     probe.py udp HOST PORT [--timeout S]
     probe.py tcp HOST PORT [--connect-only] [--timeout S]
     probe.py dns SERVER NAME [--type A|AAAA] [--tcp] [--port N] [--timeout S]
+    probe.py doh URL NAME [--type A|AAAA] [--post] [--timeout S]
     probe.py panel BASE METHOD PATH [JSON] [--password P | --token T]
+    probe.py gate [--state FILE] [--timeout S]
     probe.py watch --out FILE --stop FILE [--interval S] [--http URL]... [--udp HOST:PORT]...
     probe.py stream URL --out FILE [--timeout S]
 
 A successful result has "ok": true; for the lab's own services it carries "peer", the address the
-service saw the request come from. A failed one has "ok": false, "stage" (dns, connect, exchange)
-and "error": refused, timeout, unreachable, prohibited, reset, or the name of the exception.
-`http` resolves the name with the system resolver, or with --dns by asking that server directly.
+service saw the request come from. A failed one has "ok": false, "stage" (dns, connect, tls,
+exchange) and "error": refused, timeout, unreachable, prohibited, reset, tls (a TLS handshake that
+failed, such as a certificate that is not trusted), or the name of the exception.
+`http` resolves the name with the system resolver, or with --dns by asking that server directly;
+an https:// URL is fetched over TLS, with the certificate verified against the machine's trusted
+certificates. `doh` asks a DNS-over-HTTPS server (RFC 8484) with a GET, or with --post a POST, and
+verifies its certificate the same way.
 `panel` logs in with the password, or uses the token of an earlier login; its result carries the
 token. With an https:// BASE it does not verify the certificate, which is self-signed, and reports
 its SHA-256 fingerprint as "certificate" instead.
+`gate` asks mihomo's controller for the selection of the kill switch's KILL-SWITCH group, with the
+controller's address and secret from exitwarden's state file, and reports it as "gate": open,
+blocked or unknown.
 `watch` repeats its probes until the stop file appears and appends every result to the out file.
 `stream` downloads a body that arrives slowly and appends a line with the bytes so far to the out
 file whenever some arrive, then a last line that says whether the whole body arrived ("done").
@@ -24,6 +33,7 @@ file whenever some arrive, then a last line that says whether the whole body arr
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import http.client
@@ -46,6 +56,8 @@ def failure(stage: str, exc: BaseException) -> dict:
         kind = "timeout"
     elif isinstance(exc, socket.gaierror):
         kind = "resolver"
+    elif isinstance(exc, ssl.SSLError):
+        kind = "tls"
     elif isinstance(exc, OSError) and exc.errno in _ERRORS:
         kind = _ERRORS[exc.errno]
     else:
@@ -53,27 +65,15 @@ def failure(stage: str, exc: BaseException) -> dict:
     return {"ok": False, "stage": stage, "error": kind, "detail": str(exc)[:200]}
 
 
-def dns_query(server: str, name: str, qtype: str = "A", tcp: bool = False, timeout: float = 3.0,
-              port: int = 53) -> list:
-    """Ask one server and return the addresses in its answer. Raises OSError on any failure."""
-    family = socket.AF_INET6 if ":" in server else socket.AF_INET
-    number = {"A": 1, "AAAA": 28}[qtype]
-    ident = os.getpid() & 0xFFFF
+def dns_message(name: str, qtype: str = "A", ident: int = 0) -> bytes:
+    """A DNS query for `name` with recursion desired."""
     query = struct.pack("!HHHHHH", ident, 0x0100, 1, 0, 0, 0)
     query += b"".join(bytes([len(part)]) + part.encode() for part in name.rstrip(".").split(".")) + b"\0"
-    query += struct.pack("!HH", number, 1)
-    with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as s:
-        s.settimeout(timeout)
-        s.connect((server, port))
-        if tcp:
-            s.sendall(struct.pack("!H", len(query)) + query)
-            size = struct.unpack("!H", s.recv(2))[0]
-            reply = b""
-            while len(reply) < size:
-                reply += s.recv(size - len(reply))
-        else:
-            s.send(query)
-            reply = s.recv(4096)
+    return query + struct.pack("!HH", {"A": 1, "AAAA": 28}[qtype], 1)
+
+
+def dns_addresses(reply: bytes) -> list:
+    """The addresses in the answer section of a DNS reply. Raises OSError for an error code."""
     _id, flags, _qd, answers = struct.unpack("!HHHH", reply[:8])
     if flags & 0x000F:
         raise OSError(f"the server answered with error code {flags & 0x000F}")
@@ -94,9 +94,56 @@ def dns_query(server: str, name: str, qtype: str = "A", tcp: bool = False, timeo
     return found
 
 
+def dns_query(server: str, name: str, qtype: str = "A", tcp: bool = False, timeout: float = 3.0,
+              port: int = 53) -> list:
+    """Ask one server and return the addresses in its answer. Raises OSError on any failure."""
+    family = socket.AF_INET6 if ":" in server else socket.AF_INET
+    query = dns_message(name, qtype, os.getpid() & 0xFFFF)
+    with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.connect((server, port))
+        if tcp:
+            s.sendall(struct.pack("!H", len(query)) + query)
+            size = struct.unpack("!H", s.recv(2))[0]
+            reply = b""
+            while len(reply) < size:
+                reply += s.recv(size - len(reply))
+        else:
+            s.send(query)
+            reply = s.recv(4096)
+    return dns_addresses(reply)
+
+
+def do_doh(url: str, name: str, qtype: str = "A", post: bool = False, timeout: float = 4.0) -> dict:
+    parts = urllib.parse.urlsplit(url)
+    query = dns_message(name, qtype)
+    headers = {"Accept": "application/dns-message"}
+    target = parts.path or "/"
+    if post:
+        headers["Content-Type"] = "application/dns-message"
+    else:
+        target += "?dns=" + base64.urlsafe_b64encode(query).decode().rstrip("=")
+    conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout,
+                                       context=ssl.create_default_context())
+    try:
+        conn.request("POST" if post else "GET", target, query if post else None, headers)
+        response = conn.getresponse()
+        reply = response.read()
+        if response.status != 200:
+            return {"ok": False, "stage": "exchange", "error": f"HTTP {response.status}",
+                    "detail": reply[:200].decode("utf-8", "replace")}
+        return {"ok": True, "status": response.status, "type": response.getheader("Content-Type"),
+                "answers": dns_addresses(reply)}
+    except (OSError, http.client.HTTPException, struct.error, IndexError) as e:
+        return failure("exchange", e)
+    finally:
+        conn.close()
+
+
 def do_http(url: str, dns=None, family: int = 4, timeout: float = 4.0) -> dict:
     parts = urllib.parse.urlsplit(url)
-    host, port = parts.hostname, parts.port or 80
+    secure = parts.scheme == "https"
+    host, port = parts.hostname, parts.port or (443 if secure else 80)
     want = socket.AF_INET6 if family == 6 else socket.AF_INET
     try:
         socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host)
@@ -116,10 +163,17 @@ def do_http(url: str, dns=None, family: int = 4, timeout: float = 4.0) -> dict:
         sock = socket.create_connection((address, port), timeout=timeout)
     except OSError as e:
         return dict(failure("connect", e), address=address)
+    if secure:
+        try:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        except OSError as e:
+            sock.close()
+            return dict(failure("tls", e), address=address)
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(host, port, timeout=timeout)
         conn.sock = sock
-        conn.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""))
+        conn.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""),
+                     headers={"User-Agent": "exitwarden-lab-probe"})
         response = conn.getresponse()
         text = response.read(65536).decode("utf-8", "replace")
     except (OSError, http.client.HTTPException) as e:
@@ -207,6 +261,21 @@ def do_panel(base: str, method: str, path: str, body=None, password=None, timeou
             **({"token": token} if token is not None else {})}
 
 
+def do_gate(state: str, timeout: float = 5.0) -> dict:
+    try:
+        with open(state, encoding="utf-8") as f:
+            settings = json.load(f)["settings"]
+        parts = urllib.parse.urlsplit("//" + (settings.get("external_controller") or "127.0.0.1:9090"))
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+        conn.request("GET", "/proxies/KILL-SWITCH", headers={"Authorization": "Bearer " + settings.get("secret", "")})
+        response = conn.getresponse()
+        body = json.loads(response.read() or b"{}") if response.status == 200 else {}
+        conn.close()
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
+        return failure("exchange", e)
+    return {"ok": True, "gate": {"PASS": "open", "REJECT": "blocked"}.get(body.get("now"), "unknown")}
+
+
 def do_watch(out: str, stop: str, interval: float, urls: list, udps: list) -> None:
     with open(out, "a", encoding="utf-8") as f:
         while not os.path.exists(stop):
@@ -269,6 +338,12 @@ def main():
     d.add_argument("--tcp", action="store_true")
     d.add_argument("--port", type=int, default=53)
     d.add_argument("--timeout", type=float, default=3.0)
+    o = sub.add_parser("doh")
+    o.add_argument("url")
+    o.add_argument("name")
+    o.add_argument("--type", default="A")
+    o.add_argument("--post", action="store_true")
+    o.add_argument("--timeout", type=float, default=4.0)
     n = sub.add_parser("panel")
     n.add_argument("base")
     n.add_argument("method")
@@ -277,6 +352,9 @@ def main():
     n.add_argument("--password")
     n.add_argument("--token")
     n.add_argument("--timeout", type=float, default=30.0)
+    g = sub.add_parser("gate")
+    g.add_argument("--state", default="/etc/exitwarden/state.json")
+    g.add_argument("--timeout", type=float, default=5.0)
     w = sub.add_parser("watch")
     w.add_argument("--out", required=True)
     w.add_argument("--stop", required=True)
@@ -299,6 +377,10 @@ def main():
             result = {"ok": True, "answers": dns_query(a.server, a.name, a.type, a.tcp, a.timeout, a.port)}
         except (OSError, struct.error, IndexError) as e:
             result = failure("exchange", e)
+    elif a.command == "doh":
+        result = do_doh(a.url, a.name, a.type, a.post, a.timeout)
+    elif a.command == "gate":
+        result = do_gate(a.state, a.timeout)
     elif a.command == "panel":
         result = do_panel(a.base, a.method, a.path, json.loads(a.body) if a.body else None, a.password, a.timeout,
                           a.token)

@@ -16,10 +16,13 @@ from common import (deployed, exercise, install_pihy2, mihomo_pid, node_link, re
                     serve_subscription, settle, stream, summary, without_exitwarden)
 from scenarios import scenario
 
-# A transfer of 250 pieces of 1000 bytes, one every 0.1 s: it lasts about 25 seconds.
-STREAM = "http://site.test/stream?chunks=250&size=1000&interval=0.1"
 USERINFO = "upload=1073741824; download=4294967296; total=107374182400; expire=1924948800"
-PROXIED = ("http", "udp", "tls", "quic")
+PROXIED = ("http", "https", "udp", "quic")
+
+
+def _stream(seconds: int) -> str:
+    """A transfer of pieces of 1000 bytes, one every 0.1 s, that lasts about `seconds`."""
+    return f"http://site.test/stream?chunks={10 * seconds}&size=1000&interval=0.1"
 
 
 def _stalls(progress: list) -> float:
@@ -39,7 +42,7 @@ def reload_keeps_connections(ctx):
     lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a", lab.snapshot, timeout=60)
     pid = mihomo_pid(lab)
     since, watching = lab.now(), exercise(lab)
-    finish = stream(lab, STREAM)
+    finish = stream(lab, _stream(18))
     time.sleep(3)
     applied_at = lab.now()
     node = lab.panel("POST", "/api/nodes", {"text": node_link(L.NODE_B, "node-b")})
@@ -53,13 +56,15 @@ def reload_keeps_connections(ctx):
     time.sleep(2)
     serve_subscription(lab, "reload", [node_link(L.NODE_A, "sub-a"), node_link(L.NODE_B, "sub-b")])
     refreshed = lab.panel("POST", "/api/subs/update", {"id": "all"}).get("body") or {}
+    reloaded_at = lab.now()
     ctx.check("a subscription refresh is applied by a reload too",
               refreshed.get("count") == 2 and "mihomo reloaded" in str(refreshed.get("applied")), refreshed)
     ctx.check("the mihomo process is the same", mihomo_pid(lab) == pid, f"{pid} -> {mihomo_pid(lab)}")
     progress = finish()
     last = progress[-1] if progress else {}
-    ctx.check("the transfer started before the applies arrived whole",
-              last.get("done") is True and last.get("started", applied_at) < applied_at, last)
+    ctx.check("the transfer started before the applies, was still under way after the last reload, and "
+              "arrived whole", last.get("done") is True and last.get("started", applied_at) < applied_at
+              and any(p["t"] > reloaded_at for p in progress if "done" not in p), last)
     ctx.check("and without a stall", _stalls(progress) < 2.0, f"longest gap {_stalls(progress):.1f} s")
     ctx.note(f"{last.get('bytes', 0)} bytes in {last.get('t', 0) - last.get('started', 0):.0f} s, "
              f"longest gap {_stalls(progress):.2f} s")
@@ -171,11 +176,12 @@ def subscription_keeps_edits(ctx):
     edited = lab.panel("PUT", f"/api/nodes/{node['id']}", dict(body, name="my-b", udp=False))
     ctx.check("a node of the subscription is edited", edited.get("ok") is True, edited)
     pid = mihomo_pid(lab)
-    finish = stream(lab, STREAM)
+    finish = stream(lab, _stream(12))
     time.sleep(2)
     # The provider renames its other node, so that the refresh changes the config.
     serve_subscription(lab, "edits", [node_link(L.NODE_A, "sub-a2"), node_link(L.NODE_B, "sub-b")], USERINFO)
     refreshed = lab.panel("POST", "/api/subs/update", {"id": sub["id"]}).get("body") or {}
+    reloaded_at = lab.now()
     ctx.check("the subscription is refreshed and applied by a reload",
               refreshed.get("count") == 2 and "mihomo reloaded" in str(refreshed.get("applied")), refreshed)
     after = next(n for n in lab.panel("GET", "/api/state")["body"]["nodes"] if n["id"] == node["id"])
@@ -183,8 +189,9 @@ def subscription_keeps_edits(ctx):
               after["name"] == "my-b" and after.get("udp") is False
               and after.get("local_edits") == {"name": "sub-b", "udp": None}, after)
     progress = finish()
-    ctx.check("a transfer during the refresh arrived whole, from the same mihomo",
-              progress and progress[-1].get("done") is True and mihomo_pid(lab) == pid, progress[-1:])
+    ctx.check("a transfer under way before and after the refresh arrived whole, from the same mihomo",
+              progress and progress[-1].get("done") is True and mihomo_pid(lab) == pid
+              and any(p["t"] > reloaded_at for p in progress if "done" not in p), progress[-1:])
     reverted = lab.panel("POST", f"/api/nodes/revert/{node['id']}")
     after = next(n for n in lab.panel("GET", "/api/state")["body"]["nodes"] if n["id"] == node["id"])
     ctx.check("dropping the edits gives the node the subscription's values",
@@ -247,8 +254,7 @@ def wizard_kill_switch_and_subscription(ctx):
     """The wizard asks about the kill switch, and fetches a subscription through the proxy once mihomo is up."""
     lab = without_exitwarden(ctx.lab)
     serve_subscription(lab, "wizard", [node_link(L.NODE_B, "sub-b")], USERINFO)
-    # By address: the DNS servers of a fresh state are DNS-over-HTTPS ones that the lab does not have.
-    url = f"http://{L.SITE}/sub/wizard"
+    url = "https://sub.test/sub/wizard"
     since = lab.now()
     answers = _wizard_answers("y", url, "",                 # a subscription, its name as offered
                               "y", node_link(L.NODE_A, "node-a"), "", "",   # a share link as well, added
@@ -264,13 +270,16 @@ def wizard_kill_switch_and_subscription(ctx):
               lab.kill_switch())
     ctx.check("it says that the subscription is fetched once mihomo is up",
               "fetched through the proxy once mihomo is up" in output, output[-3000:])
-    fetched = lab.hits(since, service="http", path="/sub/wizard")
+    fetched = lab.hits(since, service="https", path="/sub/wizard")
     ctx.check("the lab's request log shows the subscription fetched through the node, not from home",
               bool(fetched) and all(h["peer"] == L.NODE_A for h in fetched), summary(fetched))
     nodes = [n["name"] for n in lab.panel("GET", "/api/state")["body"]["nodes"]]
     ctx.check("its node is added", sorted(nodes) == ["node-a", "sub-b"], nodes)
-    ctx.check("an exit IP that cannot be looked up is said so, with the reason",
-              "Exit IP: " in output and "could not be looked up (" in output, output[-1500:])
+    shown = next((line for line in output.splitlines() if line.strip().startswith("Exit IP: ")), "")
+    asked = lab.hits(since, service="https", host="api.ipify.org")
+    ctx.check("it shows the exit IP, which the exit IP service saw the lookup come from, through the node",
+              L.NODE_A in shown and bool(asked) and all(h["peer"] == L.NODE_A for h in asked),
+              f"{shown!r} {summary(asked)}")
     backup = lab.exitwarden("backup").stdout
     with open(os.path.join(lab.pi.dir, "backup.json"), "w", encoding="utf-8") as f:
         f.write(backup)

@@ -67,13 +67,12 @@ def deployed(ctx):
 def settle(lab, **settings) -> dict:
     """Apply settings on top of the lab's usual ones and wait until the pi's traffic flows through
     node-a (with the kill switch on: until the gate is open). Returns the apply answer.
-    The usual ones: mihomo resolves at the lab's public resolver, since the default DNS-over-HTTPS
-    servers do not exist in the lab, and the watchdog checks every 5 seconds."""
-    applied = lab.configure(**{"dns_nameservers": [L.RESOLVER], "kill_switch_interval": 5, **settings})
+    The usual ones are exitwarden's defaults, except that the watchdog checks every 5 seconds."""
+    applied = lab.configure(**{"kill_switch_interval": 5, **settings})
     if applied.get("ok") is not True:
         raise L.LabError(f"applying {settings} failed: {applied}")
     if settings.get("kill_switch"):
-        lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open",
+        lab.wait(lambda: lab.gate() == "open", "the gate to open",
                  lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=60)
     lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a", lab.snapshot, timeout=60)
     return applied
