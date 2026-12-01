@@ -14,14 +14,15 @@ import traceback
 import lab as L
 
 LAB = L.LAB
-_MODULES = ("scen_configs", "scen_deploy", "scen_killswitch", "scen_network", "scen_panel")
+_MODULES = ("scen_configs", "scen_deploy", "scen_killswitch", "scen_network", "scen_panel", "scen_reliability")
 _SCENARIOS = {}                           # order -> scenario
 
 
 def scenario(order: int):
     """Register the decorated function as the scenario that runs at position `order`. The numbers
     go in steps of 10, which leaves room between two scenarios; uninstall and takeover_from_pihy2
-    are at 900 and 950, the end, because they take the deployment away."""
+    are at 900 and 950 because they take the deployment away, and the scenarios after them start
+    on a machine without exitwarden."""
     def register(function):
         if order in _SCENARIOS:
             raise ValueError(f"scenario order {order} is taken by {_SCENARIOS[order].__name__}")

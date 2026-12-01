@@ -47,6 +47,7 @@ def run_installer(lab):
                "",                                   # add it
                "", "",                               # bandwidth up and down as offered
                "", "", "",                           # no custom rules, fallback through the proxy, no gateway mode
+               "n",                                  # no kill switch: the scenarios switch it on themselves
                "",                                   # panel port as offered
                L.PANEL_PASSWORD]
     return lab.pi.run(["bash", os.path.join(L.REPO, "install.sh")], input="\n".join(answers) + "\n", timeout=300)
@@ -152,3 +153,88 @@ def protocol_links(address: str) -> dict:
         "tuic": f"tuic://{L.NODE_UUID}:{L.NODE_PASSWORD}@{address}:{L.PORTS['tuic']}?congestion_control=bbr&alpn=h3"
                 f"&sni={L.NODE_NAME}&allow_insecure=1#tuic",
     }
+
+
+def mihomo_pid(lab) -> str:
+    """The PID of the pi's mihomo process, as the lab's init system keeps it."""
+    return lab.pi.run(["cat", "/run/fakeinit/pid/mihomo.service"]).stdout.strip()
+
+
+def stream(lab, url: str):
+    """Start a download on the pi that lasts a while (the lab's /stream). Returns a function that
+    waits for it to end and returns its progress: a line for each piece that arrived, then one
+    that says whether the whole body arrived."""
+    out = os.path.join(lab.pi.dir, f"stream-{next(_serial)}.jsonl")
+    process = lab.pi.spawn([sys.executable, "-I", "-B", os.path.join(L.HERE, "probe.py"), "stream", url,
+                            "--out", out], "stream.log")
+
+    def finish(timeout: float = 180) -> list:
+        process.wait(timeout=timeout)
+        with open(out, encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    return finish
+
+
+def serve_subscription(lab, name: str, links: list, userinfo: str = "") -> str:
+    """Put a subscription with these share links on the lab's internet, with a
+    subscription-userinfo header when `userinfo` is given. Returns its URL."""
+    folder = os.path.join(lab.inet.dir, "www", "sub")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(base64.b64encode("\n".join(links).encode()))
+    headers = os.path.join(folder, name + ".headers")
+    if userinfo:
+        with open(headers, "w", encoding="utf-8") as f:
+            json.dump({"subscription-userinfo": userinfo}, f)
+    elif os.path.exists(headers):
+        os.remove(headers)
+    return f"http://sub.test/sub/{name}"
+
+
+def without_exitwarden(lab):
+    """The lab with exitwarden taken off the pi by `uninstall --purge` when it is installed, and
+    the mihomo binary that the lab provides in place."""
+    lab.restore()
+    if lab.pi.run(["test", "-x", "/usr/local/bin/exitwarden"]).returncode == 0:
+        lab.exitwarden("uninstall", "--purge")
+    lab.pi.sh(f"ln -sfn {lab.mihomo} /usr/local/bin/mihomo")
+    return lab
+
+
+PIHY2_COMMIT = "3b1bb2e"                      # pi-hy2 as exitwarden started from it, in this repository
+
+
+def install_pihy2(lab):
+    """Install the original pi-hy2 on the pi from the git history of this repository and answer
+    its wizard: the deployment menu it shows for the mihomo binary that is in place, one node,
+    everything else as offered, the lab's panel password."""
+    import io
+    import subprocess
+    import tarfile
+    source = os.path.join(lab.pi.dir, "pihy2-source")
+    if not os.path.exists(source):
+        archive = subprocess.run(["git", "-C", L.REPO, "archive", "--format=tar", PIHY2_COMMIT],
+                                 capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            try:
+                tar.extractall(source, filter="data")
+            except TypeError:                 # a Python without extraction filters
+                tar.extractall(source)
+    answers = ["1",                                  # go on with the deployment wizard
+               "",                                   # no subscription
+               node_link(L.NODE_A, "node-a"), "",    # one share link, then the empty line that ends the paste
+               "",                                   # add it
+               "", "",                               # bandwidth up and down as offered
+               "", "", "",                           # no custom rules, fallback through the proxy, no gateway mode
+               "",                                   # panel port as offered
+               L.PANEL_PASSWORD]
+    return lab.pi.run(["bash", os.path.join(source, "install.sh")], input="\n".join(answers) + "\n", timeout=300)
+
+
+def remove_pihy2(lab) -> None:
+    """Remove what pi-hy2 leaves on the pi once exitwarden has taken it over and gone again."""
+    lab.pi.sh("rm -rf /opt/pihy2 /etc/pihy2 /var/log/pihy2 /usr/local/bin/pihy2 /etc/mihomo "
+              "/etc/systemd/system/pihy2-web.service /etc/systemd/system/pihy2-sub-update.service "
+              "/etc/systemd/system/pihy2-sub-update.timer /etc/modules-load.d/pihy2-tun.conf "
+              "/etc/sysctl.d/99-pihy2.conf; systemctl daemon-reload")
