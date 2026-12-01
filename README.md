@@ -277,7 +277,11 @@ exitwarden/
   apply.py            rendering, checking and applying a config
   guard.py            kill switch watchdog (checks the exit node, opens and closes the gate)
   wizard.py           interactive command-line wizard
-  webui.py            the panel's HTTP server and REST API
+  webui.py            the panel's HTTP server: login, cross-site guard, static files, routes
+  api_state.py        panel API: state, status, config preview, export, backup, restore
+  api_nodes.py        panel API: nodes, the selected exit, latency, subscriptions
+  api_settings.py     panel API: routing rules, settings, panel access
+  api_ops.py          panel API: apply, service, traffic, logs, self-test, defaults, uninstall
   log.py              logging shared by the command line, the panel and the services
   yaml_lite.py        reader for the YAML of Clash subscriptions
   __main__.py         command-line entry point (python3 -m exitwarden)

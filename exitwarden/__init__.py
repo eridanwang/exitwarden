@@ -21,7 +21,12 @@ Modules:
     health        what can be observed about a deployment: conflicts, exit IP, self-test
     apply         rendering, checking and applying a config
     wizard        interactive command-line wizard for the first deployment
-    webui         management panel: HTTP server, REST API, proxy to mihomo's controller API
+    webui         management panel: HTTP server, login, guard, static files, routing table
+    api_state     panel API: state, status, config preview, export, backup, restore
+    api_nodes     panel API: nodes, the selected exit, latency, subscriptions
+    api_settings  panel API: routing rules, settings, panel access
+    api_ops       panel API: apply, service, connections, traffic, logs, self-test,
+                  restore defaults, uninstall
     guard         kill switch watchdog (checks the exit node, opens and closes the gate)
     log           logging shared by the command line, the panel and the services
     yaml_lite     reader for the YAML that Clash subscriptions are written in
