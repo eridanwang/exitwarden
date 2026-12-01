@@ -36,11 +36,27 @@ export const SETTING_FIELDS = [
   // An empty hijack list means no DNS hijacking, for a host that runs its own resolver (Pi-hole).
   ['set-hijack', 'tun_dns_hijack', 'lines', []],
   ['set-autoredirect', 'tun_auto_redirect', 'bool', true],
-  ['set-respectrules', 'dns_respect_rules', 'bool', false],
+  ['set-respectrules', 'dns_respect_rules', 'bool', true],
   ['set-mirror', 'github_mirror', 'text', ''],
   ['set-ctrl', 'external_controller', 'text', ''],
   ['set-webhook', 'webhook_url', 'text', ''],
   ['set-cloudflared', 'cloudflared_coexist', 'bool', false],
+  // Leak protection: the kill switch's options, then the fieldset 防泄漏
+  ['set-ksfails', 'kill_switch_fails', 'int', 2],
+  ['set-ksntp', 'kill_switch_allow_ntp', 'bool', true],
+  ['set-ksurls', 'kill_switch_probe_urls', 'lines', []],
+  ['set-ksfailover', 'kill_switch_failover', 'bool', false],
+  ['set-ipv6guard', 'ipv6_guard', 'bool', true],
+  ['set-udpfallback', 'udp_fallback', 'choice', 'front'],
+  ['set-landomains', 'lan_domains', 'lines', []],
+  ['set-landns', 'lan_dns', 'text', ''],
+  ['set-fakeipfilter', 'fake_ip_filter', 'lines', []],
+  ['set-hosts', 'hosts', 'lines', []],
+  ['set-routeexclude', 'route_exclude', 'lines', []],
+  ['set-exitipmin', 'exit_ip_check_minutes', 'int0', 10],
+  ['set-exitipurl', 'exit_ip_url', 'text', 'https://api.ipify.org'],
+  ['set-expectedexit', 'expected_exit', 'lines', []],
+  ['set-stun', 'stun_server', 'text', 'stun.l.google.com:19302'],
 ];
 
 /** The non-blank lines of a textarea's text, trimmed. */

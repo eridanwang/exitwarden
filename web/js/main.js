@@ -3,6 +3,7 @@
 
 import { api, endSession, hasSession, logIn, loginRequired, onUnauthorized } from './api.js';
 import { defineActions, el, listenForActions } from './dom.js';
+import * as leak from './leak.js';
 import * as nodeForms from './nodeforms.js';
 import * as nodes from './nodes.js';
 import * as rules from './rules.js';
@@ -68,7 +69,7 @@ async function boot() {
 
 onUnauthorized(showLogin);
 listenForActions();
-for (const view of [status, subs, nodes, nodeForms, rules, traffic, settings, tools]) view.init();
+for (const view of [status, subs, nodes, nodeForms, rules, traffic, settings, tools, leak]) view.init();
 defineActions({ logout: logOut });
 el('login').querySelector('form').addEventListener('submit', logInWithForm);
 document.querySelector('.tabs').addEventListener('click', (event) => {

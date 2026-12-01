@@ -57,6 +57,13 @@ test('a state without settings shows the defaults', () => {
   assert.equal(form['set-stack'], 'system');
   assert.equal(form['set-fakeip'], '198.18.0.1/16');
   assert.equal(form['set-dns'], '');
+  assert.equal(form['set-respectrules'], true);
+  assert.equal(form['set-ipv6guard'], true);
+  assert.equal(form['set-ksntp'], true);
+  assert.equal(form['set-ksfails'], 2);
+  assert.equal(form['set-exitipmin'], 10);
+  assert.equal(form['set-udpfallback'], 'front');
+  assert.equal(form['set-stun'], 'stun.l.google.com:19302');
 });
 
 test('settings go into the form and come back as the server stores them', () => {
@@ -69,6 +76,11 @@ test('settings go into the form and come back as the server stores them', () => 
     tun_auto_redirect: false, dns_respect_rules: true,
     github_mirror: 'https://mirror.example/', external_controller: '127.0.0.1:9090', webhook_url: '',
     cloudflared_coexist: true,
+    kill_switch_fails: 3, kill_switch_allow_ntp: false, kill_switch_probe_urls: ['http://probe.example/204'],
+    kill_switch_failover: true, ipv6_guard: false, udp_fallback: 'reject', lan_domains: ['lan', 'corp'],
+    lan_dns: '192.168.1.1', fake_ip_filter: ['+.example.org'], hosts: ['nas.example=192.168.1.5'],
+    route_exclude: ['10.8.0.0/16'], exit_ip_check_minutes: 0, exit_ip_url: 'http://ip.example/',
+    expected_exit: ['203.0.113.0/24'], stun_server: 'stun.example:3478',
   };
   const form = settingsToForm(settings);
   assert.equal(form['set-up'], 50);

@@ -20,8 +20,10 @@ export async function refreshStatus() {
   // The kill switch pill is shown only while the kill switch is on.
   const ks = s.kill_switch || {};
   const guard = el('st-guard');
-  guard.textContent = '断网保护: ' + (ks.gate === 'open' ? '放行' : ks.gate === 'blocked' ? '已断网' : '未知');
-  guard.className = 'pill ' + (ks.enabled ? (ks.gate === 'open' ? 'ok' : 'bad') : 'hidden');
+  guard.textContent = '断网保护: ' + (ks.paused_until ? '已暂停'
+    : ks.gate === 'open' ? '放行' : ks.gate === 'blocked' ? '已断网' : '未知');
+  const look = ks.paused_until ? 'warn' : ks.gate === 'open' ? 'ok' : 'bad';
+  guard.className = 'pill ' + (ks.enabled ? look : 'hidden');
   guard.title = ks.enabled ? `节点监测: ${ks.watchdog}` + (ks.firewall ? `，防火墙: ${ks.firewall}` : '') : '';
 
   // Warnings about the host's setup (a DNS service on port 53, another VPN), as the backend sends them.

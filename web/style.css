@@ -201,6 +201,8 @@ header {
 .status .pill.ok::before { background: #45c58b; }
 .status .pill.bad { color: #ffe7e9; }
 .status .pill.bad::before { background: #ef6670; }
+.status .pill.warn { color: #fff1d6; }
+.status .pill.warn::before { background: #e9a83c; }
 
 /* --------------------------------------------------------------------------
    Navigation rail

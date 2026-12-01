@@ -11,8 +11,8 @@ It serves the panel with tests/web/stub_server.py on a loopback port and drives 
 tests/netlab/browser.py. It logs in, opens every tab and uses every button and form of the page:
 it selects, adds, edits, reorders (with the buttons and by dragging) and deletes nodes, manages
 subscriptions, edits and saves the rules, ticks presets, saves the settings, watches the traffic,
-runs the self-test, previews the config, downloads a backup and restores it, logs out, and
-finally uninstalls. Each check prints a line. The run fails when a check does not hold, on an
+runs the self-test and the leak self-test, pauses and resumes the kill switch, previews the
+config, downloads a backup and restores it, logs out, and finally uninstalls. Each check prints a line. The run fails when a check does not hold, on an
 uncaught script error or a console error, on a Content Security Policy violation, on a file of the
 page that does not load, on an error answer that no check asked for, on a request that the stub
 refused, and when a button of the page (an element with data-action) was never used.
@@ -899,6 +899,62 @@ class Run:
         self.page.accept = True
         self.not_sent("Cancel restores nothing", "POST", "/api/restore", since)
 
+    def leak_block(self) -> None:
+        since = self.mark()
+        self.tab("tools")
+        self.wait_sent("opening the tools tab fetches the gate's history", "GET", "/api/killswitch/history", since)
+        self.wait("the history lists the changes, newest first", f"{count_of('#ks-history .st-row')} === 2")
+        rows = self.js(each("#ks-history .st-row", "[e.className, e.querySelector('.st-detail').textContent]"))
+        self.check("each with its states and its reason", rows == [
+            ["st-row ok", "已断网 → 放行：Exit node Tokyo-01 answers"],
+            ["st-row fail", "未知 → 已断网：Exit node Tokyo-01 does not answer (2 failed checks in a row)"]], rows)
+        self.check("the pause and the last exit IP are shown", self.js(text_of("#ks-pause-state")) == "未暂停"
+                   and "203.0.113.45" in (self.js(text_of("#ks-exit-ip")) or ""))
+        since = self.mark()
+        self.click("#btn-leaktest")
+        self.wait_sent("the leak self-test is started", "POST", "/api/selftest/leak", since)
+        self.wait("its results are shown", f"{count_of('#leak-out .st-row')} === 5")
+        results = self.js(each("#leak-out .st-row", "e.className"))
+        self.check("each check with its result",
+                   results == ["st-row ok"] * 3 + ["st-row fail", "st-row warn"], results)
+        self.check("and the counts", self.js(text_of("#leak-out .st-summary")) == "通过 3 · 警告 1 · 失败 1 · 跳过 0")
+        self.toast("a leak self-test that finds a leak says so", "发现可能的泄漏")
+
+        since = self.mark()
+        self.fill("#ks-pause-minutes", "0")
+        self.click('[data-action="ks-pause"]')
+        self.toast("a pause outside 1 to 1440 minutes is refused", "暂停时长为 1 到 1440 分钟")
+        self.not_sent("and not sent", "POST", "/api/killswitch/pause", since, 0.2)
+        self.fill("#ks-pause-minutes", "15")
+        asked = len(self.page.dialogs)
+        self.page.accept = False
+        self.click('[data-action="ks-pause"]')
+        self.page.accept = True
+        self.not_sent("pausing asks first, and Cancel keeps the kill switch on", "POST", "/api/killswitch/pause",
+                      since)
+        self.click('[data-action="ks-pause"]')
+        body = self.wait_sent("OK pauses it", "POST", "/api/killswitch/pause", since)
+        self.check("for the minutes typed, after a question that says what a pause lets through",
+                   body == {"minutes": 15} and len(self.dialog_since(asked)) == 2
+                   and "直接用本机 IP 出网" in self.dialog_since(asked)[-1], self.dialog_since(asked))
+        self.toast("the toast says so", "已暂停 15 分钟")
+        self.wait("the status bar shows the pause", f"{text_of('#st-guard')} === '断网保护: 已暂停' && "
+                  "document.getElementById('st-guard').classList.contains('warn')")
+        self.wait_text("the block shows until when", "#ks-pause-state", "已暂停，至")
+        self.wait("the history shows the pause", f"{count_of('#ks-history .st-row.warn')} === 1")
+        since = self.mark()
+        self.click('[data-action="ks-resume"]')
+        self.wait_sent("resuming is sent", "POST", "/api/killswitch/resume", since)
+        self.toast("and says so", "断网保护已恢复")
+        self.wait("the status bar shows the open gate again", f"{text_of('#st-guard')} === '断网保护: 放行'")
+        self.expect_error(400, "/api/killswitch/resume")
+        self.click('[data-action="ks-resume"]')
+        self.toast("resuming without a pause shows the server's reason", "失败：The kill switch is not paused")
+        since = self.mark()
+        self.click('[data-action="ks-history"]')
+        self.wait_sent("the history can be fetched again", "GET", "/api/killswitch/history", since)
+        self.wait("with every change", f"{count_of('#ks-history .st-row')} === 4")
+
     def choose_file(self, path: str) -> None:
         """Puts `path` into the restore file input, as choosing it in the file dialog does."""
         found = self.page.call("Runtime.evaluate", {"expression": "document.getElementById('restore-file')"})
@@ -1021,7 +1077,8 @@ class Run:
     def everything(self) -> None:
         sections = [self.open_page, self.content_security_policy, self.login, self.status_bar, self.node_list,
                     self.node_order_changes, self.node_dialogs, self.subscriptions, self.node_delete, self.rules_tab,
-                    self.traffic_tab, self.settings_tab, self.tools_tab, self.header, self.session, self.uninstall,
+                    self.traffic_tab, self.settings_tab, self.tools_tab, self.leak_block, self.header, self.session,
+                    self.uninstall,
                     self.coverage, self.problems]
         if self.shots:
             sections.insert(sections.index(self.login), self.shoot_login)
