@@ -41,6 +41,8 @@ def ruleset(settings: dict | None = None) -> str:
     to send around this host what the rules here have just refused to forward.
     The first two lines make loading the file repeatable."""
     from . import config_gen, rules
+    local = ("10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, "
+             "224.0.0.0/4, 255.255.255.255")
     edge = ""
     if (settings or {}).get("cloudflared_coexist"):
         ranges = ", ".join(rules.EDGE_DIRECT_CIDRS)
@@ -60,7 +62,7 @@ table inet {NFT_TABLE} {{
     }}
     chain egress {{
         oifname "lo" accept
-        ip daddr {{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
+        ip daddr {{ {local} }} accept
         ip6 daddr {{ ::1, fc00::/7, fe80::/10, ff00::/8 }} accept
         jump wan
     }}
