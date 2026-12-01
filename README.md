@@ -132,6 +132,9 @@ exitwarden sub list                  # list the subscriptions
 exitwarden status --ip        # service status and the exit IP
 exitwarden apply              # generate the config again and apply it
 exitwarden config             # print the mihomo config that would be generated (secrets redacted)
+exitwarden settings           # list the settings with their values and what each one does
+exitwarden settings NAME      # show one setting, the values it takes and its default
+exitwarden settings NAME VALUE   # change one (a list is comma-separated); exitwarden apply puts it into effect
 exitwarden restart            # restart mihomo
 exitwarden web --port 8088    # run the panel in the foreground (systemd normally runs it)
 exitwarden selftest           # self-test of the deployment: installation, services, config, exit (--quick skips the exit IP probe)
@@ -261,6 +264,7 @@ exitwarden/
   yaml_out.py         the dependency-free YAML writer for mihomo's config.yaml
   rules.py            routing rules as mihomo rule lines, the always-direct ranges, the presets
   proxies.py          nodes as mihomo proxies: a builder per protocol, transports, UDP, names
+  settings.py         every setting: its kind, default and description; cleaning and validation
   config_gen.py       assembles mihomo's config.yaml from the nodes, the rules and the settings
   store.py            the persisted state (/etc/exitwarden/state.json)
   paths.py            the fixed locations exitwarden uses on the host

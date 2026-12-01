@@ -6,6 +6,7 @@
   status             service status and the selected exit (--ip also probes the exit IP)
   restart/start/stop control the mihomo service
   config             print the mihomo config that would be generated
+  settings           list the settings, show one, or change one (NAME VALUE)
   add                add nodes from links (--apply applies them)
   sub                subscriptions: list, add, update, del
   selftest           self-test of the running deployment (installation, services, config, exit)
@@ -28,7 +29,7 @@ import os
 import sys
 
 from . import (__version__, apply, backup, config_gen, deploy, health, host, killswitch, notify,
-               paths, subscription)
+               paths, settings, subscription)
 from .log import setup_logging
 from .store import Store, state_lock
 
@@ -86,6 +87,40 @@ def cmd_config(args):
     if not getattr(args, "with_secrets", False):
         cfg = config_gen.redact_secrets(cfg)
     print(cfg)
+
+
+def cmd_settings(args):
+    current = Store().data["settings"]
+    shown = [name for name in settings.names() if name not in settings.HIDDEN]
+    if args.name is None:
+        for name in shown:
+            print(f"{name} = {settings.show(name, current.get(name))}")
+            print(f"    {settings.BY_NAME[name].description}")
+        return
+    if args.name not in shown:
+        print(f"Unknown setting: {args.name}" if args.name not in settings.BY_NAME else
+              f"The setting {args.name} is not shown or changed with this command")
+        sys.exit(1)
+    setting = settings.BY_NAME[args.name]
+    if args.value is None:
+        print(f"{args.name} = {settings.show(args.name, current.get(args.name))}")
+        print(f"    {setting.description}")
+        print(f"    Value: {setting.kind.text}; default: {settings.show(args.name, setting.default)}")
+        return
+    try:
+        # A changed download mirror is looked up here, before the lock: slow I/O under it would
+        # hold up the panel and the subscription timer.
+        value = settings.validate(args.name, settings.parse(args.name, args.value),
+                                  current.get(args.name))
+    except ValueError as e:
+        print(e)
+        sys.exit(1)
+    with state_lock():                   # excludes panel and subscription-timer writes
+        store = Store()
+        store.set_settings({args.name: value})
+        store.save()
+    print(f"{args.name} = {settings.show(args.name, value)}")
+    print("Run `exitwarden apply`, or apply the config in the panel, for it to take effect")
 
 
 def cmd_add(args):
@@ -334,6 +369,13 @@ def build_parser():
     cfgp.add_argument("--with-secrets", action="store_true",
                       help="do not redact node credentials and the controller secret")
     cfgp.set_defaults(func=cmd_config)
+
+    se = sub.add_parser("settings", help="list the settings, show one, or change one")
+    se.add_argument("name", nargs="?", help="the setting to show or change")
+    se.add_argument("value", nargs="?",
+                    help='the value to store; separate the entries of a list with commas, and give '
+                         'an empty list or text as ""')
+    se.set_defaults(func=cmd_settings)
 
     ad = sub.add_parser("add", help="add nodes from links")
     ad.add_argument("link", nargs="?", help="node link (read from standard input when omitted)")

@@ -6,7 +6,7 @@ import os
 import stat
 
 from tests import support
-from exitwarden import config_gen, store
+from exitwarden import config_gen, settings, store
 
 SS_NODE = {"type": "ss", "name": "x", "server": "a.com", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"}
 
@@ -74,7 +74,7 @@ class LoadTest(support.TestCase):
         self.check("panel port and address are usable",
                    data["webui"]["port"] == 8088 and data["webui"]["bind"] == "0.0.0.0", str(data["webui"]))
         self.check("list settings are lists",
-                   data["settings"]["dns_nameservers"] == config_gen.DEFAULT_SETTINGS["dns_nameservers"]
+                   data["settings"]["dns_nameservers"] == settings.default("dns_nameservers")
                    and data["sub_interval_hours"] == 12)
 
     def test_subscription_without_last_error(self):
@@ -88,7 +88,7 @@ class LoadTest(support.TestCase):
         first["settings"]["dns_china"].append("192.0.2.1")
         self.check("a fresh state shares no list with the defaults or with another fresh state",
                    second["rules"] == store.DEFAULT_RULES and len(first["rules"]) == len(store.DEFAULT_RULES) + 1
-                   and "192.0.2.1" not in config_gen.DEFAULT_SETTINGS["dns_china"]
+                   and "192.0.2.1" not in settings.default("dns_china")
                    and "192.0.2.1" not in second["settings"]["dns_china"])
 
 
@@ -107,13 +107,13 @@ class SettingsAndRulesTest(support.TestCase):
         self.check("restore clears mirror", st.data["settings"]["github_mirror"] == "")
         self.check("restore keeps clash secret", st.data["settings"]["secret"] == secret)
         self.check("restore keeps nodes", len(st.data["nodes"]) == 1)
-        self.check("restore equals DEFAULT_SETTINGS sans secret",
+        self.check("restore gives the defaults of the settings table, the secret aside",
                    {k: v for k, v in st.data["settings"].items() if k != "secret"}
-                   == {k: v for k, v in config_gen.DEFAULT_SETTINGS.items() if k != "secret"})
+                   == {k: v for k, v in settings.defaults().items() if k != "secret"})
         # A list among the restored settings is a copy: changing it leaves the defaults alone.
         st.data["settings"]["dns_china"].append("8.8.4.4")
-        self.check("restore does not alias DEFAULT_SETTINGS lists",
-                   "8.8.4.4" not in config_gen.DEFAULT_SETTINGS["dns_china"])
+        self.check("restore shares no list with the settings table",
+                   "8.8.4.4" not in settings.default("dns_china"))
 
     def test_node_of_a_rule(self):
         """The node a rule names is kept only when it is an id, that is non-empty text."""

@@ -24,6 +24,7 @@ except ImportError:                    # pragma: no cover
     fcntl = None
 
 from . import config_gen, parser
+from . import settings as _settings      # settings is the name of locals and a parameter here
 from .log import get_logger
 
 _log = get_logger("store")
@@ -155,9 +156,6 @@ def _clean_webui(w: dict) -> dict:
     return {"port": port, "bind": bind, "password": _as_str(w.get("password"))}
 
 
-_LIST_SETTINGS = ("dns_nameservers", "dns_china", "tun_dns_hijack", "presets")
-
-
 def _clean_state(base: dict) -> None:
     """Bring the value types of a structurally valid state to what the panel, the generator and
     the services expect (in place). State reaches this from a hand-edited file or a restore."""
@@ -171,12 +169,6 @@ def _clean_state(base: dict) -> None:
             s["count"] = max(0, int(s.get("count") or 0))
         except (TypeError, ValueError, OverflowError):
             s["count"] = 0
-    for k in _LIST_SETTINGS:
-        v = base["settings"].get(k)
-        if isinstance(v, list):
-            base["settings"][k] = [str(x) for x in v if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
-        else:
-            base["settings"][k] = copy.deepcopy(config_gen.DEFAULT_SETTINGS[k])
     base["webui"] = _clean_webui(base["webui"])
     try:
         hours = int(base.get("sub_interval_hours"))
@@ -198,7 +190,7 @@ DEFAULT_RULES = [
 
 
 def _new_state() -> dict:
-    settings = copy.deepcopy(config_gen.DEFAULT_SETTINGS)
+    settings = _settings.defaults()
     settings["secret"] = secrets.token_hex(16)       # controller secret
     return {
         "version": 1,
@@ -292,9 +284,10 @@ class Store:
         base["subscriptions"] = [s for s in base.get("subscriptions", []) if isinstance(s, dict)]
         # settings and webui are completed with their default fields. A value that is not a dict
         # counts as {}: unpacking it ({**"pwned"}) raises TypeError, and the whole state would be
-        # discarded as corrupt because of that one field.
+        # discarded as corrupt because of that one field. The settings table converts each
+        # setting or gives it its default, and drops a key that is not a setting.
         _s = data.get("settings")
-        base["settings"] = {**config_gen.DEFAULT_SETTINGS, **(_s if isinstance(_s, dict) else {})}
+        base["settings"] = _settings.clean(_s if isinstance(_s, dict) else {})
         sec = base["settings"].get("secret")    # a non-string would break the controller client
         base["settings"]["secret"] = sec if isinstance(sec, str) and sec else secrets.token_hex(16)
         _w = data.get("webui")
@@ -493,10 +486,11 @@ class Store:
         # dropped, which leaves the rule to its policy at render.
         self.data["rules"] = _clean_rules(rules)
 
-    # The setting keys a caller may write: all of DEFAULT_SETTINGS except secret, which is never
-    # overwritten from outside. The guarantee sits in store so that the CLI, the wizard and any
-    # other writer inherit it; the panel keeps its own, friendlier validation messages.
-    _ALLOWED_SETTING_KEYS = set(config_gen.DEFAULT_SETTINGS) - {"secret"}
+    # The setting keys a caller may write: every setting of the table except secret, which is
+    # never overwritten from outside. The guarantee sits in store so that the CLI, the wizard and
+    # any other writer inherit it; the panel and `exitwarden settings` validate each value with
+    # the table before they hand it in.
+    _ALLOWED_SETTING_KEYS = set(_settings.names()) - set(_settings.HIDDEN)
 
     def set_settings(self, settings: dict) -> None:
         clean = {k: v for k, v in dict(settings).items() if k in self._ALLOWED_SETTING_KEYS}
@@ -515,10 +509,7 @@ class Store:
         configuration or lock the user out of the panel. The caller must save() afterwards, and
         apply for the change to take effect."""
         secret = self.data.get("settings", {}).get("secret")
-        # A deep copy: the lists among the defaults (dns_*, tun_dns_hijack, presets) must be
-        # separate objects. A list changed in place would otherwise alter the module-level
-        # DEFAULT_SETTINGS, and with it every later restore and every fresh state.
-        fresh = copy.deepcopy(config_gen.DEFAULT_SETTINGS)
+        fresh = _settings.defaults()
         fresh["secret"] = secret if isinstance(secret, str) and secret else secrets.token_hex(16)
         self.data["settings"] = fresh
         return fresh

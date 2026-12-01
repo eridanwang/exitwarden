@@ -14,42 +14,7 @@ import re
 import urllib.parse
 
 from . import proxies, values, yaml_out
-from . import rules as _rules            # build_config takes a parameter named rules
-
-# Default settings; store uses them as its template.
-DEFAULT_SETTINGS = {
-    "mixed_port": 7890,
-    "allow_lan": False,
-    "gateway_mode": False,           # gateway mode: allow-lan plus IP forwarding
-    "log_level": "warning",          # silent/error/warning/info/debug
-    "ipv6": False,
-    "dns_respect_rules": False,      # DNS queries follow the routing rules (DoH via the proxy)
-    "tun_stack": "system",           # system/gvisor/mixed
-    "tun_dns_hijack": ["any:53"],    # hijacked DNS; change or empty on a Pi-hole/dnsmasq conflict
-    "tun_auto_redirect": True,       # nftables redirect (off: no nft, or Docker/firewalld conflict)
-    "fake_ip_range": "198.18.0.1/16",
-    "dns_nameservers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
-    "dns_china": ["223.5.5.5", "119.29.29.29"],
-    "default_up": "20 Mbps",
-    "default_down": "100 Mbps",
-    "tcp_concurrent": True,          # try all addresses of a host at once (faster TCP connects)
-    "keep_alive_interval": 30,       # TCP keep-alive interval, seconds (0: mihomo's default)
-    "keep_alive_idle": 600,          # TCP keep-alive idle time, seconds (0: mihomo's default)
-    "mux_enabled": False,            # multiplex vmess/vless/trojan connections (some sites break)
-    "disable_proxy_udp": False,      # force TCP: udp:false where it applies (not hysteria2/tuic)
-    "auto_interval": 300,            # seconds between latency tests of the AUTO group
-    "auto_tolerance": 50,            # tolerance of the AUTO group, in ms
-    "presets": [],                   # keys of the enabled rule presets
-    "final": "PROXY",                # fallback policy: PROXY or DIRECT
-    "github_mirror": "",             # download mirror prefix for mihomo, https:// (empty: GitHub)
-    "webhook_url": "",               # alert webhook: JSON POST to a public http(s) URL (empty: off)
-    "external_controller": "127.0.0.1:9090",  # controller the panel uses to switch and test nodes
-    "secret": "",                    # controller secret (random, set when the state is created)
-    "cloudflared_coexist": False,    # keep a Cloudflare Tunnel (cloudflared) on this host working next to the TUN
-    "kill_switch": False,            # block all non-LAN traffic while the exit node is unreachable
-    "kill_switch_interval": 30,      # seconds between exit-node health checks
-    "kill_switch_firewall": True,    # also block direct traffic while mihomo itself is not running (nftables)
-}
+from . import rules as _rules, settings as _settings     # build_config has parameters of these names
 
 # Kill switch: the selector that gates all non-LAN traffic, the firewall mark carried by mihomo's
 # own connections, and the TUN device name the firewall rules refer to (mihomo's default on Linux).
@@ -71,7 +36,7 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
     cfg["proxies"][i]; origin["rules"][i] is the index into `rules` of the user rule behind
     cfg["rules"][i], or None for a generated line.
     `auto_first` lists the AUTO group first in the PROXY selector, which makes it the exit."""
-    s = {**DEFAULT_SETTINGS, **(settings or {})}
+    s = {**_settings.defaults(), **(settings or {})}
     guard = bool(s.get("kill_switch"))
     edge = bool(s.get("cloudflared_coexist"))
     nodes = proxies.dedup_names([n for n in (nodes or []) if n.get("server")])
@@ -79,9 +44,8 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
     mixed_port = values.safe_int(s.get("mixed_port"), 7890)   # a bad or out-of-range value falls back
     if not 1 <= mixed_port <= 65535:
         mixed_port = 7890
-    # Enumerated settings are clamped here as well. A value from a hand-edited or restored state
-    # would otherwise reach config.yaml, fail `mihomo -t` and block every later apply: the panel
-    # validates only what it writes, and store and other writers do not.
+    # Enumerated settings are clamped here as well, so that a value from a writer that bypasses
+    # the settings table cannot reach config.yaml, fail `mihomo -t` and block every later apply.
     log_level = s.get("log_level") if s.get("log_level") in (
         "silent", "error", "warning", "info", "debug") else "warning"
     tun_stack = s.get("tun_stack") if s.get("tun_stack") in (
@@ -113,9 +77,10 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
         cfg["keep-alive-idle"] = kidle
     ec = s.get("external_controller")
     if ec:
-        # external-controller must be a loopback address: any other value (from a hand-edited
-        # state, for example) would expose the controller to the LAN. It is clamped here as well,
-        # with the same test as _controller_base and the panel's validation.
+        # external-controller must be a loopback address: any other value would expose the
+        # controller to the LAN. It is clamped here as well, with the host test that
+        # controller._controller_base makes; the settings table refuses such a value when it is
+        # saved.
         _host = urllib.parse.urlparse(
             ec if str(ec).startswith("http") else "http://" + str(ec)).hostname or ""
         if _host not in ("127.0.0.1", "::1", "localhost"):
@@ -129,9 +94,9 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
     # back to the default. Otherwise the config would get `nameserver: []`, or list() would split
     # the string into single characters, and mihomo could resolve nothing.
     ns_raw = s.get("dns_nameservers")
-    nameservers = list(ns_raw) if isinstance(ns_raw, list) and ns_raw else list(DEFAULT_SETTINGS["dns_nameservers"])
+    nameservers = list(ns_raw) if isinstance(ns_raw, list) and ns_raw else _settings.default("dns_nameservers")
     cn_raw = s.get("dns_china")
-    china_dns = list(cn_raw) if isinstance(cn_raw, list) and cn_raw else list(DEFAULT_SETTINGS["dns_china"])
+    china_dns = list(cn_raw) if isinstance(cn_raw, list) and cn_raw else _settings.default("dns_china")
     # default-nameserver must hold plain IPs, not DoH hostnames: it resolves the names of the
     # other DNS servers. Without it a DoH nameserver given by hostname may never be resolved under
     # fake-ip, and mihomo cannot start.
@@ -142,7 +107,7 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
     # subscription timer's included.
     fake_ip = str(s.get("fake_ip_range") or "").strip()
     if _rules.is_ip_or_cidr(fake_ip) is None:
-        fake_ip = DEFAULT_SETTINGS["fake_ip_range"]
+        fake_ip = _settings.default("fake_ip_range")
     cfg["dns"] = {
         "enable": True,
         # Follows the top-level ipv6 switch explicitly instead of relying on mihomo's default:

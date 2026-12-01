@@ -59,7 +59,8 @@ os.environ["EXITWARDEN_DIR"] = os.path.join(ROOT, "state")
 os.environ["EXITWARDEN_LOG_DIR"] = os.path.join(ROOT, "log")
 tempfile.tempdir = TMP
 
-from exitwarden import config_gen, controller, deploy, host, log, paths, store  # noqa: E402
+from exitwarden import controller, deploy, host, log, paths, store  # noqa: E402
+from exitwarden import settings as settings_table  # noqa: E402
 
 if os.path.dirname(os.path.dirname(os.path.realpath(store.__file__))) != REPO:
     raise RuntimeError("the exitwarden package that was imported is %s, not the one next to the tests"
@@ -158,7 +159,7 @@ def tmp_path(suffix=""):
 
 def settings(**changes):
     """The default settings with a controller secret, and with `changes` applied."""
-    result = dict(config_gen.DEFAULT_SETTINGS, secret="x")
+    result = dict(settings_table.defaults(), secret="x")
     result.update(changes)
     return result
 
