@@ -1,8 +1,9 @@
 """The exitwarden command line: python3 -m exitwarden <command>
 
-  install / wizard   interactive deployment wizard
+  install / wizard   interactive deployment wizard (--from-backup FILE deploys a backup without
+                     questions)
   web                run the management panel (--port, --bind)
-  apply              generate the config again and apply it (check it, then restart mihomo)
+  apply              generate the config again and apply it (check it, then reload mihomo)
   status             service status and the selected exit (--ip also probes the exit IP)
   restart/start/stop control the mihomo service
   config             print the mihomo config that would be generated
@@ -36,8 +37,11 @@ from .store import NewerStateError, Store, state_lock
 
 
 def cmd_install(args):
-    from .wizard import run_wizard
-    run_wizard()
+    from . import wizard
+    if args.from_backup:
+        wizard.install_from_backup(args.from_backup, yes=args.yes)
+    else:
+        wizard.run_wizard()
 
 
 def cmd_web(args):
@@ -338,8 +342,14 @@ def build_parser():
                                 description="Deploy and manage a mihomo transparent proxy gateway")
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("install", help="interactive deployment wizard").set_defaults(func=cmd_install)
-    sub.add_parser("wizard", help="same as install").set_defaults(func=cmd_install)
+    for name, text in (("install", "interactive deployment wizard"), ("wizard", "same as install")):
+        ins = sub.add_parser(name, help=text)
+        ins.add_argument("--from-backup", metavar="FILE",
+                         help="deploy the state of this backup file without the wizard's questions; "
+                              "the panel keeps the backup's password, or gets one that is printed")
+        ins.add_argument("--yes", action="store_true",
+                         help="with --from-backup: do not ask for a confirmation either")
+        ins.set_defaults(func=cmd_install)
 
     w = sub.add_parser("web", help="run the management panel")
     w.add_argument("--port", type=int, default=None)

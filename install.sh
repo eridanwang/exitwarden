@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Bootstrap script for exitwarden.
 #   Copies this project to /opt/exitwarden, creates the `exitwarden` command and starts the
-#   interactive deployment wizard.
+#   interactive deployment wizard. On a host where exitwarden is deployed, the wizard first puts
+#   this version into effect: that is how exitwarden is updated.
 # Usage (on the host, as root):
-#   sudo bash install.sh
+#   sudo bash install.sh                                   # the wizard
+#   sudo bash install.sh --from-backup FILE [--yes]        # deploy a backup without questions
 # Invoked as `sh install.sh` (dash), the script has neither BASH_SOURCE nor pipefail, so it
 # re-executes itself with bash.
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
@@ -63,7 +65,7 @@ EOF
 chmod +x "$BIN"
 grn "Created the command: exitwarden (runs python3 -m exitwarden)"
 
-# 5. Start the deployment wizard
+# 5. Start the deployment wizard, with the options this script was given
 grn "Starting the deployment wizard"
 echo
-exec env PYTHONPATH="$INSTALL_DIR" python3 -m exitwarden install
+exec env PYTHONPATH="$INSTALL_DIR" python3 -m exitwarden install "$@"
