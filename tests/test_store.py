@@ -424,3 +424,16 @@ class PanelPasswordTest(support.TestCase):
         self.check("a plain stored password still verifies",
                    store.verify_password("plain", "plain") and not store.verify_password("plain", "x"))
         self.check("an empty stored password never verifies", not store.verify_password("", ""))
+
+
+class GeneratedPasswordTest(support.TestCase):
+
+    def test_generated_passwords(self):
+        """Generated panel passwords are long, unambiguous, and never look like an option."""
+        passwords = [store.generate_password() for _ in range(200)]
+        self.check("each has 16 characters", all(len(p) == 16 for p in passwords))
+        self.check("of letters and digits only, none of them easily mistaken",
+                   all(p.isalnum() and not set(p) & set("l1IoO0") for p in passwords))
+        self.check("none starts with a dash, and no two are the same",
+                   not any(p.startswith("-") for p in passwords) and len(set(passwords)) == 200)
+

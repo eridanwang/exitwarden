@@ -22,7 +22,7 @@ def panel(lab, base: str, method: str, path: str, body=None, token=None, passwor
     args = ["panel", base, method, path]
     if body is not None:
         args.append(json.dumps(body))
-    args += ["--token", token] if token else ["--password", password]
+    args += ["--token=" + token] if token else ["--password=" + password]
     return lab.client.probe(*args, "--timeout", 60, timeout=75)
 
 

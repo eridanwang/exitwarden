@@ -153,7 +153,7 @@ def takeover_from_pihy2(ctx):
               (result.stdout + result.stderr)[-1500:])
     lab.wait(lambda: lab.through(L.NODE_B), "traffic through the imported node", lab.snapshot, timeout=60)
     ctx.check("traffic flows through the node from the pi-hy2 state", True)
-    panel = lab.client.probe("panel", f"http://{L.PI}:9099", "GET", "/api/state", "--password", "pihy2-panel")
+    panel = lab.client.probe("panel", f"http://{L.PI}:9099", "GET", "/api/state", "--password=pihy2-panel")
     settings = (panel.get("body") or {}).get("settings", {}) if isinstance(panel.get("body"), dict) else {}
     ctx.check("the panel answers on the pi-hy2 port with the pi-hy2 password", panel.get("ok") is True, panel)
     ctx.check("the imported settings went through the wizard unchanged",

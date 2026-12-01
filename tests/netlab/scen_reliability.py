@@ -313,7 +313,7 @@ def install_from_backup(ctx):
     password = printed[0].replace("\033[32m", "").replace("\033[0m", "").strip() if printed else ""
     ctx.check("without a password in the backup, one is generated and printed", result.returncode == 0 and password,
               result.stdout[-1500:])
-    seen = lab.client.probe("panel", L.PANEL, "GET", "/api/status", "--password", password)
+    seen = lab.client.probe("panel", L.PANEL, "GET", "/api/status", "--password=" + password)
     ctx.check("and opens the panel", seen.get("ok") is True, seen)
     lab.exitwarden("uninstall", "--purge")
     lab.pi.sh(f"ln -sfn {lab.mihomo} /usr/local/bin/mihomo")

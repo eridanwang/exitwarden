@@ -194,4 +194,6 @@ def boot(ctx):
               not direct, summary(direct))
     ctx.note(f"{len(attempts)} attempts during boot: {sum(1 for a in attempts if a.get('peer') == L.NODE_A)} through "
              f"the node, {sum(1 for a in attempts if not a.get('ok'))} blocked")
+    lab.wait(lambda: lab.panel("GET", "/api/status").get("ok"), "the panel to answer after boot",
+             lambda: lab.unit_log("exitwarden-web"), timeout=60)
     settle(lab, kill_switch=False)

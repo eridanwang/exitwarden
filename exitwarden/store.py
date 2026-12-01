@@ -85,6 +85,16 @@ _PW_SCHEME = "pbkdf2_sha256"
 _PW_ITERATIONS = 120000
 
 
+_PASSWORD_ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_password(length: int = 16) -> str:
+    """A random panel password of letters and digits, without the ones that are easily mistaken
+    for each other (l, 1, I, o, O, 0): it is read off a screen and typed on a phone, and it never
+    starts with a character that a command line would take for an option."""
+    return "".join(secrets.choice(_PASSWORD_ALPHABET) for _ in range(length))
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt, _PW_ITERATIONS)

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import sys
 import time
 import urllib.parse
@@ -24,7 +23,7 @@ import urllib.parse
 from . import (__version__, apply, backup, deploy, health, host, installed, mihomo, net, panelcert,
                parser, paths, subscription)
 from .log import setup_logging
-from .store import Store, hash_password, state_lock
+from .store import Store, generate_password, hash_password, state_lock
 
 C_TITLE = "\033[1;36m"
 C_OK = "\033[32m"
@@ -358,7 +357,7 @@ def _ask_panel_password(store) -> str:
         store.data["webui"]["password"] = existing_pw         # stays as it is
         _p(f"  {C_DIM}The access password stays as it is{C_END}")
     else:
-        generated_pw = secrets.token_urlsafe(12)              # 16 characters
+        generated_pw = generate_password()
         store.data["webui"]["password"] = hash_password(generated_pw)
         _p(f"  Generated a random password: {C_OK}{generated_pw}{C_END}")
     return generated_pw

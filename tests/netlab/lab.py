@@ -363,7 +363,7 @@ rules:
         args = ["panel", PANEL, method, path]
         if body is not None:
             args.append(json.dumps(body))
-        return self.client.probe(*args, "--password", PANEL_PASSWORD, "--timeout", timeout, timeout=timeout + 15)
+        return self.client.probe(*args, "--password=" + PANEL_PASSWORD, "--timeout", timeout, timeout=timeout + 15)
 
     def configure(self, **settings) -> dict:
         """Save settings through the panel, then apply. Returns the body of the apply answer."""

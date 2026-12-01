@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import secrets
 import shutil
 
 from . import paths
@@ -84,13 +83,13 @@ def restore_for_install(data, path: str | None = None) -> tuple[bool, str, str]:
     password; otherwise the current one when that has a password; otherwise a password is
     generated. Everything else is as in restore_state. Returns (ok, message, the generated
     password or "")."""
-    from .store import Store, hash_password, state_lock
+    from .store import Store, generate_password, hash_password, state_lock
     state, why = _replace_state(data, path, "an exitwarden backup", backup_access=True)
     if state is None:
         return False, why, ""
     generated = ""
     if not state["webui"].get("password"):
-        generated = secrets.token_urlsafe(12)
+        generated = generate_password()
         with state_lock():
             store = Store(path) if path else Store()
             store.data["webui"]["password"] = hash_password(generated)
