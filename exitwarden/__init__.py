@@ -47,4 +47,4 @@ imports only those of them listed before it, and one listed after it inside the 
 needs it.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
