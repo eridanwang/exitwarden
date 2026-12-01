@@ -2,57 +2,87 @@
 selected exit, the latency test, and subscriptions.
 
 Each function serves one endpoint of webui.ROUTES. It takes the request handler and answers
-through its helpers (json, error, body, store, locked).
+through its helpers (json, error, body, store, locked), and reads its input through api_input. A
+node that is added or edited passes nodecheck first.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from . import apply, controller, deploy, notify, parser, proxies, subscription
+from . import api_input, apply, controller, deploy, nodecheck, notify, parser, proxies, subscription
+
+
+def _checked(nodes: list, existing: list) -> tuple:
+    """(the nodes read from links that pass nodecheck, an error for each one that does not)."""
+    passed, errors = [], []
+    for node in nodes:
+        try:
+            nodecheck.check(parser.normalize_node(node), existing)
+        except ValueError as e:
+            errors.append(f"Skipped {node.get('name') or node.get('server')}: {e}")
+            continue
+        passed.append(node)
+    return passed, errors
 
 
 def post_parse(req):
-    """POST /api/parse: the nodes in pasted links, as a preview; nothing is saved."""
-    nodes, errs = parser.parse_many(req.body().get("text", ""))
-    return req.json({"ok": True, "nodes": nodes, "errors": errs})
+    """POST /api/parse: the nodes in pasted links, as a preview; nothing is saved. A node that
+    adding would refuse is listed among the errors, with the reason."""
+    nodes, errs = parser.parse_many(api_input.text(req.body(), "text", required=True))
+    nodes, refused = _checked(nodes, req.store().data["nodes"])
+    return req.json({"ok": True, "nodes": nodes, "errors": errs + refused})
 
 
 def post_nodes(req):
-    """POST /api/nodes: add nodes from links, or one node from the form."""
+    """POST /api/nodes: add nodes from links (`text`), or one node from the form (`node`)."""
     body = req.body()
+    text = api_input.text(body, "text")
+    node = api_input.mapping(body, "node")
+    if not text and node is None:
+        return req.error("The request has neither text nor node")
+    nodes, errs = parser.parse_many(text) if text else ([], [])
     with req.locked():
         store = req.store()
-        if body.get("text"):  # several nodes, from links
-            nodes, errs = parser.parse_many(body["text"])
+        if text:                         # several nodes, from links
+            nodes, refused = _checked(nodes, store.data["nodes"])
             added = store.add_nodes(nodes)
             store.save()
-            return req.json({"ok": True, "added": added, "errors": errs})
-        if body.get("node"):  # one node, from the form
-            added = store.add_node(body["node"])
-            store.save()
-            return req.json({"ok": True, "added": [added]})
-        return req.error("The request has neither text nor node")
+            return req.json({"ok": True, "added": added, "errors": errs + refused})
+        try:                             # one node, from the form
+            node = nodecheck.new_node(node, store.data["nodes"])
+        except ValueError as e:
+            return req.error(str(e))
+        added = store.add_node(node)
+        store.save()
+        return req.json({"ok": True, "added": [added]})
 
 
 def post_nodes_order(req):
     """POST /api/nodes/order: put the nodes in the order of the ids given."""
-    body = req.body()
+    order = api_input.sequence(req.body(), "order", required=True)
+    if not all(isinstance(node_id, str) for node_id in order):
+        return req.error("order must be a list of node ids")
     with req.locked():
         store = req.store()
-        store.reorder_nodes(body.get("order", []))
+        store.reorder_nodes(order)
         store.save()
         return req.json({"ok": True})
 
 
 def put_node(req, nid):
-    """PUT /api/nodes/<id>: change the fields of a node."""
-    body = req.body()
+    """PUT /api/nodes/<id>: change the fields of a node; the node they make must pass nodecheck."""
+    fields = req.body()
     with req.locked():
         store = req.store()
-        node = store.update_node(nid, body)
+        node = store.get_node(nid)
         if not node:
             return req.error("The node does not exist", 404)
+        try:
+            patch = nodecheck.edit(node, fields, store.data["nodes"])
+        except ValueError as e:
+            return req.error(str(e))
+        node = store.update_node(nid, patch)
         store.save()
         return req.json({"ok": True, "node": node})
 
@@ -68,7 +98,7 @@ def delete_node(req, nid):
 
 def post_active(req):
     """POST /api/active: the selected exit, a node or AUTO, switched in the running mihomo too."""
-    nid = req.body().get("id", "")
+    nid = api_input.text(req.body(), "id", required=True)
     with req.locked():
         store = req.store()
         if nid == "AUTO":
@@ -112,7 +142,8 @@ def get_delays(req):
 def post_subs(req):
     """POST /api/subs: add a subscription, fetch it at once, apply."""
     body = req.body()
-    url = (body.get("url") or "").strip()
+    url = api_input.text(body, "url", required=True).strip()
+    name = api_input.text(body, "name")
     if not url.lower().startswith(("http://", "https://")):
         return req.error("The subscription URL must start with http:// or https://")
     with req.locked():                   # 1) locked: record the subscription and save
@@ -120,7 +151,7 @@ def post_subs(req):
         if any((s.get("url") or "").strip() == url        # one subscription per URL
                for s in store.data.get("subscriptions", [])):
             return req.error("A subscription with this URL already exists")
-        sub = store.add_subscription(body.get("name", ""), url)
+        sub = store.add_subscription(name, url)
         sid = sub["id"]
         interval = store.data.get("sub_interval_hours", 12)
         store.save()
@@ -148,7 +179,7 @@ def post_subs(req):
 
 def post_subs_update(req):
     """POST /api/subs/update: update one subscription or all of them, then apply."""
-    sid = req.body().get("id", "all")
+    sid = api_input.text(req.body(), "id", default="all")
     subs = req.store().data.get("subscriptions", [])
     targets = subs if sid == "all" else [s for s in subs if s["id"] == sid]
     total = 0

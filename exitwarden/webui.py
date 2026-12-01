@@ -1,32 +1,39 @@
-"""The management panel: an HTTP server with a REST API.
+"""The management panel: an HTTP or HTTPS server with a REST API.
 
 Only the standard library is used (http.server). The panel's static files are in the web/
 directory of the repository.
 Authentication: when a panel password is set, /api/login exchanges it for a token and later
 requests carry `Authorization: Bearer <token>`. Without a password there is no authentication,
 and the server listens on a loopback address only.
+HTTPS: with `https` on in the webui part of the state, the server speaks TLS only, with the
+self-signed certificate of panelcert; a connection that is not TLS, plain HTTP included, is closed
+without an answer. Switching it in the panel makes the listener again at once.
 
-This module is the HTTP plumbing: the server, the request handler, authentication, the guard
-against cross-site requests and DNS rebinding, static files, the JSON helpers, and ROUTES, the
-table that maps each endpoint to a plain function. The functions of the endpoints are in the
-api_* modules, one per area (api_state, api_nodes, api_settings, api_ops), apart from those of
-authentication, which are here. Each takes the request handler and answers through its helpers.
+This module is the HTTP plumbing: the server, the request handler, authentication and sessions,
+the guard against cross-site requests and DNS rebinding, static files, the JSON helpers, and
+ROUTES, the table that maps each endpoint to a plain function. The functions of the endpoints are
+in the api_* modules, one per area (api_state, api_nodes, api_settings, api_ops), apart from those
+of authentication, which are here. Each takes the request handler and answers through its helpers,
+and reads its input through api_input: a malformed request is answered with 400 and the reason.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import secrets
 import socket
+import socketserver
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import api_nodes, api_ops, api_settings, api_state
+from . import api_input, api_nodes, api_ops, api_settings, api_state, panelcert
 from .log import setup_logging, bind_request_id, get_request_id, get_logger
 from .store import Store, state_lock, hash_password, password_is_hashed, verify_password
 
@@ -35,19 +42,44 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TOKEN_TTL = 12 * 3600          # seconds a token stays valid
 LOGIN_MAX_FAILS = 8            # failed logins in a row from one IP before it is locked out
 LOGIN_LOCK_SECS = 60          # seconds the lockout lasts
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
 _log = get_logger("webui")
 
 _lock = threading.Lock()
-_tokens: dict[str, float] = {}          # token -> expiry, on the monotonic clock
+# The sessions: SHA-256 of a token -> (expiry on the monotonic clock, fingerprint of the stored
+# password it was issued under). The tokens themselves are not kept.
+_tokens: dict[str, tuple] = {}
 _login_fails: dict[str, list] = {}      # ip -> [failures in a row, time of the last one]
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+
+
+def _password_mark(stored) -> str:
+    """A fingerprint of the stored panel password. A session ends when it changes, whoever changes
+    the password: the panel, the wizard, a restore or a hand edit."""
+    return hashlib.sha256(str(stored or "").encode("utf-8", "replace")).hexdigest()
+
+
+def _session(token: str):
+    """(key, entry) of the session that `token` opens, or None. The token is compared with every
+    session, each time in constant time and without stopping at a match, so that the time an answer
+    takes tells nothing about the tokens. The caller holds _lock."""
+    wanted = _digest(token)
+    found = None
+    for key, entry in _tokens.items():
+        if hmac.compare_digest(key, wanted):
+            found = (key, entry)
+    return found
 
 
 def _sweep_locked():
     """Drop expired tokens and stale login-failure counts, so that neither dict grows without
     bound. The caller holds _lock."""
     now = time.monotonic()
-    for t in [k for k, exp in _tokens.items() if exp < now]:
+    for t in [k for k, (exp, _mark) in _tokens.items() if exp < now]:
         _tokens.pop(t, None)
     for ip in [k for k, v in _login_fails.items() if now - v[1] > LOGIN_LOCK_SECS]:
         _login_fails.pop(ip, None)
@@ -67,6 +99,7 @@ class Handler(BaseHTTPRequestHandler):
     # without a limit, so clients that connect and send nothing (slowloris, half-open connections)
     # would hold threads for good until memory runs out. An idle connection is dropped after 30 s.
     timeout = 30
+    _body = None                       # the request body once read; see body()
 
     def log_message(self, *a):  # the default access log is switched off
         pass
@@ -80,7 +113,8 @@ class Handler(BaseHTTPRequestHandler):
         # Security headers, as defence in depth: no framing (clickjacking), no MIME sniffing, no
         # Referer passed on, and a CSP that allows scripts and styles from the panel's own files
         # only. The panel has no inline script, handler or style attribute, so markup that ends up
-        # in the page cannot run code.
+        # in the page cannot run code. No Strict-Transport-Security: the certificate is
+        # self-signed, and a browser that pinned HTTPS for the host could not be told otherwise.
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -100,23 +134,31 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"ok": False, "error": msg}, code)
 
     def body(self) -> dict:
-        try:                                # a malformed Content-Length ('abc') counts as no body
-            n = int(self.headers.get("Content-Length") or 0)
-        except (TypeError, ValueError):
-            return {}
-        if n <= 0:
-            return {}
-        if n > 4 * 1024 * 1024:          # size limit, so that a request body cannot fill memory
-            self.rfile.read(min(n, 1 << 20))
+        """The request body, a JSON object; {} when there is none. A body that is not a JSON
+        object, or cannot be read, raises api_input.Refused."""
+        if self._body is None:
+            self._body = self._read_body()
+        return self._body
+
+    def _read_body(self) -> dict:
+        length = self.headers.get("Content-Length")
+        if length is None:
             return {}
         try:
-            d = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
-        except (json.JSONDecodeError, ValueError) as e:
-            _log.debug("The request body is not valid JSON and counts as an empty object: %s", e)
-            return {}
-        # Valid JSON that is not an object ([1,2], 5, "x", null) would break every body.get(...),
-        # so it becomes {} as well.
-        return d if isinstance(d, dict) else {}
+            size = int(length)
+        except ValueError:
+            raise api_input.Refused("The Content-Length header is not a number") from None
+        if size < 0:
+            raise api_input.Refused("The Content-Length header is negative")
+        if size > api_input.MAX_BODY:          # a body that would fill memory is not read
+            raise api_input.Refused("The request body is larger than 4 MB", 413)
+        try:
+            raw = self.rfile.read(size)
+        except OSError:
+            raise api_input.Refused("The request body could not be read") from None
+        if len(raw) < size:
+            raise api_input.Refused("The request body ended before its Content-Length")
+        return api_input.parse_body(raw)
 
     def store(self) -> Store:
         return Store()  # loaded from disk per request, so writes by the command line are seen
@@ -140,23 +182,35 @@ class Handler(BaseHTTPRequestHandler):
                 yield
 
     def forget_tokens(self) -> None:
-        """End every login, for a changed panel password. The caller holds locked()."""
+        """End every session, for a changed panel password or at the user's request. The caller
+        holds locked()."""
         _tokens.clear()
+
+    def restart_listener(self) -> None:
+        """Make the listener again from the state as it is then, once this request is answered:
+        a switch of HTTPS takes effect at once. Connections under way are served to their end."""
+        self.server.restart = True
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     def need_auth(self, store: Store) -> bool:
         return bool(store.data["webui"].get("password"))
 
+    def bearer(self) -> str:
+        """The token of the Authorization header, or "" when there is none."""
+        auth = self.headers.get("Authorization", "")
+        return auth[7:] if auth.startswith("Bearer ") else ""
+
     def _authed(self, store: Store) -> bool:
         if not self.need_auth(store):
             return True
-        auth = self.headers.get("Authorization", "")
-        token = auth[7:] if auth.startswith("Bearer ") else ""
+        mark = _password_mark(store.data["webui"].get("password"))
         with _lock:                     # several threads read and change _tokens
-            exp = _tokens.get(token)
-            if exp is None:
+            found = _session(self.bearer())
+            if found is None:
                 return False
-            if exp < time.monotonic():       # expired: forget the token
-                _tokens.pop(token, None)
+            key, (expiry, issued_under) = found
+            if expiry < time.monotonic() or not hmac.compare_digest(issued_under, mark):
+                _tokens.pop(key, None)       # expired, or the password changed since the login
                 return False
         return True
 
@@ -239,9 +293,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------- dispatch
     def _safe(self, fn, *a):
-        """Run a handler and turn any unexpected exception into a 500 whose JSON body is
-        {ok: false, error}, which the panel can show, instead of a bare 500. Locks are held with
-        `with`, so an exception releases them.
+        """Run a handler. A malformed request (api_input.Refused) is answered with its status and
+        reason. Any other exception becomes a 500 whose JSON body is {ok: false, error}, which the
+        panel can show, instead of a bare 500. Locks are held with `with`, so an exception releases
+        them.
 
         Every request gets a request ID. The traceback of an exception is logged under that ID and
         the ID is returned in the error, so that `grep <ID> /var/log/exitwarden/exitwarden.log`
@@ -249,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
         bind_request_id()
         try:
             return fn(*a)
+        except api_input.Refused as e:
+            return self.error(str(e), e.status)
         except Exception:
             _log.exception("%s %s failed with an unhandled exception", self.command, self.path)
             return self.error(f"Internal server error (ID {get_request_id()})", 500)
@@ -268,7 +325,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api(self, path: str):
         """Answer an API request through ROUTES: the guard and the login check first, as the
-        endpoint's access says; a path that names no endpoint is answered after both."""
+        endpoint's access says; a path that names no endpoint is answered after both. The body of a
+        write is read before the endpoint runs, so that a malformed one is refused whatever the
+        endpoint does with it."""
+        self._body = None
         function, access, arguments = _route(self.command, path)
         store = self.store()
         if access != OPEN and not self._guard_write(store):
@@ -277,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.error("Not logged in", 401)
         if function is None:
             return self.error("Not found", 404)
+        if self.command in ("POST", "PUT", "DELETE"):
+            self.body()
         return function(self, *arguments)
 
     # ----------------------------------------------------------- static files
@@ -304,7 +366,7 @@ def get_authinfo(req):
 def post_login(req):
     """POST /api/login: a token for the panel password."""
     store = req.store()
-    body = req.body()
+    password = api_input.text(req.body(), "password", required=True)
     ip = req.client_ip()
     pw = store.data["webui"].get("password", "")
     token = None
@@ -317,9 +379,9 @@ def post_login(req):
         fails = _login_fails.get(ip, [0, 0.0])
         if fails[0] >= LOGIN_MAX_FAILS and time.monotonic() - fails[1] < LOGIN_LOCK_SECS:
             locked = True
-        elif pw and verify_password(pw, body.get("password", "")):
+        elif pw and verify_password(pw, password):
             token = secrets.token_urlsafe(24)
-            _tokens[token] = time.monotonic() + TOKEN_TTL
+            _tokens[_digest(token)] = (time.monotonic() + TOKEN_TTL, _password_mark(pw))
             _login_fails.pop(ip, None)
         else:
             _login_fails[ip] = [fails[0] + 1, time.monotonic()]
@@ -327,12 +389,16 @@ def post_login(req):
         return req.error("Too many failed login attempts, try again later", 429)
     if token:
         if not password_is_hashed(pw):
-            # A plain-text password in the state file is replaced by its hash on first use.
+            # A plain-text password in the state file is replaced by its hash on first use; the
+            # session is then bound to the hash.
             with req.locked():
                 fresh = req.store()
                 if fresh.data["webui"].get("password") == pw:
                     fresh.data["webui"]["password"] = hash_password(pw)
                     fresh.save()
+                    key = _digest(token)
+                    if key in _tokens:
+                        _tokens[key] = (_tokens[key][0], _password_mark(fresh.data["webui"]["password"]))
         return req.json({"ok": True, "token": token})
     # Every failed login waits half a second, which makes guessing slower. The wait is
     # outside the lock, so logins from other addresses are not held up by it.
@@ -341,12 +407,19 @@ def post_login(req):
 
 
 def post_logout(req):
-    """POST /api/logout: end the login of the token the request carries."""
-    auth = req.headers.get("Authorization", "")
-    tok = auth[7:] if auth.startswith("Bearer ") else ""
+    """POST /api/logout: end the session of the token the request carries."""
     with _lock:
-        _tokens.pop(tok, None)
+        found = _session(req.bearer())
+        if found:
+            _tokens.pop(found[0], None)
     return req.json({"ok": True})
+
+
+def post_sessions_end(req):
+    """POST /api/sessions/end: end every session, the caller's included."""
+    with req.locked(state=False):
+        req.forget_tokens()
+    return req.json({"ok": True, "message": "Every session has ended; log in again"})
 
 
 # ----------------------------------------------------------- routing
@@ -364,10 +437,13 @@ ROUTES = {
     ("GET", "/api/authinfo"): (get_authinfo, OPEN),
     ("POST", "/api/login"): (post_login, GUARDED),
     ("POST", "/api/logout"): (post_logout, GUARDED),
+    ("POST", "/api/sessions/end"): (post_sessions_end, LOGGED_IN),
 
     ("GET", "/api/state"): (api_state.get_state, LOGGED_IN),
     ("GET", "/api/status"): (api_state.get_status, LOGGED_IN),
     ("GET", "/api/config"): (api_state.get_config, LOGGED_IN),
+    ("GET", "/api/config/diff"): (api_state.get_config_diff, LOGGED_IN),
+    ("POST", "/api/rule-test"): (api_state.post_rule_test, LOGGED_IN),
     ("GET", "/api/export"): (api_state.get_export, LOGGED_IN),
     ("GET", "/api/backup"): (api_state.get_backup, LOGGED_IN),
     ("POST", "/api/restore"): (api_state.post_restore, LOGGED_IN),
@@ -386,8 +462,10 @@ ROUTES = {
     ("PUT", "/api/rules"): (api_settings.put_rules, LOGGED_IN),
     ("PUT", "/api/settings"): (api_settings.put_settings, LOGGED_IN),
     ("PUT", "/api/webui"): (api_settings.put_webui, LOGGED_IN),
+    ("POST", "/api/notify/test"): (api_settings.post_notify_test, LOGGED_IN),
 
     ("POST", "/api/apply"): (api_ops.post_apply, LOGGED_IN),
+    ("POST", "/api/rotate-secret"): (api_ops.post_rotate_secret, LOGGED_IN),
     ("POST", "/api/service"): (api_ops.post_service, LOGGED_IN),
     ("POST", "/api/connections/close"): (api_ops.post_connections_close, LOGGED_IN),
     ("GET", "/api/traffic"): (api_ops.get_traffic, LOGGED_IN),
@@ -411,17 +489,59 @@ def _route(method: str, path: str):
     return None, LOGGED_IN, ()
 
 
-def serve(port: int | None = None, bind: str | None = None):
-    setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))   # logging for the panel process
+# ----------------------------------------------------------- the server
+class Server(ThreadingHTTPServer):
+    """The panel's server. With `tls` (an ssl.SSLContext) it speaks HTTPS only: each connection
+    is wrapped in TLS in the thread that serves it, so that a slow handshake holds up that
+    connection alone, and one that is not TLS (plain HTTP, for example) is closed without an answer.
+    `restart` is set when the listener is to be made again (see Handler.restart_listener)."""
+
+    tls = None
+    restart = False
+
+    def server_bind(self):
+        # HTTPServer.server_bind also looks up the host name of the address, which asks the name
+        # service and is not needed: the name is not used.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def finish_request(self, request, client_address):
+        if self.tls is None:
+            return super().finish_request(request, client_address)
+        request.settimeout(Handler.timeout)
+        try:
+            connection = self.tls.wrap_socket(request, server_side=True)
+        except (OSError, ValueError):        # ssl.SSLError is an OSError
+            return None
+        try:
+            return self.RequestHandlerClass(connection, client_address, self)
+        finally:
+            connection.close()
+
+
+def listen(port: int | None = None, bind: str | None = None) -> Server:
+    """A server for the panel, bound and ready to serve: on the port and address given (port 0: one
+    the system picks), or else on those of the state, over HTTPS when the state says so."""
     store = Store()
-    port = port or store.data["webui"]["port"]
-    bind = bind or store.data["webui"].get("bind", "0.0.0.0")
+    webui = store.data["webui"]
+    port = webui["port"] if port is None else port
+    bind = bind or webui.get("bind", "0.0.0.0")
     # Safety net: without a panel password the server never listens on a non-loopback address,
     # which would be a root console open to the LAN without authentication.
-    if not store.data["webui"].get("password") and bind not in ("127.0.0.1", "::1", "localhost"):
-        print("No panel password is set, so the panel listens on 127.0.0.1 only. "
-              "Set a password in the panel or the wizard before opening it to the local network.")
+    if not webui.get("password") and bind not in LOOPBACK:
+        _log.warning("No panel password is set, so the panel listens on 127.0.0.1 only. "
+                     "Set a password in the panel or the wizard before opening it to the local network.")
         bind = "127.0.0.1"
+    tls = None
+    if webui.get("https"):
+        try:
+            tls = panelcert.server_context()
+        except (OSError, RuntimeError, ValueError) as e:
+            # Plain HTTP to the network would carry the password readable on the way, so the panel
+            # stays on the host itself until the certificate can be had.
+            _log.error("HTTPS is switched on for the panel, but it cannot be served (%s). Until that "
+                       "is fixed the panel listens on 127.0.0.1 only, over plain HTTP.", e)
+            bind = "127.0.0.1"
     # ThreadingHTTPServer uses AF_INET (IPv4 only) unless told otherwise. For an IPv6 literal the
     # family has to be AF_INET6, or binding ('::1', port) raises gaierror and the panel does not
     # start; the panel accepts IPv6 listen addresses such as ::1 and ::.
@@ -429,10 +549,26 @@ def serve(port: int | None = None, bind: str | None = None):
         family = socket.AF_INET6 if ipaddress.ip_address(bind).version == 6 else socket.AF_INET
     except ValueError:
         family = socket.AF_INET                  # a host name such as 'localhost': IPv4
-    server_cls = type("_Server", (ThreadingHTTPServer,), {"address_family": family})
-    httpd = server_cls((bind, port), Handler)
-    print(f"The exitwarden panel is running at http://{bind}:{port} (static files in {WEB_DIR})")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        httpd.shutdown()
+    server = type("_Server", (Server,), {"address_family": family})((bind, port), Handler)
+    server.tls = tls
+    _log.info("The exitwarden panel is running at %s://%s:%s (static files in %s)",
+              "https" if tls else "http", bind, port, WEB_DIR)
+    if tls:
+        _log.info("The SHA-256 fingerprint of the panel's certificate: %s", panelcert.fingerprint())
+    return server
+
+
+def serve(port: int | None = None, bind: str | None = None):
+    """Run the panel until the process is stopped. When an endpoint asks for it (a switch of
+    HTTPS), the listener is made again from the state."""
+    setup_logging(os.environ.get("EXITWARDEN_LOG_LEVEL", "INFO"))   # logging for the panel process
+    while True:
+        server = listen(port, bind)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return
+        finally:
+            server.server_close()
+        if not server.restart:
+            return

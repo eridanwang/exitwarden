@@ -157,7 +157,11 @@ def _clean_webui(w: dict, repairs: list) -> dict:
         except ValueError:
             repairs.append("webui.bind: not usable, replaced by 0.0.0.0")
             bind = "0.0.0.0"
-    return {"port": port, "bind": bind, "password": _as_str(w.get("password"))}
+    https = w.get("https")
+    if not isinstance(https, bool):
+        repairs.append("webui.https: not true or false, replaced by false")
+        https = False
+    return {"port": port, "bind": bind, "password": _as_str(w.get("password")), "https": https}
 
 
 def _counter(value) -> int:
@@ -323,6 +327,7 @@ def _new_state() -> dict:
             "port": 8088,
             "password": "",   # empty: no login required (the wizard sets one)
             "bind": "0.0.0.0",
+            "https": False,   # True: the panel serves HTTPS only, with a self-signed certificate
         },
         "_seq": 0,            # counters for the ids: _seq for nodes, _subseq for subscriptions
         "_subseq": 0,

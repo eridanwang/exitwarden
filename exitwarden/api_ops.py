@@ -1,15 +1,19 @@
-"""The panel's API for running the deployment: applying the config, the mihomo service, connections
-and traffic, the logs, the self-test, restoring the default settings, and uninstalling.
+"""The panel's API for running the deployment: applying the config, a new controller secret, the
+mihomo service, connections and traffic, the logs, the self-test, restoring the default settings,
+and uninstalling.
 
 Each function serves one endpoint of webui.ROUTES. It takes the request handler and answers
-through its helpers (json, error, body, store, locked).
+through its helpers (json, error, body, store, locked), and reads its input through api_input.
 """
 
 from __future__ import annotations
 
+import secrets
 import urllib.parse
 
-from . import apply, controller, deploy, health, host, log
+from . import api_input, apply, controller, deploy, health, host, log
+
+_LEVELS = ("", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
 def post_apply(req):
@@ -18,11 +22,20 @@ def post_apply(req):
     return req.json({"ok": ok, "message": msg})
 
 
+def post_rotate_secret(req):
+    """POST /api/rotate-secret: a new controller secret, then an apply, which restarts mihomo with
+    it. The panel's sessions do not depend on the secret and stay."""
+    with req.locked():
+        store = req.store()
+        store.data["settings"]["secret"] = secrets.token_hex(16)
+        store.save()
+    ok, msg = apply.apply_config(req.store(), restart=True)  # subprocess I/O, unlocked
+    return req.json({"ok": ok, "message": "A new controller secret is stored. " + msg})
+
+
 def post_service(req):
     """POST /api/service: restart, stop or start mihomo."""
-    action = req.body().get("action", "restart")
-    if action not in ("restart", "stop", "start"):
-        return req.error("The action must be restart, stop or start")
+    action = api_input.choice(req.body(), "action", ("restart", "stop", "start"), "restart")
     done = host.service_action("mihomo", action)
     if action != "stop" and done.returncode == 0:
         apply.config_loaded()
@@ -43,9 +56,10 @@ def get_traffic(req):
     brief = []
     for c in top:
         md = c.get("metadata", {}) or {}
+        port = md.get("destinationPort")
         brief.append({
             "host": md.get("host") or md.get("destinationIP") or "",
-            "dest": (md.get("destinationIP", "") + (":" + str(md.get("destinationPort", "")) if md.get("destinationPort") else "")),
+            "dest": md.get("destinationIP", "") + (":" + str(port) if port else ""),
             "net": md.get("network", ""),
             "chain": (c.get("chains") or [""])[0],
             "rule": c.get("rule", ""),
@@ -63,22 +77,20 @@ def get_logs(req):
 
 
 def get_syslogs(req):
-    """GET /api/syslogs: exitwarden's own log; /api/logs is the mihomo journal."""
-    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(req.path).query)
-    try:
-        n = int((qs.get("n") or ["200"])[0])
-    except ValueError:
-        n = 200
-    level = (qs.get("level") or [""])[0]
-    grep = (qs.get("grep") or [""])[0]
-    return req.json({"ok": True, "logs": log.read_logs(n, level, grep)})
+    """GET /api/syslogs?n=&level=&grep=: exitwarden's own log; /api/logs is the mihomo journal."""
+    query = {key: values[-1] for key, values in
+             urllib.parse.parse_qs(urllib.parse.urlsplit(req.path).query).items()}
+    lines = api_input.number(query, "n", 0, 100000, default=200)
+    level = api_input.text(query, "level").upper()
+    if level not in _LEVELS:
+        return req.error("level must be one of " + ", ".join(_LEVELS[1:]))
+    return req.json({"ok": True, "logs": log.read_logs(lines, level, api_input.text(query, "grep"))})
 
 
 def post_selftest(req):
     """POST /api/selftest: the self-test; it only reads, so no lock is held."""
-    probe = req.body().get("probe_ip", True)
-    return req.json({"ok": True,
-                     "result": health.self_test(req.store(), probe_ip=bool(probe))})
+    probe = api_input.flag(req.body(), "probe_ip", True)
+    return req.json({"ok": True, "result": health.self_test(req.store(), probe_ip=probe)})
 
 
 def post_restore_defaults(req):
@@ -97,8 +109,8 @@ def post_uninstall(req):
     body = req.body()
     # Besides the login and the cross-site guard, the request must say confirm explicitly,
     # so that a stray click or a replayed request cannot start a destructive action.
-    if not body.get("confirm"):
+    if not api_input.flag(body, "confirm"):
         return req.error("Uninstalling needs an explicit confirmation (confirm=true)")
-    purge = bool(body.get("purge"))
+    purge = api_input.flag(body, "purge")
     ok, msg = deploy.spawn_uninstall(purge=purge)   # starts the process, returns at once
     return req.json({"ok": ok, "message": msg, "purge": purge})

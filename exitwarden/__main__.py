@@ -5,7 +5,10 @@
   apply              generate the config again and apply it (check it, then restart mihomo)
   status             service status and the selected exit (--ip also probes the exit IP)
   restart/start/stop control the mihomo service
-  config             print the mihomo config that would be generated
+  config             print the mihomo config that would be generated (--diff: the difference
+                     from the config on disk)
+  rotate-secret      make a new controller secret and apply it (mihomo restarts)
+  rule-test          which routing rule a connection to a domain name or address matches
   settings           list the settings, show one, or change one (NAME VALUE)
   add                add nodes from links (--apply applies them)
   sub                subscriptions: list, add, update, del
@@ -29,7 +32,7 @@ import os
 import sys
 
 from . import (__version__, apply, backup, config_gen, deploy, health, host, killswitch, notify,
-               paths, settings, subscription)
+               panelcert, paths, settings, subscription)
 from .log import setup_logging
 from .store import NewerStateError, Store, state_lock
 
@@ -60,6 +63,10 @@ def cmd_status(args):
     store = Store()
     current = "AUTO" if store.auto_first() else (store.active_node() or {}).get("name", "none")
     print(f"Nodes         : {len(store.data['nodes'])}  selected exit: {current}")
+    address, fingerprint = panelcert.panel_address(store.data["webui"])
+    print(f"Panel         : {address}")
+    if store.data["webui"].get("https"):
+        print(f"Certificate   : SHA-256 {fingerprint or 'none yet: the panel makes it when it starts'}")
     ks = killswitch.status(store.data["settings"])
     if ks["enabled"]:
         print(f"Kill switch   : gate {ks['gate']}, watchdog {ks['watchdog']}"
@@ -80,6 +87,14 @@ def cmd_service(args):
 
 def cmd_config(args):
     store = Store()
+    if args.diff:
+        from . import configdiff
+        result = configdiff.diff(store)
+        for note in result["notes"]:
+            print(note)
+        print(result["diff"].rstrip("\n") if result["changed"] else
+              "No difference: applying would write the config that is on disk")
+        return
     cfg = store.render_config()
     # Node credentials and the controller secret are redacted unless --with-secrets is given, as
     # in the panel's /api/config, so that `exitwarden config | tee` and the like do not put them
@@ -333,6 +348,43 @@ def cmd_guard(args):
           + (f"   -> moved to {'open' if seen['action'] == guard.OPEN else 'blocked'}" if seen["action"] else ""))
 
 
+def cmd_rotate_secret(args):
+    """A new controller secret, stored and applied: mihomo restarts with it. The panel's sessions
+    do not depend on it."""
+    import secrets
+    with state_lock():                   # excludes panel and subscription-timer writes
+        store = Store()
+        store.data["settings"]["secret"] = secrets.token_hex(16)
+        store.save()
+    print("A new controller secret is stored")
+    ok, msg = apply.apply_config(Store())   # slow I/O, outside the lock
+    print(msg)
+    if not ok:
+        print("mihomo still runs with the controller secret it had; the new one takes effect with the "
+              "next apply that succeeds")
+        sys.exit(1)
+
+
+def _port_number(text: str) -> int:
+    if text.isdigit() and 1 <= int(text) <= 65535:
+        return int(text)
+    raise argparse.ArgumentTypeError("a port is a whole number from 1 to 65535")
+
+
+def cmd_rule_test(args):
+    from . import ruletest
+    try:
+        result = ruletest.test(Store(), args.value, udp=args.udp, port=args.port)
+    except ValueError as e:
+        print(e)
+        sys.exit(1)
+    print(f"Rules for {result['value']}, {result['network'].upper()} port {result['port']}:")
+    marks = {"match": "MATCH", "no match": "no", "passed": "pass", "not evaluated": "skip"}
+    for step in result["steps"]:
+        print(f"  {marks[step['result']]:<5} {step['line']}" + (f": {step['note']}" if step["note"] else ""))
+    print(result["summary"])
+
+
 def cmd_update(args):
     code = args.code or args.code_only
     ok, msg = deploy.update(mihomo=not args.code_only, code=code)
@@ -370,6 +422,9 @@ def build_parser():
     cfgp = sub.add_parser("config", help="print the config that would be generated")
     cfgp.add_argument("--with-secrets", action="store_true",
                       help="do not redact node credentials and the controller secret")
+    cfgp.add_argument("--diff", action="store_true",
+                      help="print the difference between the config on disk and the one applying would "
+                           "write, with secrets redacted")
     cfgp.set_defaults(func=cmd_config)
 
     se = sub.add_parser("settings", help="list the settings, show one, or change one")
@@ -449,6 +504,15 @@ def build_parser():
     gd.add_argument("--once", action="store_true",
                     help="check the exit node once, move the gate if needed, and print the result")
     gd.set_defaults(func=cmd_guard)
+
+    sub.add_parser("rotate-secret", help="make a new controller secret and apply it (mihomo restarts; "
+                                         "panel sessions stay)").set_defaults(func=cmd_rotate_secret)
+    rt = sub.add_parser("rule-test", help="show which routing rule a connection to a domain name or IP "
+                                          "address matches first, and its policy")
+    rt.add_argument("value", help="a domain name or an IP address")
+    rt.add_argument("--udp", action="store_true", help="a UDP connection (default: TCP)")
+    rt.add_argument("--port", type=_port_number, default=443, metavar="N", help="the destination port (default 443)")
+    rt.set_defaults(func=cmd_rule_test)
     return p
 
 

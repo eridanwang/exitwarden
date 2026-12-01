@@ -1,20 +1,23 @@
 """The panel's API for the state as a whole: what the panel shows, the status of the services, the
-config preview, the export of node links, and backup and restore.
+config preview and its difference from the config on disk, the rule tester, the export of node
+links, and backup and restore.
 
 Each function serves one endpoint of webui.ROUTES. It takes the request handler and answers
-through its helpers (json, error, body, store, locked).
+through its helpers (json, error, body, store, locked), and reads its input through api_input.
 """
 
 from __future__ import annotations
 
 import os
 
-from . import backup, config_gen, health, host, killswitch, parser, paths, rules
+from . import (api_input, backup, config_gen, configdiff, health, host, killswitch, panelcert, parser, paths,
+               rules, ruletest)
 
 
 def get_state(req):
     """GET /api/state: everything the panel shows, without the controller secret."""
     store = req.store()
+    https = bool(store.data["webui"].get("https"))
     return req.json({
         "ok": True,
         "need_auth": req.need_auth(store),
@@ -28,7 +31,9 @@ def get_state(req):
                      if k != "secret"},
         "webui": {"port": store.data["webui"]["port"],
                   "bind": store.data["webui"]["bind"],
-                  "has_password": bool(store.data["webui"].get("password"))},
+                  "has_password": bool(store.data["webui"].get("password")),
+                  "https": https,
+                  "fingerprint": panelcert.fingerprint() if https else ""},
         "active": store.data["active"],
         "auto_select": bool(store.data.get("auto_select")),
     })
@@ -63,6 +68,27 @@ def get_config(req):
                      "config": config_gen.redact_secrets(req.store().render_config())})
 
 
+def get_config_diff(req):
+    """GET /api/config/diff: the unified diff between the config on disk and the one applying
+    would write, with secrets redacted on both sides (see configdiff)."""
+    return req.json({"ok": True, **configdiff.diff(req.store())})
+
+
+def post_rule_test(req):
+    """POST /api/rule-test: which rule line of the rendered config a connection to `value` (a
+    domain name or an IP address) matches first, and the policy that gives; `udp` and `port`
+    describe the connection (see ruletest)."""
+    body = req.body()
+    value = api_input.text(body, "value", required=True)
+    udp = api_input.flag(body, "udp")
+    port = api_input.number(body, "port", 1, 65535, default=ruletest.DEFAULT_PORT)
+    try:
+        result = ruletest.test(req.store(), value, udp=udp, port=port)
+    except ValueError as e:
+        return req.error(str(e))
+    return req.json({"ok": True, **result})
+
+
 def get_export(req):
     """GET /api/export: all node links; a node that cannot be written as one is skipped."""
     links = []
@@ -82,12 +108,12 @@ def get_backup(req):
 
 def post_restore(req):
     """POST /api/restore: replace the state with a backup, cleaned the way a load is."""
-    body = req.body()
+    state = api_input.mapping(req.body(), "state", required=True)
     # Serialised by the panel's process lock like the other writes, so that a restore next to
     # /api/subs or another write cannot lose data silently. Only that lock is taken here:
     # restore_state takes the state lock itself.
     with req.locked(state=False):
-        ok, msg = backup.restore_state(body.get("state"))
+        ok, msg = backup.restore_state(state)
     if not ok:
         return req.error(msg)
     return req.json({"ok": True, "message": msg})

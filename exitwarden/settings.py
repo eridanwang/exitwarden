@@ -15,7 +15,7 @@ import re
 import types
 import urllib.parse
 
-from . import net, rules
+from . import net, notify, rules
 
 
 class Kind:
@@ -274,6 +274,20 @@ def _valid_hijack(entry: str) -> bool:
     return bool(re.fullmatch(r"(?:(?:tcp|udp)://)?[^\s/,]+:\d{1,5}", entry))
 
 
+class ChatId(Kind):
+    """The chat a Telegram message goes to: its number (negative for a group or a channel) or a
+    channel's @name; the empty string when there is none."""
+
+    text = "empty, a chat number such as -1001234567890, or a channel such as @mychannel"
+
+    def convert(self, value):
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
+        if isinstance(value, str) and re.fullmatch(r"-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31}|", value.strip()):
+            return value.strip()
+        self._refuse()
+
+
 BOOL = Bool()
 DNS_SERVERS = List(_valid_dns, "a DNS server (use an IP, IP:port, or an https, tls or udp URL)",
                    "a list of DNS servers")
@@ -329,7 +343,8 @@ TABLE = (
             Url(("https",), "empty or an https:// URL (a download mirror prefix)", public=True), "",
             "Download mirror prefix for mihomo (empty: straight from GitHub)"),
     Setting("webhook_url", Url(("http", "https"), "empty or an http:// or https:// URL"), "",
-            "Alert webhook: a JSON POST to this URL on a public host (empty: off)"),
+            "Alert webhook: the URL on a public host that alerts are posted to, in the format of "
+            "webhook_format (empty: off)"),
     Setting("external_controller", LoopbackAddress(), "127.0.0.1:9090",
             "Address of mihomo's controller, which the panel uses to switch and test nodes"),
     Setting("secret", Secret(), "",
@@ -342,6 +357,14 @@ TABLE = (
             "Seconds between health checks of the exit node"),
     Setting("kill_switch_firewall", BOOL, True,
             "Also block direct traffic while mihomo is not running (nftables)"),
+    # Notifications
+    Setting("webhook_format", Choice(*notify.FORMATS), "json",
+            "How alerts are posted to the webhook: json, or the API of " + ", ".join(notify.FORMATS[1:])),
+    Setting("webhook_events",
+            List(lambda event: event in notify.EVENTS, "an event (" + ", ".join(notify.EVENTS) + ")",
+                 "a list of events (" + ", ".join(notify.EVENTS) + ")"), list(notify.EVENTS),
+            "The events whose alerts are posted to the webhook"),
+    Setting("webhook_chat_id", ChatId(), "", "The Telegram chat that alerts go to, with the format telegram"),
 )
 
 # The settings by name, read-only.
