@@ -30,8 +30,8 @@ def gateway_mode(ctx):
         lab.panel("POST", "/api/service", {"action": "stop"})
         since = lab.now()
         seen = lab.client.probe("http", f"http://{L.SITE}/", "--timeout", 3)
-        ctx.gap("gateway mode without the kill switch: while mihomo is stopped, the pi forwards the "
-                "device's traffic directly", seen.get("peer") == L.HOME, seen)
+        ctx.check("gateway mode without the kill switch: while mihomo is stopped, the pi does not forward "
+                  "the device's traffic directly", seen.get("ok") is False and seen.get("peer") != L.HOME, seen)
         lab.panel("POST", "/api/service", {"action": "start"})
 
         settle(lab, gateway_mode=True, kill_switch=True)
@@ -66,8 +66,8 @@ def ipv6(ctx):
     seen = lab.pi.probe("http", "http://v6.test/", "--family", 6, "--timeout", 3)
     ctx.check("a name gets no IPv6 address from the pi's resolver", seen.get("ok") is False and seen.get("stage") == "dns", seen)
     seen = lab.pi.probe("http", f"http://[{L.SITE6}]/", "--family", 6, "--timeout", 3)
-    ctx.gap("IPv6 off, kill switch off: a connection to an IPv6 address leaves directly",
-            str(seen.get("peer", "")).startswith(L.HOME6), seen)
+    ctx.check("IPv6 off, kill switch off: a connection to an IPv6 address does not leave directly",
+              seen.get("ok") is False and not str(seen.get("peer", "")).startswith(L.HOME6), seen)
     settle(lab, ipv6=False, kill_switch=True)
     since = lab.now()
     seen = lab.pi.probe("http", f"http://[{L.SITE6}]/", "--family", 6, "--timeout", 3)
@@ -224,7 +224,7 @@ def automatic_selection(ctx):
     ctx.check("applying with AUTO as the exit succeeds", applied.get("ok") is True, applied)
     once = lab.exitwarden("guard", "--once").stdout
     ctx.check("after the restart mihomo uses AUTO, although it was chosen while the running config had no such group",
-              "exit: AUTO" in once, once)
+              "Exit: AUTO" in once, once)
     nodes = {L.NODE_A: lab.node_a, L.NODE_B: lab.node_b}
     current = lab.wait(lambda: lab.pi.probe("http", "http://site.test/").get("peer") in nodes and
                        lab.pi.probe("http", "http://site.test/").get("peer"), "traffic through one of the nodes",
@@ -246,17 +246,18 @@ def automatic_selection(ctx):
 
 @scenario(order=220)
 def geodata(ctx):
-    """A preset that needs geodata: the download is attempted through the node, and a failure is reported."""
+    """A preset that needs geodata: the download is attempted through the node, and a failure leaves the preset out."""
     lab = deployed(ctx)
     settle(lab, kill_switch=True)
     since = lab.now()
     applied = lab.configure(presets=["ads"])
-    ctx.check("when the geodata cannot be had, the apply is refused and says so",
-              applied.get("ok") is False and "GeoSite" in str(applied.get("message")), applied)
+    ctx.check("when the geodata cannot be had, the apply goes ahead without the preset and names it, with the reason",
+              applied.get("ok") is True and "GEOSITE,category-ads-all,REJECT" in str(applied.get("message"))
+              and "GeoSite" in str(applied.get("message")), applied)
     attempts = lab.hits(since, service="tls")
     ctx.check("the lab saw mihomo try to download it", bool(attempts), summary(lab.hits(since)))
     ctx.check("the attempt came through the node, not straight from home",
               bool(attempts) and all(h["peer"] == L.NODE_A for h in attempts), summary(attempts))
-    ctx.check("the running config was left as it was", lab.through(L.NODE_A))
+    ctx.check("traffic keeps flowing through the node", lab.through(L.NODE_A))
     lab.configure(presets=[])
     settle(lab, kill_switch=False)
