@@ -49,8 +49,10 @@ NODE_NAME = "node.test"                     # the name in the certificate each n
 # The listeners of a node. The ones with TLS present a self-signed certificate, so a client has to
 # skip certificate verification.
 PORTS = {"ss": 8388, "vmess": 10001, "vmess-ws": 10002, "vless": 10003, "vless-ws": 10004,
-         "trojan": 10005, "trojan-ws": 10006, "hysteria2": 10007, "tuic": 10008, "vmess-grpc": 10010}
+         "trojan": 10005, "trojan-ws": 10006, "hysteria2": 10007, "tuic": 10008, "vmess-grpc": 10010,
+         "vless-xhttp": 10011}
 WS_PATH = {"vmess-ws": "/vm", "vless-ws": "/vl", "trojan-ws": "/tj"}
+XHTTP_PATH = "/xh"
 GRPC_SERVICE = "lab"
 PANEL_PASSWORD = "lab-panel-password"
 PANEL = f"http://{PI}:8088"
@@ -262,6 +264,7 @@ listeners:
                 + listener("vmess-grpc", "vmess", uuid_users + f"    grpc-service-name: {GRPC_SERVICE}\n" + tls)
                 + listener("vless", "vless", vless_users + tls)
                 + listener("vless-ws", "vless", vless_users + f"    ws-path: {WS_PATH['vless-ws']}\n" + tls)
+                + listener("vless-xhttp", "vless", vless_users + f"    xhttp-config:\n      path: {XHTTP_PATH}\n" + tls)
                 + listener("trojan", "trojan", trojan_users + tls)
                 + listener("trojan-ws", "trojan", trojan_users + f"    ws-path: {WS_PATH['trojan-ws']}\n" + tls)
                 + listener("hysteria2", "hysteria2", f"    users:\n      lab: {NODE_PASSWORD}\n" + tls)

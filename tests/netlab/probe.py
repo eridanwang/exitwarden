@@ -5,13 +5,16 @@
     probe.py udp HOST PORT [--timeout S]
     probe.py tcp HOST PORT [--connect-only] [--timeout S]
     probe.py dns SERVER NAME [--type A|AAAA] [--tcp] [--timeout S]
-    probe.py panel BASE METHOD PATH [JSON] [--password P]
+    probe.py panel BASE METHOD PATH [JSON] [--password P | --token T]
     probe.py watch --out FILE --stop FILE [--interval S] [--http URL]... [--udp HOST:PORT]...
 
 A successful result has "ok": true; for the lab's own services it carries "peer", the address the
 service saw the request come from. A failed one has "ok": false, "stage" (dns, connect, exchange)
 and "error": refused, timeout, unreachable, prohibited, reset, or the name of the exception.
 `http` resolves the name with the system resolver, or with --dns by asking that server directly.
+`panel` logs in with the password, or uses the token of an earlier login; its result carries the
+token. With an https:// BASE it does not verify the certificate, which is self-signed, and reports
+its SHA-256 fingerprint as "certificate" instead.
 `watch` repeats its probes until the stop file appears and appends every result to the out file.
 """
 
@@ -19,10 +22,12 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import http.client
 import json
 import os
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -155,14 +160,26 @@ def do_tcp(host: str, port: int, timeout: float = 3.0, connect_only: bool = Fals
             return failure("exchange", e)
 
 
-def do_panel(base: str, method: str, path: str, body=None, password=None, timeout: float = 30.0) -> dict:
-    """One request to the management panel, logging in first when a password is given."""
+def do_panel(base: str, method: str, path: str, body=None, password=None, timeout: float = 30.0,
+             token=None) -> dict:
+    """One request to the management panel, logging in first when a password is given, or with the
+    token of an earlier login."""
     parts = urllib.parse.urlsplit(base)
     headers = {"X-Requested-With": "exitwarden", "Content-Type": "application/json"}
+    seen = {}
 
     def call(verb, target, payload):
-        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
+        if parts.scheme == "https":
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout, context=context)
+        else:
+            conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
         conn.request(verb, target, json.dumps(payload) if payload is not None else None, headers)
+        if parts.scheme == "https":
+            digest = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest().upper()
+            seen["certificate"] = ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
         response = conn.getresponse()
         text = response.read().decode("utf-8", "replace")
         conn.close()
@@ -172,15 +189,18 @@ def do_panel(base: str, method: str, path: str, body=None, password=None, timeou
             return response.status, text[:2000]
 
     try:
-        if password is not None:
+        if token is None and password is not None:
             status, answer = call("POST", "/api/login", {"password": password})
             if status != 200 or not isinstance(answer, dict) or not answer.get("token"):
                 return {"ok": False, "stage": "login", "status": status, "body": answer}
-            headers["Authorization"] = "Bearer " + answer["token"]
+            token = answer["token"]
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
         status, answer = call(method.upper(), path, body)
     except (OSError, http.client.HTTPException) as e:
         return failure("connect", e)
-    return {"ok": 200 <= status < 300, "status": status, "body": answer}
+    return {"ok": 200 <= status < 300, "status": status, "body": answer, **seen,
+            **({"token": token} if token is not None else {})}
 
 
 def do_watch(out: str, stop: str, interval: float, urls: list, udps: list) -> None:
@@ -224,6 +244,7 @@ def main():
     n.add_argument("path")
     n.add_argument("body", nargs="?")
     n.add_argument("--password")
+    n.add_argument("--token")
     n.add_argument("--timeout", type=float, default=30.0)
     w = sub.add_parser("watch")
     w.add_argument("--out", required=True)
@@ -244,7 +265,8 @@ def main():
         except (OSError, struct.error, IndexError) as e:
             result = failure("exchange", e)
     elif a.command == "panel":
-        result = do_panel(a.base, a.method, a.path, json.loads(a.body) if a.body else None, a.password, a.timeout)
+        result = do_panel(a.base, a.method, a.path, json.loads(a.body) if a.body else None, a.password, a.timeout,
+                          a.token)
     else:
         do_watch(a.out, a.stop, a.interval, a.http, a.udp)
         return

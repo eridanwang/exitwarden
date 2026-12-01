@@ -14,7 +14,7 @@ import traceback
 import lab as L
 
 LAB = L.LAB
-_MODULES = ("scen_configs", "scen_deploy", "scen_killswitch", "scen_network", "scen_panel")
+_MODULES = ("scen_configs", "scen_deploy", "scen_killswitch", "scen_network", "scen_panel", "scen_panel2")
 _SCENARIOS = {}                           # order -> scenario
 
 
