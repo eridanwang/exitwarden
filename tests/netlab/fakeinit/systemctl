@@ -6,10 +6,12 @@ exitwarden makes need: start, stop, restart, enable, disable, is-active, is-enab
 daemon-reload. A simple service runs as a detached process with its output in
 /var/log/fakeinit/<unit>.log; a oneshot runs to its end. Stopping or restarting a unit carries
 over to the units that name it in PartOf=, and starting a unit also starts the enabled units that
-name it in WantedBy=, as systemd does it.
+name it in WantedBy=, as systemd does it. CapabilityBoundingSet= and NoNewPrivileges= are applied
+to the unit's commands with setpriv, so that a service that needs a capability its unit does not
+grant fails here as it would under systemd.
 
-Not imitated: ordering (After=, Before=), Restart=, timers firing, resource limits and sandboxing
-options. A scenario that depends on one of these arranges it itself.
+Not imitated: ordering (After=, Before=), Restart=, timers firing, resource limits and the other
+sandboxing options. A scenario that depends on one of these arranges it itself.
 """
 
 import os
@@ -108,9 +110,23 @@ def environment(unit) -> dict:
     return env
 
 
+def sandboxed(unit, argv: list) -> list:
+    """The command line that runs `argv` with the unit's capability bounding set and
+    no-new-privileges flag, as systemd would apply them."""
+    wrapper = []
+    caps = " ".join(values(unit, "Service", "CapabilityBoundingSet")).split()
+    if caps:
+        names = [c.lower()[4:] if c.lower().startswith("cap_") else c.lower() for c in caps]
+        wrapper += ["--bounding-set", "-all," + ",".join("+" + n for n in names)]
+    if value(unit, "Service", "NoNewPrivileges").lower() in ("yes", "true", "1", "on"):
+        wrapper.append("--no-new-privs")
+    return ["setpriv", *wrapper, "--", *argv] if wrapper else argv
+
+
 def run_all(unit, key: str, log) -> bool:
     for text in values(unit, "Service", key):
         argv, ignore = command(text)
+        argv = sandboxed(unit, argv)
         try:
             code = subprocess.run(argv, env=environment(unit), cwd=value(unit, "Service", "WorkingDirectory", "/"),
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
@@ -182,6 +198,7 @@ def start_one(name: str) -> int:
                 touch(marker("done", name))
             return 0
         argv, _ = command(value(unit, "Service", "ExecStart"))
+        argv = sandboxed(unit, argv)
         try:
             process = subprocess.Popen(argv, env=environment(unit),
                                        cwd=value(unit, "Service", "WorkingDirectory", "/"),

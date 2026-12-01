@@ -5,12 +5,13 @@ binary to the pinned version."""
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 
 from tests import support
 from tests.test_apply import FakeMihomo
 from exitwarden import __main__ as cli
-from exitwarden import deploy, host, installed, mihomo, paths, store
+from exitwarden import deploy, host, installed, killswitch, mihomo, paths, store
 
 
 def binary(path, version):
@@ -237,3 +238,38 @@ class UpdateTest(support.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             args.func(args)
         self.check("--latest asks for the latest release", asked == [True], str(asked))
+
+
+class HardeningTest(support.TestCase):
+    """Every unit exitwarden writes limits what its service may do."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(shutil, "which", lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else None)
+        self.patch(host, "run", lambda cmd, check=False, timeout=60: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    def unit(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_units_are_sandboxed(self):
+        deploy.install_services(log=lambda m: None)
+        deploy.install_sub_timer(12, log=lambda m: None)
+        settings = {"kill_switch": True, "kill_switch_firewall": True}
+        killswitch.load_firewall(settings, log=lambda m: None)
+        killswitch.sync(settings, log=lambda m: None, load_firewall_now=False)
+        mihomo_unit = self.unit(paths.MIHOMO_SERVICE)
+        self.check("mihomo keeps only the capabilities of its own service file, and gains none",
+                   f"CapabilityBoundingSet={deploy.MIHOMO_CAPABILITIES}\n" in mihomo_unit
+                   and "NoNewPrivileges=yes\n" in mihomo_unit, mihomo_unit)
+        for path in (paths.WEBUI_SERVICE, paths.SUB_SERVICE, paths.GUARD_SERVICE):
+            text = self.unit(path)
+            self.check(f"{os.path.basename(path)} carries the common sandboxing",
+                       host.SERVICE_HARDENING in text, text)
+        firewall = self.unit(paths.KILLSWITCH_SERVICE)
+        self.check("the firewall unit keeps CAP_NET_ADMIN only",
+                   "CapabilityBoundingSet=CAP_NET_ADMIN\n" in firewall and "NoNewPrivileges=yes\n" in firewall, firewall)
+        self.check("no unit sets ProtectHome or ProtectKernelTunables, which the services depend on",
+                   all("ProtectHome" not in self.unit(p) and "ProtectKernelTunables" not in self.unit(p)
+                       for p in (paths.MIHOMO_SERVICE, paths.WEBUI_SERVICE, paths.SUB_SERVICE, paths.GUARD_SERVICE,
+                                 paths.KILLSWITCH_SERVICE)))

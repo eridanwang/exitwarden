@@ -30,10 +30,9 @@ if ! command -v python3 >/dev/null 2>&1; then
   apt-get update -y && apt-get install -y python3 || {
     red "Installing python3 failed. Install python3 by hand, then run this script again."; exit 1; }
 fi
-# Python 3.7 is the minimum: the code uses `from __future__ import annotations`, f-strings and
-# ThreadingHTTPServer.
-if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)'; then
-  red "Python 3.7 or later is required (found $(python3 --version 2>&1)). Upgrade python3 and retry."; exit 1
+# Python 3.9 is the minimum: the oldest version the regression suite runs on in CI.
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+  red "Python 3.9 or later is required (found $(python3 --version 2>&1)). Upgrade python3 and retry."; exit 1
 fi
 grn "python3: $(python3 --version 2>&1)"
 

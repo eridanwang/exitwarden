@@ -50,6 +50,18 @@ def install(ctx):
     for unit in ("mihomo", "exitwarden-web"):
         state = lab.pi.run(["systemctl", "is-active", unit]).stdout.strip()
         ctx.check(f"{unit} is running", state == "active", lab.unit_log(unit))
+    # The lab's init applies the unit's capability bound, as systemd does; mihomo runs within it.
+    bits = {"CAP_DAC_OVERRIDE": 1, "CAP_DAC_READ_SEARCH": 2, "CAP_NET_BIND_SERVICE": 10, "CAP_NET_ADMIN": 12,
+            "CAP_NET_RAW": 13, "CAP_SYS_PTRACE": 19, "CAP_SYS_TIME": 25}
+    unit = lab.pi.run(["cat", "/etc/systemd/system/mihomo.service"]).stdout
+    granted = next((line.split("=", 1)[1].split() for line in unit.splitlines()
+                    if line.startswith("CapabilityBoundingSet=")), [])
+    pid = lab.pi.run(["cat", "/run/fakeinit/pid/mihomo.service"]).stdout.strip()
+    status = lab.pi.run(["cat", f"/proc/{pid}/status"]).stdout
+    bound = next((int(line.split()[1], 16) for line in status.splitlines() if line.startswith("CapBnd:")), None)
+    ctx.check("mihomo runs with only the capabilities its unit grants, and no new privileges",
+              granted and bound == sum(1 << bits[c] for c in granted) and "NoNewPrivs:\t1" in status,
+              f"{granted} {bound} {status[-300:]}")
     status = lab.panel("GET", "/api/status")
     ctx.check("the panel answers a device on the home network after login", status.get("ok") is True, status)
     refused = lab.client.probe("panel", L.PANEL, "GET", "/api/state")

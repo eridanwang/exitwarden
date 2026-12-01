@@ -70,6 +70,28 @@ def package_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# Sandboxing for exitwarden's own services (the panel, the watchdog, the subscription update).
+# They run as root and have to call systemctl, sysctl, nft and ip and write under /etc, so the
+# file system stays writable and /proc/sys too; what they never need is taken away: loading kernel
+# modules, the kernel log, cgroup changes, the clock, the host name, realtime scheduling,
+# set-user-id files, other personalities, non-native system calls, and socket families other
+# than local, IP and netlink. ProtectHome is not set, so that a deployment run from a home
+# directory keeps working.
+SERVICE_HARDENING = """NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+"""
+
+
 def write_text(path: str, content: str) -> None:
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)

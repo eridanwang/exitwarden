@@ -394,7 +394,8 @@ and files are not touched. A weakness that the lab demonstrates and the code doe
 is printed as a `gap` line.
 
 CI is defined in [`.github/workflows/test.yml`](.github/workflows/test.yml): it runs the
-regression suite on Python 3.8 and 3.12, and the network lab.
+regression suite on Python 3.13 and, in the official python:3.9 image, on 3.9, the panel's Node
+tests and browser check, and the network lab.
 
 ---
 

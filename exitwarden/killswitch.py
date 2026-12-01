@@ -177,6 +177,9 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart={nft} -f {rules}
 ExecStop={nft} delete table inet {NFT_TABLE}
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=sysinit.target
@@ -227,7 +230,7 @@ Environment=PYTHONPATH={pkg}
 ExecStart={py} -m exitwarden guard
 Restart=always
 RestartSec=5
-
+{host.SERVICE_HARDENING}
 [Install]
 WantedBy=mihomo.service
 """

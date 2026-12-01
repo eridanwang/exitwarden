@@ -37,6 +37,14 @@ def deployed() -> bool:
     return _is_exitwardens(paths.MIHOMO_SERVICE)
 
 
+# The capabilities mihomo keeps, as in mihomo's own service file: the TUN device, routes, firewall
+# rules and socket marks (NET_ADMIN), raw sockets (NET_RAW), low ports (NET_BIND_SERVICE), the
+# processes behind connections for PROCESS-NAME rules (SYS_PTRACE, DAC_READ_SEARCH,
+# DAC_OVERRIDE), and the clock (SYS_TIME). The network lab runs mihomo with exactly these.
+MIHOMO_CAPABILITIES = ("CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE "
+                       "CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE")
+
+
 def install_services(log=print, take_over: bool = False) -> None:
     """Write the systemd units of mihomo and of the panel (exitwarden-web), and reload systemd.
 
@@ -74,6 +82,8 @@ ExecStart={paths.MIHOMO_BIN} -d {paths.MIHOMO_DIR}
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=1000000
+NoNewPrivileges=yes
+CapabilityBoundingSet={MIHOMO_CAPABILITIES}
 
 [Install]
 WantedBy=multi-user.target
@@ -87,11 +97,7 @@ WantedBy=multi-user.target
     # reached at a private address, and private ranges always go direct, so access from the LAN
     # does not depend on the TUN device and the panel stays usable for troubleshooting while
     # mihomo is down.
-    # Hardening is moderate. The panel runs as root and is exposed to the LAN, but it has to call
-    # systemctl and sysctl and write under /etc, so only options that leave those alone are set:
-    # NoNewPrivileges (no gaining of privileges) and PrivateTmp (temporary files of its own).
-    # ProtectHome would block a development deployment run from /home, and
-    # ProtectKernelTunables would make sysctl -w fail.
+    # The panel is sandboxed as host.SERVICE_HARDENING describes.
     installed.creating(paths.WEBUI_SERVICE)
     host.write_text(paths.WEBUI_SERVICE, f"""[Unit]
 Description=exitwarden management panel
@@ -104,9 +110,7 @@ Environment=PYTHONPATH={pkg}
 ExecStart={py} -m exitwarden web
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=yes
-PrivateTmp=yes
-
+{host.SERVICE_HARDENING}
 [Install]
 WantedBy=multi-user.target
 """)
@@ -134,7 +138,7 @@ Type=oneshot
 WorkingDirectory={pkg}
 Environment=PYTHONPATH={pkg}
 ExecStart={py} -m exitwarden sub update all --apply
-""")
+{host.SERVICE_HARDENING}""")
     installed.creating(paths.SUB_TIMER)
     host.write_text(paths.SUB_TIMER, f"""[Unit]
 Description=exitwarden scheduled subscription update
