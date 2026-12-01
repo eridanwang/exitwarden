@@ -7,12 +7,15 @@
     probe.py dns SERVER NAME [--type A|AAAA] [--tcp] [--port N] [--timeout S]
     probe.py panel BASE METHOD PATH [JSON] [--password P]
     probe.py watch --out FILE --stop FILE [--interval S] [--http URL]... [--udp HOST:PORT]...
+    probe.py stream URL --out FILE [--timeout S]
 
 A successful result has "ok": true; for the lab's own services it carries "peer", the address the
 service saw the request come from. A failed one has "ok": false, "stage" (dns, connect, exchange)
 and "error": refused, timeout, unreachable, prohibited, reset, or the name of the exception.
 `http` resolves the name with the system resolver, or with --dns by asking that server directly.
 `watch` repeats its probes until the stop file appears and appends every result to the out file.
+`stream` downloads a body that arrives slowly and appends a line with the bytes so far to the out
+file whenever some arrive, then a last line that says whether the whole body arrived ("done").
 """
 
 from __future__ import annotations
@@ -198,6 +201,32 @@ def do_watch(out: str, stop: str, interval: float, urls: list, udps: list) -> No
             time.sleep(max(0.0, interval - (time.time() - started)))
 
 
+def do_stream(url: str, out: str, timeout: float = 10.0) -> None:
+    parts = urllib.parse.urlsplit(url)
+    started, total, expected, error = time.time(), 0, None, ""
+    with open(out, "a", encoding="utf-8") as f:
+        try:
+            address = socket.getaddrinfo(parts.hostname, parts.port or 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+            conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
+            conn.sock = socket.create_connection((address, parts.port or 80), timeout=timeout)
+            conn.request("GET", parts.path + ("?" + parts.query if parts.query else ""))
+            response = conn.getresponse()
+            expected = int(response.getheader("Content-Length") or 0)
+            while True:
+                data = response.read1(65536)
+                if not data:
+                    break
+                total += len(data)
+                f.write(json.dumps({"t": round(time.time(), 3), "bytes": total}) + "\n")
+                f.flush()
+            conn.close()
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            error = failure("exchange", e)["error"]
+        f.write(json.dumps({"t": round(time.time(), 3), "started": round(started, 3), "bytes": total,
+                            "expected": expected, "done": bool(expected) and total == expected,
+                            "error": error}) + "\n")
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="command", required=True)
@@ -233,6 +262,10 @@ def main():
     w.add_argument("--interval", type=float, default=0.25)
     w.add_argument("--http", action="append", default=[])
     w.add_argument("--udp", action="append", default=[])
+    st = sub.add_parser("stream")
+    st.add_argument("url")
+    st.add_argument("--out", required=True)
+    st.add_argument("--timeout", type=float, default=10.0)
     a = p.parse_args()
     if a.command == "http":
         result = do_http(a.url, a.dns, a.family, a.timeout)
@@ -247,6 +280,9 @@ def main():
             result = failure("exchange", e)
     elif a.command == "panel":
         result = do_panel(a.base, a.method, a.path, json.loads(a.body) if a.body else None, a.password, a.timeout)
+    elif a.command == "stream":
+        do_stream(a.url, a.out, a.timeout)
+        return
     else:
         do_watch(a.out, a.stop, a.interval, a.http, a.udp)
         return

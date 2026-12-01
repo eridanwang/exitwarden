@@ -11,8 +11,10 @@ from the home network.
                 [--udp ADDRESS:PORT:NAME]... [--tcp ADDRESS:PORT:NAME]... [--stun ADDRESS:PORT]...
 
 --http  answers on port 80: 204 for /generate_204, the peer's address as plain text for /ip, the
-        file of that name from --www when there is one, otherwise a JSON object that repeats the
-        request and names the peer.
+        file of that name from --www when there is one (with the headers of a JSON object in
+        FILE.headers next to it, when there is one), a stream for /stream?chunks=N&size=B&interval=S
+        (N chunks of B bytes, one every S seconds, with the total as Content-Length), otherwise a
+        JSON object that repeats the request and names the peer.
 --tls   accepts on port 443, notes the server name of the TLS greeting and closes.
 --dns   answers on port 53, UDP and TCP, from the table (see Table).
 --udp   answers each datagram with a JSON object that names the peer.
@@ -31,6 +33,7 @@ import socket
 import struct
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 QTYPES = {1: "A", 28: "AAAA", 65: "HTTPS", 33: "SRV", 16: "TXT", 5: "CNAME", 2: "NS", 6: "SOA", 12: "PTR"}
@@ -106,22 +109,46 @@ def http_server(family, host: str, log: Log, www):
                 self.send_response(204)
                 self.end_headers()
                 return
-            payload, kind = None, "application/json"
+            if path == "/stream":
+                self.stream(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+                return
+            payload, kind, extra = None, "application/json", {}
             if path == "/ip":
                 payload, kind = (peer + "\n").encode(), "text/plain; charset=utf-8"
             name = os.path.normpath("/" + path).lstrip("/")
             if payload is None and www and name and os.path.isfile(os.path.join(www, name)):
                 with open(os.path.join(www, name), "rb") as f:
                     payload, kind = f.read(), "text/plain; charset=utf-8"
+                if os.path.isfile(os.path.join(www, name + ".headers")):
+                    with open(os.path.join(www, name + ".headers"), encoding="utf-8") as f:
+                        extra = json.load(f)
             if payload is None:
                 payload = json.dumps({"peer": peer, "local": local, "host": self.headers.get("Host", ""),
                                       "path": self.path, "method": self.command}).encode()
             self.send_response(200)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(payload)))
+            for header, value in extra.items():
+                self.send_header(header, str(value))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(payload)
+
+        def stream(self, query):
+            """A body that arrives slowly, for a transfer that lasts while something else happens."""
+            chunks, size = int(query.get("chunks", ["100"])[0]), int(query.get("size", ["1000"])[0])
+            interval = float(query.get("interval", ["0.1"])[0])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(chunks * size))
+            self.end_headers()
+            try:
+                for _ in range(chunks):
+                    self.wfile.write(b"x" * size)
+                    self.wfile.flush()
+                    time.sleep(interval)
+            except OSError:
+                pass
 
         do_GET = do_POST = do_HEAD = do_PUT = answer
 

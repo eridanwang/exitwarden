@@ -106,24 +106,27 @@ def uninstall(ctx):
     settle(lab, kill_switch=True, gateway_mode=True)
     result = lab.exitwarden("uninstall", "--purge")
     ctx.check("the uninstall finishes", result.returncode == 0, result.stdout + result.stderr)
-    left = lab.pi.run(["sh", "-c", "ls -A /etc/systemd/system /usr/local/bin /etc/sysctl.d /etc/modules-load.d /opt; "
+    left = lab.pi.run(["sh", "-c", "ls -A /etc/systemd/system /etc/sysctl.d /etc/modules-load.d /opt; "
                                    "ls -d /etc/exitwarden /etc/mihomo /opt/exitwarden 2>/dev/null; "
                                    "nft list tables; ip rule; ip -br link; ls /run/fakeinit/pid 2>/dev/null"]).stdout
     ctx.check("units, command, state, config, code and kernel settings are gone",
               not any(word in left for word in ("exitwarden", "mihomo", "Meta", ".service")), left)
     ctx.check("only the kernel's own routing rules remain", left.count("lookup") == 3, left)
+    binaries = lab.pi.run(["ls", "-A", "/usr/local/bin"]).stdout.split()
+    ctx.check("of /usr/local/bin only the mihomo binary that was there before the install is left",
+              binaries == ["mihomo"], binaries)
     seen = lab.pi.probe("http", f"http://{L.SITE}/")
     ctx.check("the machine reaches the internet directly again", seen.get("peer") == L.HOME, seen)
-    lab.pi.sh(f"ln -s {lab.mihomo} /usr/local/bin/mihomo")
+    lab.pi.sh(f"ln -sfn {lab.mihomo} /usr/local/bin/mihomo")
 
 
 @scenario(order=950)
 def takeover_from_pihy2(ctx):
-    """The wizard refuses while pi-hy2 is installed, and imports its state once it is gone."""
+    """The wizard stops when the takeover of pi-hy2 is declined, and imports its state once it is gone."""
     lab = ctx.lab
     if lab.pi.run(["test", "-x", "/usr/local/bin/exitwarden"]).returncode == 0:
         lab.exitwarden("uninstall", "--purge")
-        lab.pi.sh(f"ln -s {lab.mihomo} /usr/local/bin/mihomo")
+        lab.pi.sh(f"ln -sfn {lab.mihomo} /usr/local/bin/mihomo")
     state = {
         "version": 1,
         "nodes": [{"id": "n1", "type": "ss", "name": "node-b", "server": L.NODE_B, "port": 8388,
@@ -137,8 +140,8 @@ def takeover_from_pihy2(ctx):
               input=json.dumps(state))
     before = lab.pi.run(["sha256sum", "/etc/pihy2/state.json"]).stdout
     installer = ["bash", os.path.join(L.REPO, "install.sh")]
-    refused = lab.pi.run(installer, input="\n" * 14, timeout=120)
-    ctx.check("while pi-hy2 is installed the wizard stops and names it",
+    refused = lab.pi.run(installer, input="n\n" + "\n" * 14, timeout=120)
+    ctx.check("while pi-hy2 is installed and its takeover is declined, the wizard stops and names it",
               refused.returncode != 0 and "pi-hy2 is installed" in refused.stdout and "pihy2-web.service" in refused.stdout,
               (refused.stdout + refused.stderr)[-800:])
     ctx.check("and nothing is deployed",
@@ -159,4 +162,4 @@ def takeover_from_pihy2(ctx):
     ctx.check("the panel password is stored as a hash", stored["webui"]["password"].startswith("pbkdf2_sha256$"))
     ctx.check("the pi-hy2 file is unchanged", lab.pi.run(["sha256sum", "/etc/pihy2/state.json"]).stdout == before)
     lab.exitwarden("uninstall", "--purge")
-    lab.pi.sh(f"rm -rf /etc/pihy2; ln -s {lab.mihomo} /usr/local/bin/mihomo")
+    lab.pi.sh(f"rm -rf /etc/pihy2; ln -sfn {lab.mihomo} /usr/local/bin/mihomo")

@@ -377,6 +377,7 @@ ROUTES = {
     ("POST", "/api/nodes"): (api_nodes.post_nodes, LOGGED_IN),
     ("POST", "/api/nodes/order"): (api_nodes.post_nodes_order, LOGGED_IN),
     ("PUT", "/api/nodes/"): (api_nodes.put_node, LOGGED_IN),
+    ("POST", "/api/nodes/revert/"): (api_nodes.post_node_revert, LOGGED_IN),
     ("DELETE", "/api/nodes/"): (api_nodes.delete_node, LOGGED_IN),
     ("POST", "/api/active"): (api_nodes.post_active, LOGGED_IN),
     ("GET", "/api/delays"): (api_nodes.get_delays, LOGGED_IN),

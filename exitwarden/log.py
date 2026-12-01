@@ -11,10 +11,12 @@
   * Each panel request is bound to a request ID of 8 hex digits (a contextvar). An unhandled
     exception is logged under that ID and the ID is returned to the panel, so that
     `grep <ID> /var/log/exitwarden/exitwarden.log` finds the traceback.
-  * Known secret fields (password, uuid, secret, token, authorization) are redacted from every
-    record before it is written. That is best effort: the expressions cover the usual
-    `key=value` and `key: value` spellings, and what really keeps credentials out of the log is
-    that callers log node names and ids, never a node dict.
+  * Credentials are redacted from every record before it is written (see redact): share links
+    of every kind lose their userinfo and, for vmess and the base64 form of ss, their encoded
+    body; a URL loses its userinfo, path and query, where subscription and webhook addresses
+    carry their tokens; and known secret fields (password, uuid, secret, token, authorization)
+    lose their values. The expressions cover the usual spellings, and what really keeps
+    credentials out of the log is that callers log node names and ids, never a node dict.
   * Until setup_logging is called the "exitwarden" logger is silent: importing this module gives
     it a NullHandler and sets propagate to False, so a program that only imports the package
     (the regression suite, for instance) gets nothing on stderr.
@@ -42,28 +44,63 @@ _logger = logging.getLogger("exitwarden")
 _logger.addHandler(logging.NullHandler())
 _logger.propagate = False
 
-# What _scrub redacts, in this order. All but the first put ****** in place of the value.
-#   1) Userinfo in http, https, ws, wss and ftp URLs, which is removed. The authority (scheme://
-#      up to the first /) is split at its last @, as urllib does, so a password containing @ is
-#      handled; an @ after that first /, in the path or the query, stays.
-#   2) An Authorization header, to the end of the line: the key may be quoted (a dict repr, JSON)
+# What redact removes, in this order. Each puts ****** in place of what it removes.
+#   1) In an http, https, ws, wss or ftp URL: the userinfo, and the path, query and fragment,
+#      where subscription and webhook addresses carry their tokens. The authority (up to the first
+#      /, ? or #) is split at its last @, as urllib does, so a password containing @ is handled;
+#      the host and port stay, also in a URL that has a query and no path.
+#   2) In a share link: the userinfo before the last @ (password, UUID, method:password), or the
+#      whole body up to the # of the node name when there is no @, which covers vmess (a base64
+#      JSON object with the UUID) and the base64 form of ss. The host, port, query and name stay.
+#   3) An Authorization header, to the end of the line: the key may be quoted (a dict repr, JSON)
 #      and the value has several words (Bearer or Token, then the credential).
-#   3) A bearer token on its own.
-#   4) A credential key with one value: password, uuid, secret, token, access_token, api_key and
+#   4) A bearer token on its own.
+#   5) A credential key with one value: password, uuid, secret, token, access_token, api_key and
 #      the like, as key=value or key: value.
-#   5) A quoted value after such a key and a space, as in `password 'xxx'`. Unquoted prose is
+#   6) A quoted value after such a key and a space, as in `password 'xxx'`. Unquoted prose is
 #      left alone, so that ordinary sentences are not damaged.
 _SECRET_KEYS = ("password|obfs[-_]?password|uuid|secret|token|"
                 "access_token|api_token|auth_token|csrf_token|refresh_token|id_token|"
                 "api_key|secret_key|private_key|access_key")
-_URL_CREDS_RE = re.compile(r"(?i)((?:https?|wss?|ftp)://)([^/\s]+)")   # group 2: the authority
+_MASK = "******"
+# A URL: scheme, authority, and the rest up to whitespace or a quote.
+_URL_RE = re.compile(r"(?i)\b((?:https?|wss?|ftp)://)([^\s/?#\"'<>]*)([^\s\"'<>]*)")
+# The share links of the protocols exitwarden reads, and of others a subscription may hold.
+_SHARE_LINK_RE = re.compile(
+    r"(?i)\b(hysteria2|hy2|hysteria|vless|vmess|trojan|ssr|ss|tuic|socks5|socks|anytls|"
+    r"wireguard|juicity|mieru)://([^\s\"'<>]*)")
+# Punctuation that ends a sentence or a parenthesis right after a URL or link; it stays as it is.
+_TRAILING = ").,;:"
 
 
-def _strip_url_creds(text: str) -> str:
-    def _sub(m):
-        auth = m.group(2)
-        return m.group(1) + (auth.rsplit("@", 1)[1] if "@" in auth else auth)
-    return _URL_CREDS_RE.sub(_sub, text)
+def _split_trailing(token: str) -> tuple[str, str]:
+    """`token` without the punctuation at its end that belongs to the text around it, and that
+    punctuation. A ) stays in the token when the token has a ( of its own."""
+    end = len(token)
+    while end and token[end - 1] in _TRAILING:
+        if token[end - 1] == ")" and "(" in token[:end - 1]:
+            break
+        end -= 1
+    return token[:end], token[end:]
+
+
+def _redact_url(m) -> str:
+    authority = m.group(2).rsplit("@", 1)[-1]
+    rest, tail = _split_trailing(m.group(3))
+    if rest not in ("", "/"):
+        rest = rest[0] + _MASK
+    return m.group(1) + authority + rest + tail
+
+
+def _redact_share_link(m) -> str:
+    body, tail = _split_trailing(m.group(2))
+    head, sep, name = body.partition("#")
+    at = head.rfind("@")
+    if at >= 0:
+        head = _MASK + head[at:]
+    elif head:
+        head = _MASK
+    return f"{m.group(1)}://{head}{sep}{name}{tail}"
 
 
 _AUTHZ_RE = re.compile(r"(?i)(\bauthorization\b\s*['\"]?\s*[:=]\s*).*")   # .* stays on one line
@@ -74,17 +111,21 @@ _SECRET_QUOTED_RE = re.compile(
     r"(?i)\b(" + _SECRET_KEYS + r")\b\s+(\"[^\"]*\"|'[^']*')")
 
 
-def _scrub(text: str) -> str:
-    text = _strip_url_creds(text)
-    text = _AUTHZ_RE.sub(r"\1******", text)
-    text = _BEARER_RE.sub(r"\1******", text)
-    text = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}=******", text)
-    return _SECRET_QUOTED_RE.sub(lambda m: f"{m.group(1)} ******", text)
+def redact(text: str) -> str:
+    """`text` with the credentials it may hold replaced by ******: those of URLs, share links,
+    Authorization headers, bearer tokens and credential keys (see the list above). Every log record
+    passes through it, and so do messages that reach the journal or a webhook by another way."""
+    text = _URL_RE.sub(_redact_url, text)
+    text = _SHARE_LINK_RE.sub(_redact_share_link, text)
+    text = _AUTHZ_RE.sub(r"\1" + _MASK, text)
+    text = _BEARER_RE.sub(r"\1" + _MASK, text)
+    text = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}={_MASK}", text)
+    return _SECRET_QUOTED_RE.sub(lambda m: f"{m.group(1)} {_MASK}", text)
 
 
 class _ScrubFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        return _scrub(super().format(record))
+        return redact(super().format(record))
 
 
 class _ReqIdFilter(logging.Filter):

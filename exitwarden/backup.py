@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import secrets
 import shutil
 
 from . import paths
@@ -17,10 +18,13 @@ def backup_state(path: str | None = None) -> dict:
     return Store(path).data if path else Store().data
 
 
-def _replace_state(data, path: str | None, kind: str) -> tuple[dict | None, str]:
+def _replace_state(data, path: str | None, kind: str,
+                   backup_access: bool = False) -> tuple[dict | None, str]:
     """Put `data` in place of the state. Returns (the state as it is stored, "") or
     (None, the reason it was refused); `kind` says what the data was expected to be.
-    restore_state describes what is checked and what stays from the current state."""
+    restore_state describes what is checked and what stays from the current state. With
+    `backup_access`, the panel access of `data` is kept when it has a password, and the current
+    one only otherwise."""
     from .store import (NewerStateError, Store, state_lock, migrate_state, hash_password,
                         password_is_hashed)
     if isinstance(data, dict) and isinstance(data.get("state"), dict) and "nodes" not in data:
@@ -37,7 +41,8 @@ def _replace_state(data, path: str | None, kind: str) -> tuple[dict | None, str]
         return None, f"The content cannot be used as {kind}: {e}"
     with state_lock():
         store = Store(path) if path else Store()
-        if store.data["webui"].get("password"):
+        keep_host_access = not (backup_access and migrated["webui"].get("password"))
+        if store.data["webui"].get("password") and keep_host_access:
             migrated["webui"] = dict(store.data["webui"])
         password = migrated["webui"].get("password")
         if password and not password_is_hashed(password):
@@ -73,10 +78,37 @@ def restore_state(data, path: str | None = None) -> tuple[bool, str]:
                   f"rules {len(state.get('rules', []))}")
 
 
+def restore_for_install(data, path: str | None = None) -> tuple[bool, str, str]:
+    """Replace the state with a backup for `exitwarden install --from-backup`, which recreates a
+    deployment: the panel access (port, address, password) of the backup is kept when it has a
+    password; otherwise the current one when that has a password; otherwise a password is
+    generated. Everything else is as in restore_state. Returns (ok, message, the generated
+    password or "")."""
+    from .store import Store, hash_password, state_lock
+    state, why = _replace_state(data, path, "an exitwarden backup", backup_access=True)
+    if state is None:
+        return False, why, ""
+    generated = ""
+    if not state["webui"].get("password"):
+        generated = secrets.token_urlsafe(12)
+        with state_lock():
+            store = Store(path) if path else Store()
+            store.data["webui"]["password"] = hash_password(generated)
+            store.save()
+    return True, (f"State restored: nodes {len(state.get('nodes', []))}, "
+                  f"subscriptions {len(state.get('subscriptions', []))}, "
+                  f"rules {len(state.get('rules', []))}"), generated
+
+
+def pihy2_units() -> list:
+    """The units of a pi-hy2 installation on this host, by name; [] when it is not installed."""
+    return [os.path.basename(p) for p in paths.PIHY2_UNITS if os.path.exists(p)]
+
+
 def pihy2_conflict() -> str:
     """What stands in the way of deploying while pi-hy2 is installed on this host; "" when it is
     not installed."""
-    units = [os.path.basename(p) for p in paths.PIHY2_UNITS if os.path.exists(p)]
+    units = pihy2_units()
     if not units:
         return ""
     return ("pi-hy2 is installed on this host (" + ", ".join(units) + "). It manages the same "

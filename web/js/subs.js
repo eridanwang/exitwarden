@@ -1,10 +1,18 @@
-// Subscriptions, on the nodes tab: the list, adding, updating and deleting them, and the interval
-// of the automatic update.
+// Subscriptions, on the nodes tab: the list with the traffic and expiry that each provider reports,
+// adding, updating and deleting them, and the interval of the automatic update.
 
 import { api } from './api.js';
 import { defineActions, el, report, toast } from './dom.js';
 import { esc } from './format.js';
 import { loadState, onStateLoaded, state } from './state.js';
+import { expired, usageText } from './subinfo.js';
+
+/** The line of a subscription card with its traffic and expiry, when the provider reports them. */
+function usageLine(sub) {
+  const text = usageText(sub.usage);
+  if (!text) return '';
+  return `<div class="small sub-usage ${expired(sub.usage) ? 'sub-error' : 'muted'}">${esc(text)}</div>`;
+}
 
 function render() {
   const subs = state.subscriptions || [];
@@ -13,6 +21,7 @@ function render() {
       <div class="info"><div class="name">${esc(s.name)}</div>
         <div class="addr">${esc(s.url)}</div>
         <div class="muted small">节点 ${Number(s.count) || 0} · 更新于 ${esc(s.updated || '从未')}</div>
+        ${usageLine(s)}
         ${s.last_error ? `<div class="small sub-error">上次失败：${esc(s.last_error)}</div>` : ''}</div>
       <button class="btn small" data-action="sub-update" data-id="${esc(s.id)}">更新</button>
       <button class="btn small danger" data-action="sub-delete" data-id="${esc(s.id)}">删除</button>

@@ -10,9 +10,10 @@ Run it from the top of the repository, without network and as an unprivileged us
 It serves the panel with tests/web/stub_server.py on a loopback port and drives the browser with
 tests/netlab/browser.py. It logs in, opens every tab and uses every button and form of the page:
 it selects, adds, edits, reorders (with the buttons and by dragging) and deletes nodes, manages
-subscriptions, edits and saves the rules, ticks presets, saves the settings, watches the traffic,
-runs the self-test and the leak self-test, pauses and resumes the kill switch, previews the
-config, downloads a backup and restores it, logs out, and finally uninstalls. Each check prints a line. The run fails when a check does not hold, on an
+subscriptions and drops the local edits of a subscription's node, edits and saves the rules, ticks
+presets, saves the settings, watches the traffic, runs the self-test and the leak self-test,
+pauses and resumes the kill switch, previews the config, downloads a backup and restores it, logs
+out, and finally uninstalls. Each check prints a line. The run fails when a check does not hold, on an
 uncaught script error or a console error, on a Content Security Policy violation, on a file of the
 page that does not load, on an error answer that no check asked for, on a request that the stub
 refused, and when a button of the page (an element with data-action) was never used.
@@ -389,7 +390,7 @@ class Run:
             "n1": ["HYSTERIA2", "混淆:salamander", "端口跳跃:20000-30000"], "n2": ["VLESS", "reality"],
             "n3": ["VMESS", "ws"], "n4": ["TROJAN", "grpc", "跳过证书校验"], "n5": ["SS"], "n6": ["TUIC"],
             "n7": ["SOCKS5", "链式→Tokyo-01"], "n8": ["HTTP", "链式→Hong Kong Reality"],
-            "n9": ["HYSTERIA2", "订阅:Main subscription"]}, tags)
+            "n9": ["HYSTERIA2", "订阅:Main subscription", "本地修改"]}, tags)
 
         self.click('[data-action="nodes-test"]')
         self.wait_text("the latency test shows each node's latency", f"{row('n1')} .delay", "86ms")
@@ -550,8 +551,14 @@ class Run:
         self.check("the subscriptions are listed with their state", len(subs) == 2
                    and subs[0].startswith("Main subscription https://sub.example.com/")
                    and "节点 1 · 更新于 2026-11-30 08:00" in subs[0], subs)
+        usage = self.js(each("#sub-list .sub-usage", "[e.className, e.textContent]")) or []
+        expiry = time.strftime("%Y-%m-%d", time.localtime(stub_server.USAGE["expire"]))
+        ended = time.strftime("%Y-%m-%d", time.localtime(stub_server.EXPIRED))
+        self.check("the cards show the traffic used of the total and the expiry, an expiry that passed in red",
+                   usage == [["small sub-usage muted", f"已用 12.00GB / 100.00GB（12%） · {expiry} 到期"],
+                             ["small sub-usage sub-error", f"已于 {ended} 到期"]], usage)
         self.check("a failed update shows why",
-                   self.js(text_of("#sub-list .sub-error")) == "上次失败：HTTP 502 from backup.example.org")
+                   self.js(each("#sub-list .sub-error", "e.textContent"))[-1] == "上次失败：HTTP 502 from backup.example.org")
         self.check("the update interval is shown", self.js("document.getElementById('sub-interval').value") == "12")
         since = self.mark()
         self.click('[data-action="sub-add"]')
@@ -594,6 +601,26 @@ class Run:
         self.check("the question names the subscription",
                    self.dialog_since(asked)[-1:] == ["删除订阅「Backup subscription」及其节点？"], self.dialog_since(asked))
         self.wait("it is gone from the list", f"{count_of('#sub-list .node')} === 2")
+        self.local_edits()
+
+    def local_edits(self) -> None:
+        """A node of a subscription that the user edited says so, and offers to drop the edits."""
+        self.check("only the edited node offers to drop its edits",
+                   self.js(each('[data-action="node-revert"]', "e.dataset.id")) == ["n9"])
+        asked, since = len(self.page.dialogs), self.mark()
+        self.page.accept = False
+        self.click('[data-action="node-revert"][data-id="n9"]')
+        self.page.accept = True
+        self.not_sent("dropping the edits asks first, and Cancel keeps them", "POST", "/api/nodes/revert/n9", since)
+        self.check("the question names the node and the edited field",
+                   self.dialog_since(asked) == ["撤销节点「Taipei」的本地修改（名称），恢复为订阅中的值？"],
+                   self.dialog_since(asked))
+        self.click('[data-action="node-revert"][data-id="n9"]')
+        self.wait_sent("OK drops them", "POST", "/api/nodes/revert/n9", since)
+        self.wait("the node has the subscription's name again, without the mark",
+                  f"({text_of(row('n9'))} || '').includes('TW-01') && "
+                  f"!({text_of(row('n9'))} || '').includes('本地修改')")
+        self.toast("dropping says to apply the config", "已恢复为订阅中的值，记得“应用配置”")
 
     def node_delete(self) -> None:
         asked, since = len(self.page.dialogs), self.mark()

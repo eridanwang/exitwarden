@@ -167,6 +167,64 @@ def _counter(value) -> int:
     return n if 0 <= n < 10 ** 18 else 0
 
 
+# The figures a provider sends in the subscription-userinfo header, kept as a subscription's
+# "usage": bytes uploaded, downloaded and allowed in total, and the expiry as a Unix time.
+USAGE_FIELDS = ("upload", "download", "total", "expire")
+
+
+def _clean_usage(usage) -> dict:
+    """The usage figures that are whole numbers from 0 to below 10**18; {} for anything else."""
+    if not isinstance(usage, dict):
+        return {}
+    return {k: v for k, v in usage.items() if k in USAGE_FIELDS and isinstance(v, int)
+            and not isinstance(v, bool) and 0 <= v < 10 ** 18}
+
+
+# A node of a subscription that the user has edited carries "local_edits": for each edited field,
+# the value the subscription gives it (None when it gives none), while the node's own field holds
+# the user's value. A refresh gives the refreshed node with the same id the user's values again.
+_NOT_EDITABLE = ("id", "sub", "local_edits")
+# What a missing field means for the switches the panel's edit dialog always sends, as the
+# proxies module renders them; a missing text or list field counts as empty.
+_FIELD_DEFAULTS = {"udp": True, "tls": False, "skip_cert_verify": False, "fast_open": False}
+
+
+def _field_value(node: dict, key: str):
+    """The value of a node field for telling whether an edit changed it: a missing or empty one
+    is the field's default, so that a dialog that sends every field changes none of them."""
+    value = node.get(key)
+    if value is None or value == "" or value == []:
+        return _FIELD_DEFAULTS.get(key, "")
+    return value
+
+
+def _as_subscribed(node: dict) -> dict:
+    """The node as its subscription gave it: each locally edited field with the subscription's
+    value, and without the record of the edits."""
+    view = {k: v for k, v in node.items() if k != "local_edits"}
+    for key, value in (node.get("local_edits") or {}).items():
+        if value is None:
+            view.pop(key, None)
+        else:
+            view[key] = value
+    return view
+
+
+def _carry_edits(before: dict, refreshed: dict) -> None:
+    """Give `refreshed`, a node from a refresh that keeps the id of `before`, the local edits of
+    `before`: each edited field keeps the user's value, and its record takes the subscription's
+    value from `refreshed`."""
+    record = {}
+    for key in before.get("local_edits") or {}:
+        record[key] = refreshed.get(key)
+        if key in before:
+            refreshed[key] = before[key]
+        else:
+            refreshed.pop(key, None)
+    if record:
+        refreshed["local_edits"] = record
+
+
 # The format of state.json that this version writes. A state of an older format is upgraded by
 # MIGRATIONS when it is loaded or restored; one of a newer format is refused (NewerStateError).
 STATE_VERSION = 2
@@ -261,6 +319,17 @@ def migrate_state(data, repairs: list | None = None) -> dict:
             repairs.append(f"nodes: id {nid!r:.40} replaced by {n['id']}")
         seen_ids.add(n["id"])
     base["nodes"] = [parser.normalize_node(n) for n in base["nodes"]]
+    # The record of local edits is kept only on a node of a subscription, as a dict of fields.
+    for n in base["nodes"]:
+        if "local_edits" not in n:
+            continue
+        edits = n.pop("local_edits")
+        kept = ({k: v for k, v in edits.items() if isinstance(k, str) and k not in _NOT_EDITABLE}
+                if isinstance(edits, dict) and n.get("sub") else {})
+        if kept:
+            n["local_edits"] = kept
+        if not isinstance(edits, dict) or len(kept) != len(edits):
+            repairs.append(f"nodes: the record of local edits of {n['id']} not usable, dropped")
     # Subscriptions: missing fields are filled in (a hand-edited state without name, url, count
     # or updated makes `exitwarden sub list` raise KeyError), and a missing, invalid or
     # duplicate id is reissued so that get and delete match exactly one subscription.
@@ -279,6 +348,13 @@ def migrate_state(data, repairs: list | None = None) -> dict:
         except (TypeError, ValueError, OverflowError):
             repairs.append(f"subscriptions: count of {s['id']} not usable, replaced by 0")
             s["count"] = 0
+        if "usage" in s:
+            stored = s.pop("usage")
+            usage = _clean_usage(stored)
+            if usage:
+                s["usage"] = usage
+            if usage != stored:
+                repairs.append(f"subscriptions: traffic and expiry of {s['id']} not usable, dropped")
     base["rules"] = _clean_rules(base["rules"])
     try:
         hours = int(base["sub_interval_hours"])
@@ -314,7 +390,7 @@ def _new_state() -> dict:
         "version": STATE_VERSION,
         "nodes": [],          # each has a stable id; a subscription's nodes carry sub=<its id>
         "rules": copy.deepcopy(DEFAULT_RULES),
-        "subscriptions": [],  # [{id,name,url,updated,count,last_error}]
+        "subscriptions": [],  # [{id,name,url,updated,count,last_error}, with usage once known]
         "settings": settings,
         "active": "",         # id of the selected node (empty: none, the first node is used)
         "auto_select": False,  # True: the AUTO group (fastest node by periodic test) is the exit
@@ -332,6 +408,7 @@ def _new_state() -> dict:
 class Store:
     def __init__(self, path: str = STATE_FILE):
         self.path = path
+        self._disk = None              # the file's bytes as this store last read or wrote them
         self.data = self.load()
 
     # ---------------------------------------------------------------- load and save
@@ -343,6 +420,7 @@ class Store:
         a copy of the file as it was is kept next to it, and the repaired state is saved. Only a
         file that is not JSON, or whose top level is not an object, is set aside and replaced by a
         fresh state. A state of a newer format raises NewerStateError and is left as it is."""
+        self._disk = None
         if not os.path.exists(self.path):
             return _new_state()        # a fresh install: no file yet is normal, not corruption
         try:
@@ -358,6 +436,7 @@ class Store:
             # vanished can be traced.
             self._backup_corrupt(e)
             return _new_state()
+        self._disk = raw
         repairs: list = []
         state = migrate_state(data, repairs)
         if repairs:
@@ -425,14 +504,25 @@ class Store:
             except OSError:
                 pass
         tmp = self.path + ".tmp"
+        raw = json.dumps(self.data, ensure_ascii=False, indent=2).encode("utf-8")
         # Created with O_CREAT and mode 0600: the file is owner-only from the moment it exists,
         # with no window in which others can read it.
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
             f.flush()
             os.fsync(f.fileno())          # a power loss must not leave it half written
         os.replace(tmp, self.path)        # atomic: no reader sees a half-written file
+        self._disk = raw
+
+    def changed_on_disk(self) -> bool:
+        """Whether the state file holds a state other than the one this store last read or wrote:
+        another process or request has saved since. False when there is no file."""
+        try:
+            with open(self.path, "rb") as f:
+                return f.read() != self._disk
+        except OSError:
+            return False
 
     # ---------------------------------------------------------------- nodes
     def _next_id(self) -> str:
@@ -451,19 +541,51 @@ class Store:
         return [self.add_node(n) for n in nodes]
 
     def update_node(self, node_id: str, fields: dict) -> dict | None:
+        """Change fields of a node. On a node of a subscription, each field whose value changes is
+        recorded in its local_edits, with the subscription's value, so that the next refresh keeps
+        the change; a field edited back to the subscription's value is a local edit no more."""
         for n in self.data["nodes"]:
             if n["id"] == node_id:
+                before = dict(n)
                 # id and sub cannot be rewritten through an update: sub ties the node to its
                 # subscription, and a changed value would make the node vanish or linger at the
-                # next subscription refresh.
+                # next subscription refresh. local_edits is kept by this method alone.
                 for k, v in fields.items():
-                    if k not in ("id", "sub"):
+                    if k not in _NOT_EDITABLE:
                         n[k] = v
                 norm = parser.normalize_node(n)   # a malformed field would break render or export
                 n.clear()
                 n.update(norm)
+                if n.get("sub"):
+                    self._note_local_edits(n, before)
                 return n
         return None
+
+    @staticmethod
+    def _note_local_edits(node: dict, before: dict) -> None:
+        record = dict(before.get("local_edits") or {})
+        for key in (set(before) | set(node)) - set(_NOT_EDITABLE):
+            if _field_value(before, key) == _field_value(node, key):
+                continue
+            if key not in record:
+                record[key] = before.get(key)
+            elif _field_value({key: record[key]}, key) == _field_value(node, key):
+                del record[key]
+        if record:
+            node["local_edits"] = record
+        else:
+            node.pop("local_edits", None)
+
+    def drop_local_edits(self, node_id: str) -> dict | None:
+        """Give a node of a subscription the subscription's values back in every field the user
+        has edited. Returns the node, or None when there is no such node."""
+        node = self.get_node(node_id)
+        if node is None:
+            return None
+        view = parser.normalize_node(_as_subscribed(node))
+        node.clear()
+        node.update(view)
+        return node
 
     def delete_node(self, node_id: str) -> bool:
         before = len(self.data["nodes"])
@@ -507,11 +629,13 @@ class Store:
             for n in self.data["nodes"]:
                 if n.get("sub") == sid:
                     n.pop("sub", None)
+                    n.pop("local_edits", None)     # the node is the user's own as it is
         return True
 
-    def set_subscription_nodes(self, sid: str, nodes: list[dict]) -> int:
+    def set_subscription_nodes(self, sid: str, nodes: list[dict], usage: dict | None = None) -> int:
         """Replaces the subscription's nodes with the parsed ones, keeping the selected node where
-        possible."""
+        possible, and a node's local edits where it keeps its id. `usage`, when given, holds the
+        traffic and expiry figures that came with them ({} when none did)."""
         sub = self.get_subscription(sid)
         if not sub:
             return 0
@@ -520,21 +644,24 @@ class Store:
         active_node = self.active_node()
         active_key = None
         if active_node and active_node.get("sub") == sid:
-            active_key = (active_node.get("name"), active_node.get("server"), active_node.get("port"))
+            seen = _as_subscribed(active_node)
+            active_key = (seen.get("name"), seen.get("server"), seen.get("port"))
         # The subscription's nodes are replaced as a block, at the list position the block has.
         # A node that is still offered keeps its id, because chained exits, per-node rules and the
         # current-exit marker refer to nodes by id. Matching goes from exact to loose: same name,
         # server, port and type; then same server, port and type (the node was renamed); then same
         # name and type (it moved to another server). The loose passes match only when exactly one
-        # old and one new node share the key.
+        # old and one new node share the key. A node of the state is compared as the subscription
+        # gave it, without the user's edits, and a node that keeps its id keeps those edits.
         current = self.data["nodes"]
         first = next((i for i, n in enumerate(current) if n.get("sub") == sid), None)
-        free = [n for n in current if n.get("sub") == sid]
+        free = [(_as_subscribed(n), n) for n in current if n.get("sub") == sid]
         kept = [n for n in current if n.get("sub") != sid]
         added = []
         for nd in nodes:
             nd = parser.normalize_node(nd)
-            nd.pop("id", None)
+            for field in ("id", "local_edits"):
+                nd.pop(field, None)
             nd["sub"] = sid
             added.append(nd)
 
@@ -543,13 +670,14 @@ class Store:
                 if "id" in nd:
                     continue
                 k = key(nd)
-                old = [o for o in free if key(o) == k]
+                old = [pair for pair in free if key(pair[0]) == k]
                 if not old:
                     continue
                 if unique and (len(old) > 1 or sum(1 for x in added if "id" not in x and key(x) == k) > 1):
                     continue
-                nd["id"] = old[0]["id"]
-                free[:] = [o for o in free if o is not old[0]]
+                nd["id"] = old[0][1]["id"]
+                _carry_edits(old[0][1], nd)
+                free[:] = [pair for pair in free if pair is not old[0]]
 
         reuse_ids(lambda n: (n.get("name"), n.get("server"), n.get("port"), n.get("type")), False)
         reuse_ids(lambda n: (n.get("server"), n.get("port"), n.get("type")), True)
@@ -572,17 +700,32 @@ class Store:
         sub["updated"] = time.strftime("%Y-%m-%d %H:%M")
         sub["count"] = len(added)
         sub["last_error"] = ""            # success clears the recorded failure
+        if usage is not None:
+            self._set_usage(sub, usage, keep=False)
         return len(added)
 
-    def mark_subscription_error(self, sid: str, msg: str) -> bool:
+    @staticmethod
+    def _set_usage(sub: dict, usage: dict, keep: bool) -> None:
+        """Store the traffic and expiry figures of a fetch. With `keep`, a fetch that brought none
+        leaves the figures stored before."""
+        clean = _clean_usage(usage)
+        if clean:
+            sub["usage"] = clean
+        elif not keep:
+            sub.pop("usage", None)
+
+    def mark_subscription_error(self, sid: str, msg: str, usage: dict | None = None) -> bool:
         """Records why the subscription's most recent update failed (set_subscription_nodes clears
         it on success), so that the subscription card in the panel shows why nothing was updated
-        instead of the failure passing silently."""
+        instead of the failure passing silently. Traffic and expiry figures that came with the
+        failed update, such as those of an account that has run out, are stored as well."""
         sub = self.get_subscription(sid)
         if not sub:
             return False
         sub["last_error"] = (msg or "")[:200]
         sub["updated"] = time.strftime("%Y-%m-%d %H:%M")
+        if usage:
+            self._set_usage(sub, usage, keep=True)
         return True
 
     # ---------------------------------------------------------------- rules and settings

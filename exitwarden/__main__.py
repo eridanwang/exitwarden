@@ -1,8 +1,9 @@
 """The exitwarden command line: python3 -m exitwarden <command>
 
-  install / wizard   interactive deployment wizard
+  install / wizard   interactive deployment wizard (--from-backup FILE deploys a backup without
+                     questions)
   web                run the management panel (--port, --bind)
-  apply              generate the config again and apply it (check it, then restart mihomo)
+  apply              generate the config again and apply it (check it, then reload mihomo)
   status             service status and the selected exit (--ip also probes the exit IP)
   restart/start/stop control the mihomo service
   config             print the mihomo config that would be generated
@@ -13,12 +14,13 @@
                      --leak checks the ways traffic could leave outside the proxy)
   restore-defaults   restore the default settings (nodes, subscriptions, rules and the panel
                      password stay)
-  uninstall          uninstall (--purge also deletes the binary, the config and the state)
+  uninstall          uninstall (--purge also deletes the state, and the mihomo binary and config
+                     that exitwarden installed)
   version            print the version
   logs               show exitwarden's own log
   backup             print the whole state as JSON, for a backup
   restore            restore the state from a backup file (--apply applies it)
-  update             make sure a working mihomo binary is installed (--code also updates the code)
+  update             install the mihomo version exitwarden is tested with (--latest: the latest)
   import-pihy2       take over the state of a pi-hy2 installation (--apply applies it)
   guard              kill switch watchdog (run as a service; --once checks a single time)
   killswitch         pause the kill switch for some minutes, resume it, or show the gate's history
@@ -38,8 +40,11 @@ from .store import NewerStateError, Store, state_lock
 
 
 def cmd_install(args):
-    from .wizard import run_wizard
-    run_wizard()
+    from . import wizard
+    if args.from_backup:
+        wizard.install_from_backup(args.from_backup, yes=args.yes)
+    else:
+        wizard.run_wizard()
 
 
 def cmd_web(args):
@@ -48,9 +53,9 @@ def cmd_web(args):
 
 
 def cmd_apply(args):
-    with state_lock():                       # excludes panel and subscription-timer writes
-        store = Store()
-        ok, msg = apply.apply_config(store, restart=not args.no_restart)
+    # The state lock is not held: an apply only reads the state, and one apply runs at a time
+    # under the apply lock, which leaves the panel and the subscription timer free to save.
+    ok, msg = apply.apply_config(Store(), restart=not args.no_restart)
     print(msg)
     sys.exit(0 if ok else 1)
 
@@ -141,13 +146,13 @@ def cmd_add(args):
         store = Store()
         added = store.add_nodes(nodes)
         store.save()
-        for n in added:
-            print(f"Added node {n['name']} ({n['server']}:{n['port']})")
-        if args.apply:
-            ok, msg = apply.apply_config(store)
-            print(msg)
-            if not ok:                       # a failed apply shows in the exit code
-                sys.exit(1)
+    for n in added:
+        print(f"Added node {n['name']} ({n['server']}:{n['port']})")
+    if args.apply:
+        ok, msg = apply.apply_config(store)      # outside the state lock, like every apply
+        print(msg)
+        if not ok:                           # a failed apply shows in the exit code
+            sys.exit(1)
 
 
 def cmd_uninstall(args):
@@ -194,7 +199,11 @@ def cmd_sub(args):
             print("No subscriptions")
         for s in subs:
             print(f"  {s['id']}  {s['name']}  nodes: {s['count']}  "
-                  f"updated: {s['updated'] or 'never'}\n      {s['url']}")
+                  f"updated: {s['updated'] or 'never'}")
+            usage = subscription.usage_text(s.get("usage") or {})
+            if usage:
+                print(f"      {usage}")
+            print(f"      {s['url']}")
         return
     # As in the panel, slow I/O (fetching, applying) stays outside state_lock, which covers only
     # reading, changing and saving the state. The lock is shared between processes (fcntl), so a
@@ -210,15 +219,17 @@ def _apply_outside_lock() -> bool:
 
 def _cmd_sub_mutate(args, action):
     if action == "add":
-        nodes, errs = subscription.fetch_nodes(args.url) if args.url else (
+        usage = {}
+        nodes, errs = subscription.fetch_nodes(args.url, usage) if args.url else (
             [], ["No subscription URL was given"])
         with state_lock():
             store = Store()
             sub = store.add_subscription(args.name or "Subscription", args.url)
             if nodes:
-                cnt = store.set_subscription_nodes(sub["id"], nodes)
+                cnt = store.set_subscription_nodes(sub["id"], nodes, usage)
             else:                       # the reason is stored, for the panel to show
-                store.mark_subscription_error(sub["id"], "; ".join(errs[:2]) or "No nodes found")
+                store.mark_subscription_error(sub["id"], "; ".join(errs[:2]) or "No nodes found",
+                                              usage)
                 cnt = 0
             store.save()
         for e in errs[:3]:
@@ -237,25 +248,11 @@ def _cmd_sub_mutate(args, action):
         targets = subs if target == "all" else [s for s in subs if s["id"] == target]
         total = 0
         for s in targets:
-            nodes, errs = subscription.fetch_nodes(s["url"])  # fetched without the lock
-            if not nodes:
+            count, errs = subscription.update(s["id"])    # fetched without the lock
+            if not count:
                 for e in errs[:2]:
                     print("  " + e)
-                with state_lock():                        # a failure is stored with its reason
-                    store = Store()
-                    if store.get_subscription(s["id"]):
-                        store.mark_subscription_error(
-                            s["id"], "; ".join(errs[:2]) or "No nodes found")
-                        store.save()
-                notify.notify(Store().data["settings"], "Subscription update failed",
-                              f"{s['name']}: {'; '.join(errs[:2]) or 'No nodes found'}",
-                              event="subscription")
-                continue
-            with state_lock():                            # the lock covers the write-back only
-                store = Store()
-                if store.get_subscription(s["id"]):
-                    total += store.set_subscription_nodes(s["id"], nodes)
-                    store.save()
+            total += count
         if target == "all":
             print(f"Processed {len(targets)} subscription(s) and updated {total} node(s)")
         else:
@@ -364,8 +361,7 @@ def cmd_killswitch(args):
 
 
 def cmd_update(args):
-    code = args.code or args.code_only
-    ok, msg = deploy.update(mihomo=not args.code_only, code=code)
+    ok, msg = deploy.update(latest=args.latest)
     print(msg)
     if not ok:
         sys.exit(1)
@@ -376,8 +372,14 @@ def build_parser():
                                 description="Deploy and manage a mihomo transparent proxy gateway")
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("install", help="interactive deployment wizard").set_defaults(func=cmd_install)
-    sub.add_parser("wizard", help="same as install").set_defaults(func=cmd_install)
+    for name, text in (("install", "interactive deployment wizard"), ("wizard", "same as install")):
+        ins = sub.add_parser(name, help=text)
+        ins.add_argument("--from-backup", metavar="FILE",
+                         help="deploy the state of this backup file without the wizard's questions; "
+                              "the panel keeps the backup's password, or gets one that is printed")
+        ins.add_argument("--yes", action="store_true",
+                         help="with --from-backup: do not ask for a confirmation either")
+        ins.set_defaults(func=cmd_install)
 
     w = sub.add_parser("web", help="run the management panel")
     w.add_argument("--port", type=int, default=None)
@@ -386,7 +388,7 @@ def build_parser():
 
     a = sub.add_parser("apply", help="generate the config again and apply it")
     a.add_argument("--no-restart", action="store_true",
-                   help="write the config without restarting mihomo")
+                   help="write the config without loading it into mihomo (no reload or restart)")
     a.set_defaults(func=cmd_apply)
 
     s = sub.add_parser("status", help="show service status and the selected exit")
@@ -440,7 +442,8 @@ def build_parser():
 
     un = sub.add_parser("uninstall", help="uninstall")
     un.add_argument("--purge", action="store_true",
-                    help="also delete the binary, the config and the state")
+                    help="also delete the state, and the mihomo binary and config if exitwarden "
+                         "installed them (ones that were there before stay)")
     un.set_defaults(func=cmd_uninstall)
 
     sub.add_parser("version", help="print the version").set_defaults(func=cmd_version)
@@ -462,13 +465,13 @@ def build_parser():
     rs.add_argument("--apply", action="store_true", help="apply the config right after restoring")
     rs.set_defaults(func=cmd_restore)
 
-    up = sub.add_parser("update", help="make sure a working mihomo binary is installed "
-                                       "(--code also updates the code)")
-    up.add_argument("--code", action="store_true",
-                    help="also update the exitwarden code with git pull (only when /opt/exitwarden "
-                         "is a git checkout)")
-    up.add_argument("--code-only", action="store_true",
-                    help="update the code only, leave the mihomo binary alone")
+    update_text = ("install the mihomo version exitwarden is tested with, in place of a binary of "
+                   "another version; to update exitwarden itself, run the install.sh of the version "
+                   "to install")
+    up = sub.add_parser("update", help=update_text, description=update_text[0].upper() + update_text[1:])
+    up.add_argument("--latest", action="store_true",
+                    help="install the latest mihomo release instead, verified against the SHA-256 "
+                         "that GitHub reports for it")
     up.set_defaults(func=cmd_update)
 
     imp = sub.add_parser("import-pihy2", help="take over the state of a pi-hy2 installation")
