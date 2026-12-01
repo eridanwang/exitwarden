@@ -159,6 +159,14 @@ def _clean_webui(w: dict, repairs: list) -> dict:
             bind = "0.0.0.0"
     return {"port": port, "bind": bind, "password": _as_str(w.get("password"))}
 
+
+def _counter(value) -> int:
+    """An id counter of a loaded state: a whole number below 10**18, or 0. A larger one would issue
+    ids longer than _SAFE_ID_RE allows, which every later load would issue again."""
+    n = values.safe_int(value, 0)
+    return n if 0 <= n < 10 ** 18 else 0
+
+
 # The format of state.json that this version writes. A state of an older format is upgraded by
 # MIGRATIONS when it is loaded or restored; one of a newer format is refused (NewerStateError).
 STATE_VERSION = 2
@@ -240,9 +248,8 @@ def migrate_state(data, repairs: list | None = None) -> dict:
                                  repairs)
     # The counters are raised to the highest id in use, so that an id issued after a hand edit
     # or the import of a state without _seq cannot collide with an existing one.
-    base["_seq"] = max([values.safe_int(base["_seq"], 0)]
-                       + [_id_num(n.get("id")) for n in base["nodes"]])
-    base["_subseq"] = max([values.safe_int(base["_subseq"], 0)]
+    base["_seq"] = max([_counter(base["_seq"])] + [_id_num(n.get("id")) for n in base["nodes"]])
+    base["_subseq"] = max([_counter(base["_subseq"])]
                           + [_id_num(s.get("id")) for s in base["subscriptions"]])
     # A node whose id is missing, invalid or a duplicate is issued a stable id of its own: with
     # duplicates an update would hit the wrong node and a delete would remove several.

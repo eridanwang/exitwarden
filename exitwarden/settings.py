@@ -54,9 +54,9 @@ class Kind:
 
 
 class Bool(Kind):
-    """True or false. In a string, true, 1, yes and on are true, and false, 0, no, off and the
-    empty string are false: in Python any other non-empty string is true, and "false" would switch
-    a setting on."""
+    """True or false. A string is read by its word: true, 1, yes and on are true, false, 0, no, off
+    and the empty string are false, and any other string is refused. bool() would take every
+    non-empty string for true, "false" included, and switch the setting on."""
 
     text = "true or false"
     _WORDS = {"true": True, "1": True, "yes": True, "on": True,

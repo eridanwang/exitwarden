@@ -9,7 +9,7 @@ from unittest import mock
 from tests import support
 from tests.test_webui import PanelTest, request
 from exitwarden import __main__ as cli
-from exitwarden import backup, net, settings, store
+from exitwarden import backup, net, settings
 from exitwarden.store import Store
 
 

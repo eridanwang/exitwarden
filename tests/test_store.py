@@ -270,6 +270,16 @@ class RepairTest(support.TestCase):
                    and loaded["settings"]["mixed_port"] == 7890 and loaded["_seq"] == 1 and loaded["_subseq"] == 1
                    and isinstance(loaded["settings"]["secret"], str) and loaded["settings"]["secret"], str(loaded))
 
+    def test_id_counters_that_cannot_be_used(self):
+        path = written({"nodes": [{"type": "ss", "name": "a", "server": "a.example.com", "port": 8388,
+                                   "cipher": "aes-256-gcm", "password": "p"}],
+                        "settings": {"secret": "s"}, "_seq": 1e300, "_subseq": -4})
+        data = store.Store(path).data
+        self.check("a counter too large for an id is not used, and the node gets a usable id",
+                   data["_seq"] == 1 and data["_subseq"] == 0 and data["nodes"][0]["id"] == "n1", str(data))
+        store.Store(path)
+        self.check("the state that was saved loads without a further repair", kept_beside(path) == [".before-repair"])
+
     def test_repeated_repairs_keep_every_copy(self):
         path = written({"nodes": "first", "settings": {"secret": "s"}})
         first = read(path)
