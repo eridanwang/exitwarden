@@ -23,14 +23,21 @@ Modules:
                   uninstalling, updating
     health        what can be observed about a deployment: conflicts, exit IP, self-test
     apply         rendering, checking and applying a config, one apply at a time
+    configdiff    the difference between the config on disk and the one applying would write
+    ruletest      which rule of the rendered config a connection matches, as mihomo decides it
+    panelcert     the panel's self-signed certificate for HTTPS and its fingerprint
+    nodecheck     checks of a node the panel adds or edits, per protocol
     wizard        interactive command-line wizard for the first deployment, and deploying
                   from a backup
-    webui         management panel: HTTP server, login, guard, static files, routing table
-    api_state     panel API: state, status, config preview, export, backup, restore
+    webui         management panel: HTTP(S) server, login and sessions, guard, static files,
+                  routing table
+    api_input     panel API: the request body and its fields, refused with the reason when malformed
+    api_state     panel API: state, status, config preview and diff, rule tester, export, backup,
+                  restore
     api_nodes     panel API: nodes, the selected exit, latency, subscriptions
-    api_settings  panel API: routing rules, settings, panel access
-    api_ops       panel API: apply, service, connections, traffic, logs, self-test,
-                  restore defaults, uninstall
+    api_settings  panel API: routing rules, settings, panel access, webhook test
+    api_ops       panel API: apply, controller secret, service, connections, traffic, logs,
+                  self-test, restore defaults, uninstall
     guard         kill switch watchdog (checks the exit node, opens and closes the gate)
     log           logging shared by the command line, the panel and the services
     yaml_lite     reader for the YAML that Clash subscriptions are written in

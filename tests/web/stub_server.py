@@ -10,10 +10,11 @@ It serves web/ with the security headers of the real panel, its Content Security
 included, and answers every request the panel makes from a state in memory: nodes of every
 protocol, two subscriptions with their traffic and expiry and a node of one edited by the user,
 rules and presets, settings with the kill switch on; a status with two host warnings; traffic,
-logs, a self-test and a leak self-test result, the kill switch's history and pause, and a config
-preview. Writes change that state, so the page shows what it saved, and every API request is
-recorded with its body. Like the real panel it wants a token for the API and the X-Requested-With
-header on each request. Nothing here runs a command or reads a file outside web/.
+logs, a self-test and a leak self-test result, the kill switch's history and pause, a config
+preview and its diff, and an answer of the rule tester. Writes change that state, so the page
+shows what it saved, and every API request is recorded with its body. Like the real panel it
+wants a token for the API and the X-Requested-With header on each request. Nothing here runs a
+command or reads a file outside web/.
 """
 
 from __future__ import annotations
@@ -53,7 +54,20 @@ DEFAULT_SETTINGS = {
     "kill_switch_probe_urls": ["http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204"],
     "kill_switch_failover": False, "exit_ip_check_minutes": 10, "exit_ip_url": "https://api.ipify.org",
     "expected_exit": [], "stun_server": "stun.l.google.com:19302",
+    "webhook_format": "json", "webhook_events": ["subscription", "kill_switch", "exit_ip", "apply"],
+    "webhook_chat_id": "",
 }
+
+# The fingerprint of the certificate the panel would show once HTTPS is on.
+FINGERPRINT = ("29:1C:F1:97:96:25:D3:6F:AA:8A:A9:46:88:9F:63:20:"
+               "E0:E8:9F:7C:C1:B6:6D:7B:E7:20:13:AC:52:FA:8A:67")
+
+DIFF = ("--- config.yaml on disk\n+++ config.yaml after applying\n@@ -1,4 +1,4 @@\n mixed-port: 7890\n"
+        "-secret: \"******\"\n+secret: \"******\"\n rules:\n+  - \"DOMAIN-SUFFIX,example.org,DIRECT\"\n")
+
+RULE_STEPS = [{"line": "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "result": "no match", "note": ""},
+              {"line": "GEOIP,CN,DIRECT", "result": "not evaluated", "note": "needs geodata, not evaluated"},
+              {"line": "DOMAIN-SUFFIX,cn,DIRECT", "result": "match", "note": ""}]
 
 PRESET_CATALOG = [
     {"key": "ads", "name": "Ad blocking", "desc": "Reject advertising and tracking domains"},
@@ -197,7 +211,7 @@ def initial_state() -> dict:
         ],
         "settings": settings,
         "sub_interval_hours": 12,
-        "webui": {"port": 8088, "bind": "0.0.0.0"},
+        "webui": {"port": 8088, "bind": "0.0.0.0", "https": False},
         "active": "n1",
         "auto_select": False,
     }
@@ -249,7 +263,8 @@ class Backend:
         return {"ok": True, "need_auth": bool(self.password), "nodes": d["nodes"], "rules": d["rules"],
                 "subscriptions": d["subscriptions"], "sub_interval_hours": d["sub_interval_hours"],
                 "preset_catalog": PRESET_CATALOG, "settings": d["settings"],
-                "webui": dict(d["webui"], has_password=bool(self.password)),
+                "webui": dict(d["webui"], has_password=bool(self.password),
+                              fingerprint=FINGERPRINT if d["webui"]["https"] else ""),
                 "active": d["active"], "auto_select": d["auto_select"]}
 
     def status_answer(self) -> dict:
@@ -310,6 +325,9 @@ class Backend:
         if path == "/api/killswitch/history":
             return 200, {"ok": True, "history": list(reversed(self.history)), "paused_until": self.paused_until,
                          "exit_ip": {"ip": "203.0.113.45", "checked": 1796000100, "since": 1796000000}}
+        if path == "/api/config/diff":
+            return 200, {"ok": True, "changed": True, "diff": DIFF,
+                         "notes": ["mihomo is not installed, so the config is not checked"]}
         return None
 
     def post(self, path: str, body: dict):
@@ -404,6 +422,24 @@ class Backend:
             if not isinstance(state, dict) or not isinstance(state.get("nodes"), list):
                 return 400, {"ok": False, "error": "This file is not an exitwarden backup"}
             return 200, {"ok": True, "message": "State restored"}
+        if path == "/api/sessions/end":
+            self.tokens.clear()
+            return 200, {"ok": True, "message": "Every session has ended; log in again"}
+        if path == "/api/rule-test":
+            value = body.get("value")
+            if not isinstance(value, str) or not value.strip():
+                return 400, {"ok": False, "error": "value is missing"}
+            port = body.get("port", 443)
+            return 200, {"ok": True, "value": value.strip().lower(), "kind": "domain", "port": port,
+                         "network": "udp" if body.get("udp") else "tcp", "steps": RULE_STEPS,
+                         "match": {"line": "DOMAIN-SUFFIX,cn,DIRECT", "policy": "DIRECT", "exit": ""},
+                         "summary": "DOMAIN-SUFFIX,cn,DIRECT matches first: the policy is DIRECT"}
+        if path == "/api/notify/test":
+            if not str((body.get("settings") or {}).get("webhook_url") or d["settings"]["webhook_url"]):
+                return 400, {"ok": False, "error": "No webhook URL is set"}
+            return 200, {"ok": True, "message": "The test message was sent (HTTP 200)"}
+        if path == "/api/rotate-secret":
+            return 200, {"ok": True, "message": "A new controller secret is stored. Config applied (mihomo restarted)"}
         if path == "/api/uninstall":
             if not body.get("confirm"):
                 return 400, {"ok": False, "error": "Uninstalling needs an explicit confirmation (confirm=true)"}
@@ -433,12 +469,17 @@ class Backend:
         if path == "/api/webui":
             bind = str(body.get("bind", d["webui"]["bind"])).strip()
             password = body.get("password", self.password)
+            if password and len(password) < 10:
+                return 400, {"ok": False, "error": "The panel password must have at least 10 characters"}
             if not password and bind not in ("127.0.0.1", "::1", "localhost"):
                 return 400, {"ok": False, "error": "Without a panel password the panel can listen on loopback "
                                                    "(127.0.0.1) only"}
-            d["webui"].update(port=int(body.get("port", d["webui"]["port"])), bind=bind)
+            https = bool(body.get("https", d["webui"]["https"]))
+            switched = https != d["webui"]["https"]
+            d["webui"].update(port=int(body.get("port", d["webui"]["port"])), bind=bind, https=https)
             self.password = password
-            return 200, {"ok": True}
+            return 200, {"ok": True, "https": https, "fingerprint": FINGERPRINT if https else "",
+                         "restart": switched}
         return None
 
     def delete(self, path: str):

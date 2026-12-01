@@ -259,9 +259,34 @@
           <label>GitHub 下载镜像前缀（可空）
             <input id="set-mirror" type="text" placeholder="如 https://ghproxy.com/"></label>
           <label>clash 外部控制器 <input id="set-ctrl" type="text"></label>
-          <label>告警 Webhook（可空，公网 http(s)）<input id="set-webhook" type="text" placeholder="https://example.com/hook"></label>
           <label class="row"><input id="set-cloudflared" type="checkbox"> Cloudflare Tunnel 共存（让本机的 cloudflared 与 TUN 并存、保持连接；其边缘地址直连）</label>
-          <p class="muted small">镜像用于 mihomo 二进制下载加速；外部控制器供面板做免重启切换与测速；Webhook 在订阅更新失败等事件触发（POST JSON）。</p>
+          <p class="muted small">镜像用于 mihomo 二进制下载加速；外部控制器供面板做免重启切换与测速。</p>
+        </fieldset>
+        <fieldset>
+          <legend>通知</legend>
+          <label>告警 Webhook（可空，公网 http(s)）<input id="set-webhook" type="text" placeholder="https://example.com/hook"></label>
+          <label>格式
+            <select id="set-webhook-format">
+              <option value="json">JSON（通用）</option>
+              <option value="slack">Slack</option>
+              <option value="discord">Discord</option>
+              <option value="telegram">Telegram</option>
+              <option value="ntfy">ntfy</option>
+              <option value="feishu">飞书</option>
+              <option value="dingtalk">钉钉</option>
+              <option value="bark">Bark</option>
+            </select>
+          </label>
+          <label id="webhook-chat-row">Telegram 会话 ID（如 -1001234567890 或 @频道名）<input id="set-webhook-chat" type="text"></label>
+          <div id="set-webhook-events">
+            <span class="muted small">发送这些事件：</span>
+            <label class="row"><input type="checkbox" value="subscription"> 订阅更新失败</label>
+            <label class="row"><input type="checkbox" value="kill_switch"> 断网保护</label>
+            <label class="row"><input type="checkbox" value="exit_ip"> 出口 IP 变化</label>
+            <label class="row"><input type="checkbox" value="apply"> 应用配置</label>
+          </div>
+          <div class="bar"><button class="btn small" data-action="notify-test">发送测试消息</button></div>
+          <p class="muted small">按所选服务的接口发送。Telegram 填 <code>https://api.telegram.org/bot&lt;token&gt;/sendMessage</code>；Bark 填 App 中显示的设备地址；飞书、钉钉机器人请在安全设置里用自定义关键词 <code>exitwarden</code>。测试消息用表单当前的值发送，不会保存。</p>
         </fieldset>
       </div>
       <div class="bar"><button class="btn primary" data-action="settings-save">保存设置</button></div>
@@ -271,12 +296,16 @@
         <div class="grid">
           <label>监听端口 <input id="web-port" type="number"></label>
           <label>监听地址 <input id="web-bind" type="text"></label>
-          <label>修改密码（留空=保持不变） <input id="web-pw" type="password" placeholder="输入新密码以修改">
+          <label>修改密码（留空=保持不变，至少 10 个字符） <input id="web-pw" type="password" placeholder="输入新密码以修改">
             <span id="web-pw-hint" class="muted small"></span></label>
           <label class="row"><input id="web-pw-clear" type="checkbox"> 取消密码保护（清空，仅本机可访问）</label>
+          <label class="row"><input id="web-https" type="checkbox"> 使用 HTTPS（自签名证书，浏览器会提示证书不受信任）</label>
         </div>
+        <p id="web-cert" class="muted small hidden">证书 SHA-256 指纹：<code id="web-fingerprint"></code>。浏览器提示证书不受信任时，请先核对它显示的指纹与此一致。</p>
+        <p id="web-moved" class="moved hidden"><span id="web-moved-text"></span> <a id="web-moved-link" href="/"></a></p>
         <div class="bar"><button class="btn" data-action="access-save">保存面板设置</button>
-          <span class="muted small">改端口/地址后需重启面板服务生效：<code>systemctl restart exitwarden-web</code></span></div>
+          <button class="btn warn" data-action="sessions-end">结束所有会话</button>
+          <span class="muted small">改端口/地址后需重启面板服务生效：<code>systemctl restart exitwarden-web</code>；切换 HTTPS 时面板会自行重启监听。修改密码会结束所有会话。</span></div>
       </fieldset>
     </section>
 
@@ -289,8 +318,31 @@
         <button class="btn" data-action="log-show">系统日志</button>
         <button class="btn warn" data-action="service" data-op="restart">重启 mihomo</button>
         <button class="btn warn" data-action="service" data-op="stop">停止 mihomo</button>
+        <button class="btn warn" data-action="secret-rotate">更换控制器密钥</button>
       </div>
       <pre id="tools-out" class="codebox hidden"></pre>
+
+      <!-- Config diff -->
+      <fieldset class="mt-18">
+        <legend>配置差异</legend>
+        <div class="bar"><button class="btn" data-action="config-diff">对比磁盘上的配置与应用后的配置</button></div>
+        <div id="diff-notes" class="muted small"></div>
+        <pre id="diff-out" class="codebox hidden"></pre>
+        <p class="muted small">以统一差异格式显示“应用配置”将写入的配置与当前磁盘上配置的不同之处；密码、UUID 与控制器密钥在两边都已隐去。</p>
+      </fieldset>
+
+      <!-- Rule tester -->
+      <fieldset class="mt-18">
+        <legend>规则测试</legend>
+        <div class="bar">
+          <input id="rt-value" type="text" placeholder="域名或 IP，如 github.com、1.2.3.4">
+          <label class="row rt-option">端口 <input id="rt-port" type="number" min="1" max="65535" value="443"></label>
+          <label class="row rt-option"><input id="rt-udp" type="checkbox"> UDP</label>
+          <button class="btn" data-action="rule-test">测试</button>
+        </div>
+        <div id="rt-out" class="selftest hidden"></div>
+        <p class="muted small">按 mihomo 的匹配方式自上而下检查生成的规则，给出最先命中的规则与策略。GEOIP、GEOSITE 需要地理数据，这里不评估，会继续检查后面的规则。</p>
+      </fieldset>
 
       <!-- Maintenance and self-test -->
       <fieldset class="mt-18">

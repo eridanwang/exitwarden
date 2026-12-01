@@ -77,12 +77,14 @@ class ShareLinkTest(support.TestCase):
                    parser.parse_link("hysteria2://p@example.com:8443/#s")["port"] == 8443)
 
     def test_vless_link_over_plain_tcp(self):
-        """A VLESS link without `type` is plain TCP; one with an HTTP header on TCP is refused."""
+        """A VLESS link without `type` is plain TCP; TCP with a header other than http is refused."""
         v = parser.parse_link("vless://11111111-2222-3333-4444-555555555555@v.example.com:443"
                               "?security=reality&pbk=PB&sid=ab&headerType=none#v")
         self.check("vless without type is tcp", v.get("network") is None and v["reality_pbk"] == "PB", str(v))
-        self.check("vless tcp with an http header refused",
-                   refused("vless://u@v.example.com:443?type=tcp&headerType=http#h"))
+        self.check("vless tcp with an http header is mihomo's http",
+                   parser.parse_link("vless://u@v.example.com:443?type=tcp&headerType=http#h").get("network") == "http")
+        self.check("vless tcp with another header refused",
+                   refused("vless://u@v.example.com:443?type=tcp&headerType=utp#h"))
 
     def test_name_with_a_lone_surrogate(self):
         """Half of a surrogate pair in a name cannot be written as UTF-8 and is replaced."""
@@ -90,6 +92,55 @@ class ShareLinkTest(support.TestCase):
             b'{"v":"2","ps":"bad\\ud83d","add":"v.example.com","port":"443","id":"u","net":"tcp"}').decode()))
         self.check("lone surrogate in a name becomes encodable",
                    "\ud83d" not in node["name"] and bool(node["name"].encode("utf-8")), repr(node["name"]))
+
+    def test_shadowsocks_links_of_sip002(self):
+        """The examples of SIP002 read as the nodes they describe, and are written back the way the
+        spec shows them: base64url without padding for the stream and AEAD ciphers, a percent-encoded
+        method:password for the 2022 ciphers, the plugin parameter percent-encoded after a '/'."""
+        key = "YctPZ6U7xPPcU+gp3u+0tx/tRizJN9K8y+uKlW2qjlI="
+        quoted_key = "YctPZ6U7xPPcU%2Bgp3u%2B0tx%2FtRizJN9K8y%2BuKlW2qjlI%3D"
+        examples = [
+            ("ss://YWVzLTEyOC1nY206dGVzdA@192.168.100.1:8888#Example1",
+             {"cipher": "aes-128-gcm", "password": "test", "name": "Example1"}),
+            ("ss://cmM0LW1kNTpwYXNzd2Q@192.168.100.1:8888/?plugin=obfs-local%3Bobfs%3Dhttp#Example2",
+             {"cipher": "rc4-md5", "password": "passwd", "name": "Example2", "plugin": "obfs",
+              "plugin_opts": {"mode": "http", "host": ""}}),
+            (f"ss://2022-blake3-aes-256-gcm:{quoted_key}@192.168.100.1:8888#Example3",
+             {"cipher": "2022-blake3-aes-256-gcm", "password": key, "name": "Example3"}),
+        ]
+        for link, fields in examples:
+            node = parser.parse_link(link)
+            got = {k: node.get(k) for k in fields}
+            self.check(f"{fields['name']} reads as its node",
+                       got == fields and (node["server"], node["port"]) == ("192.168.100.1", 8888), node)
+            self.check(f"{fields['name']} is written back as in SIP002", parser.node_to_link(node) == link,
+                       parser.node_to_link(node))
+        server_side = parser.parse_link(f"ss://2022-blake3-aes-256-gcm:{quoted_key}@192.168.100.1:8888"
+                                        "/?plugin=v2ray-plugin%3Bserver#Example3")
+        self.check("the fourth example reads as a v2ray-plugin node",
+                   server_side["password"] == key and server_side.get("plugin") == "v2ray-plugin", server_side)
+        link = parser.node_to_link(server_side)
+        self.check("its option `server`, which only a server uses, is not written; the rest reads back the same",
+                   link.startswith(f"ss://2022-blake3-aes-256-gcm:{quoted_key}@192.168.100.1:8888/?plugin=v2ray-plugin%3B")
+                   and "server" not in link and parser.parse_link(link) == server_side, link)
+
+    def test_shadowsocks_link_encoding(self):
+        """The base64url alphabet, plugin options with characters SIP003 escapes, and a '+' in a value."""
+        node = {"type": "ss", "name": "s", "server": "s.example.com", "port": 8388, "cipher": "aes-256-gcm",
+                "password": "~~~???>>>"}
+        link = parser.node_to_link(node)
+        userinfo = link[len("ss://"):].split("@", 1)[0]
+        self.check("base64url without padding", "+" not in userinfo and "/" not in userinfo and "=" not in userinfo
+                   and ("-" in userinfo or "_" in userinfo), link)
+        self.check("which reads back", parser.parse_link(link)["password"] == "~~~???>>>")
+        tricky = dict(node, plugin="v2ray-plugin", plugin_opts={"mode": "websocket", "host": "h.example.com",
+                                                               "path": "/a;b=c\\d+e", "tls": True})
+        back = parser.parse_link(parser.node_to_link(tricky))
+        self.check("';', '=', '\\' and '+' in a plugin option survive the link",
+                   back["plugin_opts"] == tricky["plugin_opts"], back.get("plugin_opts"))
+        self.check("an escaped ';' in a link's option is part of the value",
+                   parser.parse_link("ss://YWVzLTEyOC1nY206dGVzdA@h.example.com:1/?plugin=obfs-local%3Bobfs%3Dhttp"
+                                     "%3Bobfs-host%3Da%5C%3Bb#x")["plugin_opts"]["host"] == "a;b")
 
     def test_udp_switch_given_as_text(self):
         """A form or a JSON document may deliver the UDP switch as text; it becomes a boolean."""

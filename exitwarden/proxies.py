@@ -8,6 +8,17 @@ import re
 
 from . import values
 
+# The transports that carry each protocol in mihomo, by mihomo's network names: h2 is HTTP/2, http
+# is TCP with an HTTP header, and httpupgrade is rendered as a mode of ws. mihomo takes a network
+# it does not have for the protocol for plain TCP, so the parser and the panel accept these only.
+TRANSPORTS = {
+    "vless": ("tcp", "ws", "httpupgrade", "grpc", "h2", "http", "xhttp"),
+    "vmess": ("tcp", "ws", "httpupgrade", "grpc", "h2", "http"),
+    "trojan": ("tcp", "ws", "httpupgrade", "grpc"),
+}
+# The modes of xhttp; with auto, mihomo chooses one by whether REALITY is used.
+XHTTP_MODES = ("auto", "packet-up", "stream-up", "stream-one")
+
 
 def _port(node: dict) -> int:
     """The node's port as an int in 1..65535. A missing or invalid port becomes 443, so that a bad
@@ -25,15 +36,24 @@ def _udp(node: dict, settings: dict) -> bool:
     return bool(node.get("udp", True))
 
 
+def _hosts(node: dict) -> list:
+    """The hosts in a node's ws_host, which h2 and the HTTP header of http take as a list."""
+    return [h.strip() for h in str(node.get("ws_host") or "").split(",") if h.strip()]
+
+
 def _apply_transport(p: dict, node: dict):
-    """Writes the transport fields (ws, grpc, httpupgrade) into the mihomo proxy.
-    mihomo has no network called httpupgrade: HTTPUpgrade is its WebSocket transport with
-    `v2ray-http-upgrade` set in ws-opts, and a network name it does not know is taken for plain
-    TCP."""
+    """Writes the transport of the node into the mihomo proxy, when it is one the protocol has in
+    mihomo (TRANSPORTS); ws_path and ws_host are the path and host of every transport that has
+    them. mihomo has no network called httpupgrade: HTTPUpgrade is its WebSocket transport with
+    `v2ray-http-upgrade` set in ws-opts. Any other network is not written: mihomo would take it
+    for plain TCP anyway."""
     net = node.get("network")
+    if net not in TRANSPORTS.get(p["type"], ()):
+        return
+    path = node.get("ws_path") or "/"
     if net in ("ws", "httpupgrade"):
         p["network"] = "ws"
-        ws = {"path": node.get("ws_path") or "/"}
+        ws = {"path": path}
         if node.get("ws_host"):
             ws["headers"] = {"Host": node["ws_host"]}
         if net == "httpupgrade":
@@ -43,6 +63,24 @@ def _apply_transport(p: dict, node: dict):
         p["network"] = net
         if node.get("grpc_service_name"):
             p["grpc-opts"] = {"grpc-service-name": node["grpc_service_name"]}
+    elif net == "h2":
+        p["network"] = net
+        p["h2-opts"] = {"path": path}
+        if _hosts(node):
+            p["h2-opts"]["host"] = _hosts(node)
+    elif net == "http":
+        p["network"] = net
+        p["http-opts"] = {"method": "GET", "path": [path]}
+        if _hosts(node):
+            p["http-opts"]["headers"] = {"Host": _hosts(node)}
+    elif net == "xhttp":
+        p["network"] = net
+        xhttp = {"path": path}
+        if node.get("ws_host"):
+            xhttp["host"] = node["ws_host"]
+        if node.get("xhttp_mode"):
+            xhttp["mode"] = node["xhttp_mode"]
+        p["xhttp-opts"] = xhttp
 
 
 def _proxy_hysteria2(node: dict, settings: dict) -> dict:

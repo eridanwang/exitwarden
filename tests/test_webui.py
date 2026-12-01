@@ -112,10 +112,14 @@ class LoginTest(PanelTest):
 
     def test_password_set_in_the_panel(self):
         port, path, status, auth = self.serve_two_nodes()
-        status, body = request(port, "PUT", "/api/webui", auth, body={"password": "new-pass", "bind": "0.0.0.0"})
+        status, body = request(port, "PUT", "/api/webui", auth, body={"password": "short-pw9", "bind": "0.0.0.0"})
+        self.check("a password shorter than 10 characters is refused",
+                   status == 400 and "at least 10 characters" in body
+                   and store.verify_password(Store(path).data["webui"]["password"], "plain-pass"), body)
+        status, body = request(port, "PUT", "/api/webui", auth, body={"password": "new-password", "bind": "0.0.0.0"})
         self.check("a password set in the panel is stored hashed",
-                   status == 200 and store.verify_password(Store(path).data["webui"]["password"], "new-pass")
-                   and "new-pass" not in Store(path).data["webui"]["password"], body)
+                   status == 200 and store.verify_password(Store(path).data["webui"]["password"], "new-password")
+                   and "new-password" not in Store(path).data["webui"]["password"], body)
 
 
 class CrossSiteGuardTest(PanelTest):

@@ -21,8 +21,8 @@ import sys
 import time
 import urllib.parse
 
-from . import (__version__, apply, backup, deploy, health, host, installed, mihomo, net, parser,
-               paths, subscription)
+from . import (__version__, apply, backup, deploy, health, host, installed, mihomo, net, panelcert,
+               parser, paths, subscription)
 from .log import setup_logging
 from .store import Store, hash_password, state_lock
 
@@ -249,7 +249,10 @@ def _print_status(store):
     _p(f"  nodes         : {len(store.data['nodes'])}  selected exit: {current}")
     w = store.data["webui"]
     tail = "(password set)" if w.get("password") else "(no password: reachable from this host only)"
-    _p(f"  panel         : http://<address of this host>:{w['port']}  {tail}")
+    address, fingerprint = panelcert.panel_address(w)
+    _p(f"  panel         : {address}  {tail}")
+    if fingerprint:
+        _p(f"  certificate   : SHA-256 {fingerprint}")
     if st["active"] == "active":
         _p(f"  {C_DIM}Probing the exit IP{C_END}")
         _p(f"  exit IP       : {_exit_ip(timeout=5, retries=2)[0]}")
@@ -318,6 +321,47 @@ def _manage_existing(store) -> bool:
         elif choice == 5:
             if _do_uninstall():
                 return False          # uninstalled: end; cancelled: back to the menu
+
+
+def _ask_panel_password(store) -> str:
+    """Ask for the panel's access password and store its hash in `store`. A typed password must
+    have at least PASSWORD_MIN_LENGTH characters, or it is asked for again; Enter keeps the
+    current one, or generates one when there is none. Returns the generated password, which the
+    summary shows once more, or "" (a password the user typed is not shown)."""
+    import getpass
+    from .api_settings import PASSWORD_MIN_LENGTH
+    existing_pw = store.data["webui"].get("password", "")
+    if existing_pw:        # deploying again: Enter keeps the password, never changed unasked
+        _p(f"{C_DIM}An access password is already set. Enter keeps it; typing another one "
+           f"replaces it.{C_END}")
+    prompt = ("Access password (Enter keeps the current one): " if existing_pw
+              else "Set an access password (Enter generates one): ")
+    pw = ""
+    while True:
+        try:
+            pw = getpass.getpass(prompt).strip()
+        except Exception:
+            # getpass failed (some pipes, no tty): input() is not used instead, because it would
+            # show the password while it is typed.
+            _p(f"{C_WARN}  The input cannot be hidden here, so "
+               f"{'the current password is kept' if existing_pw else 'a random password is generated'} "
+               f"instead of showing a password on the screen{C_END}")
+            pw = ""
+        if not pw or len(pw) >= PASSWORD_MIN_LENGTH:
+            break
+        _p(f"{C_WARN}  The password must have at least {PASSWORD_MIN_LENGTH} characters. Type a longer "
+           f"one, or press Enter to {'keep the current one' if existing_pw else 'have one generated'}{C_END}")
+    generated_pw = ""
+    if pw:
+        store.data["webui"]["password"] = hash_password(pw)
+    elif existing_pw:
+        store.data["webui"]["password"] = existing_pw         # stays as it is
+        _p(f"  {C_DIM}The access password stays as it is{C_END}")
+    else:
+        generated_pw = secrets.token_urlsafe(12)              # 16 characters
+        store.data["webui"]["password"] = hash_password(generated_pw)
+        _p(f"  Generated a random password: {C_OK}{generated_pw}{C_END}")
+    return generated_pw
 
 
 def run_wizard():
@@ -552,33 +596,8 @@ def _step_panel(answers) -> str:
     # listens on loopback only and cannot be reached from the local network.
     _p(f"{C_WARN}The panel runs as root and can change the proxy of this host, so it is opened to "
        f"the local network only when an access password is set{C_END}")
-    import getpass
     existing_pw = store.data["webui"].get("password", "")
-    if existing_pw:        # deploying again: Enter keeps the password, never changed unasked
-        _p(f"{C_DIM}An access password is already set. Enter keeps it; typing another one "
-           f"replaces it.{C_END}")
-    prompt = ("Access password (Enter keeps the current one): " if existing_pw
-              else "Set an access password (Enter generates one): ")
-    pw = ""
-    try:
-        pw = getpass.getpass(prompt).strip()
-    except Exception:
-        # getpass failed (some pipes, no tty): input() is not used instead, because it would show
-        # the password while it is typed.
-        _p(f"{C_WARN}  The input cannot be hidden here, so "
-           f"{'the current password is kept' if existing_pw else 'a random password is generated'} "
-           f"instead of showing a password on the screen{C_END}")
-        pw = ""
-    generated_pw = ""          # shown once more in the summary; a password the user typed is not
-    if pw:
-        store.data["webui"]["password"] = hash_password(pw)
-    elif existing_pw:
-        store.data["webui"]["password"] = existing_pw         # stays as it is
-        _p(f"  {C_DIM}The access password stays as it is{C_END}")
-    else:
-        generated_pw = secrets.token_urlsafe(9)
-        store.data["webui"]["password"] = hash_password(generated_pw)
-        _p(f"  Generated a random password: {C_OK}{generated_pw}{C_END}")
+    generated_pw = _ask_panel_password(store)      # shown once more in the summary
     password = store.data["webui"]["password"]
     if password != existing_pw:
         answers.record(lambda st: st.data["webui"].__setitem__("password", password))
@@ -717,8 +736,10 @@ def _verify(store) -> None:
 
 def _done(store, generated_pw: str) -> None:
     title("Done")
-    webui = store.data["webui"]
-    _p(f"Management panel: {C_OK}http://<address of this host>:{webui['port']}{C_END}")
+    address, fingerprint = panelcert.panel_address(store.data["webui"])
+    _p(f"Management panel: {C_OK}{address}{C_END}")
+    if fingerprint:
+        _p(f"Its certificate's SHA-256 fingerprint, to compare with the browser's: {fingerprint}")
     if generated_pw:
         _p(f"Access password: {C_OK}{generated_pw}{C_END}")
     _p(f"{C_DIM}Common commands: exitwarden status | apply | restart | update | uninstall{C_END}")

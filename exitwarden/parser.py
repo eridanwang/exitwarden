@@ -2,9 +2,10 @@
 
 Supported schemes:
   * hysteria2:// , hy2://     Hysteria 2
-  * vless://                  VLESS (TLS, REALITY, ws, grpc)
-  * vmess://                  VMess (base64 of a JSON object)
-  * trojan://                 Trojan
+  * vless://                  VLESS (TLS, REALITY; tcp, ws, httpupgrade, grpc, h2, xhttp, and tcp
+                              with an HTTP header)
+  * vmess://                  VMess (base64 of a JSON object; the transports of VLESS but xhttp)
+  * trojan://                 Trojan (tcp, ws, httpupgrade, grpc)
   * ss://                     Shadowsocks (SIP002, and the form that is base64 as a whole)
   * tuic://                   TUIC v5
 
@@ -12,6 +13,11 @@ Percent-encoding is decoded, several links can be given at once (one per line), 
 subscription that is base64 as a whole is detected and decoded. A Clash YAML subscription is
 read with yaml_lite. The result is a node dictionary, which the proxies module maps to an entry
 of mihomo's `proxies` list.
+
+A node names its transport in `network` by mihomo's name for it: h2 is HTTP/2, which share links
+call `http`, and http is TCP with an HTTP header, which share links write as tcp with the header
+type http. `ws_path` and `ws_host` hold the path and the host (a comma-separated list where
+several are allowed) of every transport that has them: ws, httpupgrade, h2, http and xhttp.
 """
 
 from __future__ import annotations
@@ -21,7 +27,9 @@ import binascii
 import json
 import math
 import re
-from urllib.parse import urlsplit, unquote, parse_qs
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+
+from .proxies import TRANSPORTS
 
 
 # Raised for a link, proxy entry or node that cannot be converted; the message is for the user.
@@ -155,33 +163,41 @@ def _base_node(name: str, typ: str, host: str, port: int) -> dict:
     return {"name": name.strip() or host, "type": typ, "server": host, "port": port}
 
 
-def _net_fields(node: dict, network: str, *,
-                ws_path="", ws_host="", grpc_sn=""):
-    """Fill in the transport fields of a node. ws, httpupgrade and grpc are the transports whose
-    options the proxies module emits; tcp sets nothing, and any other transport is refused, so
-    that no node carries a network without its options."""
-    network = (network or "tcp").lower()
-    if network in ("ws", "httpupgrade"):
-        node["network"] = network
-        node["ws_path"] = ws_path or "/"
-        node["ws_host"] = ws_host
-    elif network == "grpc":
-        node["network"] = "grpc"
-        node["grpc_service_name"] = grpc_sn
-    elif network not in ("", "tcp"):
-        # h2, http, quic, xhttp, kcp, mkcp and the like need *-opts of their own, which this
-        # project does not emit, and connecting as plain TCP instead is certain to fail. The link
-        # is refused so that the user learns of it; in a subscription only this entry is skipped.
-        raise ParseError(f"The {network} transport is not supported, "
-                         "only tcp/ws/grpc/httpupgrade are")
-
-
-def _reject_tcp_header(network: str, header) -> None:
-    """A TCP transport with an HTTP header disguise needs options this project does not emit;
-    connecting as plain TCP would fail, so such a link is refused."""
+def _network(kind, header="") -> str:
+    """mihomo's name for the transport that a share link gives as `kind` (the type of VLESS and
+    Trojan links, the net of VMess links) with the header type `header`. HTTP/2 is `http` or `h2`
+    in a link and h2 in mihomo; TCP with an HTTP header is mihomo's http. Any other header on TCP
+    is refused: it would need options that are not rendered."""
+    kind = str(kind or "").strip().lower() or "tcp"
+    if kind != "tcp":
+        return "h2" if kind == "http" else kind
     header = str(header or "").strip().lower()
-    if (network or "tcp").lower() == "tcp" and header not in ("", "none"):
+    if header == "http":
+        return "http"
+    if header not in ("", "none"):
         raise ParseError(f"TCP with a '{header}' header disguise is not supported")
+    return "tcp"
+
+
+def _net_fields(node: dict, network: str, *, path="", host="", service_name="", mode=""):
+    """Fill in the transport fields of a node whose protocol is carried by a transport (vless,
+    vmess, trojan). A transport the protocol does not have in mihomo is refused: mihomo would take
+    it for plain TCP, which is certain to fail, so the user learns of it here; in a subscription
+    only this entry is skipped."""
+    allowed = TRANSPORTS[node["type"]]
+    if network not in allowed:
+        raise ParseError(f"The {network} transport is not supported for {node['type']}, "
+                         f"only {'/'.join(allowed)} are")
+    if network == "tcp":
+        return
+    node["network"] = network
+    if network == "grpc":
+        node["grpc_service_name"] = str(service_name or "")
+        return
+    node["ws_path"] = str(path or "") or "/"
+    node["ws_host"] = str(host or "")
+    if network == "xhttp" and mode:
+        node["xhttp_mode"] = str(mode)
 
 
 # ---------------------------------------------------------------- hysteria2
@@ -230,8 +246,7 @@ def _parse_vless(link: str) -> dict:
     qs = parse_qs(sr.query, keep_blank_values=True)
 
     security = _first(qs, "security").lower()
-    network = _first(qs, "type", default="tcp").lower() or "tcp"
-    _reject_tcp_header(network, _first(qs, "headerType"))
+    network = _network(_first(qs, "type"), _first(qs, "headerType"))
     pbk = _first(qs, "pbk")
     is_reality = security == "reality" or bool(pbk)   # a public key alone means REALITY
 
@@ -248,8 +263,10 @@ def _parse_vless(link: str) -> dict:
     if is_reality:
         node["reality_pbk"] = pbk
         node["reality_sid"] = _first(qs, "sid")
-    _net_fields(node, network, ws_path=_first(qs, "path"),
-                ws_host=_first(qs, "host"), grpc_sn=_first(qs, "serviceName"))
+    # `mode` is the xhttp mode only with xhttp; gRPC links use the same name for something else.
+    _net_fields(node, network, path=_first(qs, "path"), host=_first(qs, "host"),
+                service_name=_first(qs, "serviceName"),
+                mode=_first(qs, "mode") if network == "xhttp" else "")
     return node
 
 
@@ -266,8 +283,8 @@ def _parse_vmess(link: str) -> dict:
     port = _int(j.get("port"), 443)
     if not host:
         raise ParseError("The VMess link has no server address")
-    network = str(j.get("net", "tcp")).lower()
-    _reject_tcp_header(network, j.get("type"))
+    # `type` is the header type, which counts on TCP only.
+    network = _network(j.get("net"), j.get("type"))
     alpn_raw = j.get("alpn")
     alpn_str = alpn_raw if isinstance(alpn_raw, str) else (
         ",".join(str(x) for x in alpn_raw) if isinstance(alpn_raw, (list, tuple)) else "")
@@ -284,8 +301,9 @@ def _parse_vmess(link: str) -> dict:
     })
     if not node["uuid"]:
         raise ParseError("The VMess link has no UUID")
-    _net_fields(node, network, ws_path=j.get("path", ""),
-                ws_host=j.get("host", ""), grpc_sn=j.get("path", ""))
+    # A VMess link carries the gRPC service name in `path`.
+    _net_fields(node, network, path=j.get("path", ""), host=j.get("host", ""),
+                service_name=j.get("path", ""))
     return node
 
 
@@ -298,7 +316,7 @@ def _parse_trojan(link: str) -> dict:
         raise ParseError("The Trojan link has no password")
     host, port = _split_hostport(hostport)
     qs = parse_qs(sr.query, keep_blank_values=True)
-    network = _first(qs, "type", default="tcp").lower()
+    network = _network(_first(qs, "type"), _first(qs, "headerType"))
 
     node = _base_node(unquote(sr.fragment), "trojan", host, port)
     node.update({
@@ -308,8 +326,8 @@ def _parse_trojan(link: str) -> dict:
         "alpn": _alpn(_first(qs, "alpn")),
         "client_fingerprint": _first(qs, "fp"),
     })
-    _net_fields(node, network, ws_path=_first(qs, "path"),
-                ws_host=_first(qs, "host"), grpc_sn=_first(qs, "serviceName"))
+    _net_fields(node, network, path=_first(qs, "path"), host=_first(qs, "host"),
+                service_name=_first(qs, "serviceName"))
     return node
 
 
@@ -362,33 +380,56 @@ def _parse_ss(link: str) -> dict:
     node = _base_node(name, "ss", host, port)
     node.update({"cipher": method, "password": password})
 
-    if query:
-        qs = parse_qs(query, keep_blank_values=True)
-        plugin_raw = _first(qs, "plugin")
-        if plugin_raw:
-            parts = plugin_raw.split(";")
-            pname = parts[0]
-            opts = {}
-            for kv in parts[1:]:
-                if "=" in kv:
-                    k, v = kv.split("=", 1)
-                    opts[k] = v
-                elif kv:
-                    opts[kv] = True
-            if pname in ("obfs-local", "simple-obfs"):
-                node["plugin"] = "obfs"
-                node["plugin_opts"] = {"mode": opts.get("obfs", "http"),
-                                       "host": opts.get("obfs-host", "")}
-            elif pname == "v2ray-plugin":
-                node["plugin"] = "v2ray-plugin"
-                node["plugin_opts"] = {"mode": opts.get("mode", "websocket"),
-                                       "host": opts.get("host", ""),
-                                       "path": opts.get("path", "/")}
-                if opts.get("tls"):
-                    node["plugin_opts"]["tls"] = True
-            else:
-                node["plugin"] = pname
+    # The plugin parameter is percent-encoded (SIP002); _raw_query keeps a '+' in it as it is.
+    plugin_raw = _raw_query(query, "plugin") if query else ""
+    if not plugin_raw:
+        return node
+    fields = _plugin_fields(plugin_raw)
+    pname = fields[0][0]
+    opts = {key: True if value is None else value for key, value in fields[1:] if key}
+    if pname in ("obfs-local", "simple-obfs"):
+        node["plugin"] = "obfs"
+        node["plugin_opts"] = {"mode": opts.get("obfs", "http"), "host": opts.get("obfs-host", "")}
+    elif pname == "v2ray-plugin":
+        node["plugin"] = "v2ray-plugin"
+        node["plugin_opts"] = {"mode": opts.get("mode", "websocket"), "host": opts.get("host", ""),
+                               "path": opts.get("path", "/")}
+        if opts.get("tls"):
+            node["plugin_opts"]["tls"] = True
+    else:
+        node["plugin"] = pname
     return node
+
+
+def _plugin_fields(text: str) -> list:
+    """The fields of a SIP003 plugin string such as "obfs-local;obfs=http;obfs-host=a.example", as
+    (key, value) pairs: the first is (plugin name, None), and a flag without '=' has the value
+    None. A backslash escapes the character after it, so that ';', '=' and '\\' can be part of a
+    key or a value."""
+    fields, field, escaped = [], [], False
+    for ch in text:
+        if escaped:
+            field.append((ch, True))
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ";":
+            fields.append(field)
+            field = []
+        else:
+            field.append((ch, False))
+    fields.append(field)
+    pairs = []
+    for field in fields:
+        cut = next((i for i, (ch, quoted) in enumerate(field) if ch == "=" and not quoted), None)
+        key = "".join(ch for ch, _ in field[:cut])
+        pairs.append((key, None if cut is None else "".join(ch for ch, _ in field[cut + 1:])))
+    return pairs
+
+
+def _plugin_escape(value) -> str:
+    """A key or value for a SIP003 plugin string, with ';', '=' and '\\' escaped."""
+    return re.sub(r"([\\;=])", r"\\\1", str(value))
 
 
 # ---------------------------------------------------------------- tuic
@@ -550,26 +591,8 @@ def proxy_to_node(p: dict) -> dict:
         node["reality_pbk"] = ro.get("public-key", "")
         node["reality_sid"] = ro.get("short-id", "")
         node["tls"] = True
-    net = str(p.get("network", "")).lower()
-    # As for share links (_net_fields): a transport other than ws, grpc and httpupgrade needs
-    # opts that this project does not emit, and connecting as plain TCP is certain to fail. Such
-    # a proxy (h2, http, quic, xhttp, kcp, mkcp, ...) is refused and the import skips it.
-    if net not in ("", "tcp", "ws", "grpc", "httpupgrade"):
-        raise ParseError(f"The {net} transport is not supported, "
-                         "only tcp/ws/grpc/httpupgrade are")
-    if net in ("ws", "grpc", "httpupgrade"):
-        node["network"] = net
-        ws = p.get("ws-opts")
-        if isinstance(ws, dict):
-            if net == "ws" and ws.get("v2ray-http-upgrade"):
-                node["network"] = "httpupgrade"     # mihomo writes HTTPUpgrade as a mode of ws
-            node["ws_path"] = ws.get("path", "/")
-            h = ws.get("headers")
-            if isinstance(h, dict):
-                node["ws_host"] = h.get("Host") or h.get("host") or ""
-        g = p.get("grpc-opts")
-        if isinstance(g, dict):
-            node["grpc_service_name"] = g.get("grpc-service-name", "")
+    if t in TRANSPORTS:
+        _clash_transport(node, p)
     po = p.get("plugin-opts")
     if isinstance(po, dict):
         node["plugin_opts"] = dict(po)
@@ -592,6 +615,51 @@ def proxy_to_node(p: dict) -> dict:
     return node
 
 
+def _options(p: dict, key: str) -> dict:
+    value = p.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _joined(value) -> str:
+    """A host or a list of hosts from Clash YAML as one comma-separated string."""
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(v) for v in value if str(v).strip())
+    return "" if value is None else str(value)
+
+
+def _clash_transport(node: dict, p: dict) -> None:
+    """The transport of a Clash proxy, from its `network` and the options of that network. As for
+    share links (_net_fields), a transport the protocol does not have is refused, and the import
+    skips the proxy."""
+    net = str(p.get("network") or "").strip().lower() or "tcp"
+    path = host = service = mode = ""
+    if net in ("ws", "httpupgrade"):
+        ws = _options(p, "ws-opts")
+        if net == "ws" and ws.get("v2ray-http-upgrade"):
+            net = "httpupgrade"                    # mihomo writes HTTPUpgrade as a mode of ws
+        path = ws.get("path", "/")
+        headers = ws.get("headers")
+        if isinstance(headers, dict):
+            host = headers.get("Host") or headers.get("host") or ""
+    elif net == "grpc":
+        service = _options(p, "grpc-opts").get("grpc-service-name", "")
+    elif net == "h2":
+        h2 = _options(p, "h2-opts")
+        path, host = h2.get("path", "/"), _joined(h2.get("host"))
+    elif net == "http":
+        http = _options(p, "http-opts")
+        # mihomo picks one of several paths for each connection; the node keeps the first.
+        paths = http.get("path") or "/"
+        path = paths[0] if isinstance(paths, list) else paths
+        headers = http.get("headers")
+        if isinstance(headers, dict):
+            host = _joined(headers.get("Host") or headers.get("host"))
+    elif net == "xhttp":
+        xhttp = _options(p, "xhttp-opts")
+        path, host, mode = xhttp.get("path", "/"), xhttp.get("host", ""), xhttp.get("mode", "")
+    _net_fields(node, net, path=path, host=host, service_name=service, mode=mode)
+
+
 # Type normalisation for node dictionaries, which the store applies to every node it takes in or
 # loads. Nodes come from share links, Clash YAML, the panel's form and edits; one type per field
 # prevents a TypeError in .strip(), quote(), concatenation or serialisation further on (a form
@@ -600,7 +668,7 @@ _STR_FIELDS = ("name", "server", "password", "uuid", "obfs_password", "reality_s
                "reality_pbk", "sni", "cipher", "flow", "client_fingerprint", "obfs",
                "ws_path", "ws_host", "grpc_service_name", "fingerprint", "pin_sha256",
                "up", "down", "ports", "type", "congestion", "udp_relay_mode", "plugin",
-               "username", "dialer_proxy")
+               "username", "dialer_proxy", "xhttp_mode")
 
 
 def normalize_node(node: dict) -> dict:
@@ -655,10 +723,12 @@ def parse_clash_yaml(text: str) -> tuple[list[dict], list[str]]:
 
 
 # ---------------------------------------------------------------- export
+# The transports whose path and host a node keeps in ws_path and ws_host.
+_PATH_TRANSPORTS = ("ws", "httpupgrade", "h2", "http", "xhttp")
+
+
 def node_to_link(node: dict) -> str:
     """Build the share link of a node dictionary (for export and copying)."""
-    from urllib.parse import quote, urlencode
-
     t = node.get("type", "hysteria2")
     # http and socks5 nodes are chained exits and have no standard share link format. Raising
     # leaves them out of an export (/api/export skips a node whose link cannot be built) instead
@@ -674,17 +744,19 @@ def node_to_link(node: dict) -> str:
     name = node.get("name", "")
     frag = ("#" + quote(str(name), safe="")) if name else ""
 
+    net = node.get("network") or "tcp"
     if t == "vmess":
-        net = node.get("network", "tcp")
-        # Only the fields of the node's transport are written, so ws and grpc values do not mix.
-        ws_host = node.get("ws_host", "") if net in ("ws", "httpupgrade") else ""
-        path = (node.get("ws_path", "") if net in ("ws", "httpupgrade")
+        # Only the fields of the node's transport are written, so the values of transports do not
+        # mix. HTTP/2 is net h2, and TCP with an HTTP header is net tcp with the header type http.
+        link_net, header = {"h2": ("h2", "none"), "http": ("tcp", "http")}.get(net, (net, "none"))
+        transport_host = node.get("ws_host", "") if net in _PATH_TRANSPORTS else ""
+        path = (node.get("ws_path", "") if net in _PATH_TRANSPORTS
                 else node.get("grpc_service_name", "") if net == "grpc" else "")
         j = {
             "v": "2", "ps": name, "add": host, "port": str(port),
             "id": str(node.get("uuid", "")), "aid": str(node.get("alter_id", 0)),
-            "scy": node.get("cipher", "auto"), "net": net,
-            "type": "none", "host": ws_host, "path": path,
+            "scy": node.get("cipher", "auto"), "net": link_net,
+            "type": header, "host": transport_host, "path": path,
             "tls": "tls" if node.get("tls") else "", "sni": node.get("sni", ""),
         }
         if node.get("alpn"):                       # alpn survives an export and re-import
@@ -696,12 +768,15 @@ def node_to_link(node: dict) -> str:
 
     if t in ("vless", "trojan", "tuic"):
         params: dict[str, str] = {}
-        net = node.get("network", "tcp")
         if t == "vless":
             cred = quote(str(node.get("uuid", "")), safe="")
             params["encryption"] = "none"
             params["security"] = "reality" if node.get("reality_pbk") else ("tls" if node.get("tls") else "none")
-            params["type"] = net
+            # The share link standard calls HTTP/2 `http`, and writes TCP with an HTTP header as
+            # type tcp with headerType http.
+            params["type"] = {"h2": "http", "http": "tcp"}.get(net, net)
+            if net == "http":
+                params["headerType"] = "http"
             # flow is valid over plain TCP only (REALITY included), so ws and grpc links omit it.
             if node.get("flow") and net in ("tcp", ""):
                 params["flow"] = node["flow"]
@@ -728,38 +803,20 @@ def node_to_link(node: dict) -> str:
             params["fp"] = node["client_fingerprint"]
         if node.get("skip_cert_verify"):
             params["allowInsecure"] = "1"
-        if net in ("ws", "httpupgrade"):       # httpupgrade uses the path and host of ws
+        if net in _PATH_TRANSPORTS:
             if node.get("ws_path"):
                 params["path"] = node["ws_path"]
             if node.get("ws_host"):
                 params["host"] = node["ws_host"]
+        if net == "xhttp" and node.get("xhttp_mode"):
+            params["mode"] = node["xhttp_mode"]
         if net == "grpc" and node.get("grpc_service_name"):
             params["serviceName"] = node["grpc_service_name"]
         q = ("?" + urlencode(params)) if params else ""
         return f"{t}://{cred}@{hostb}:{port}{q}{frag}"
 
     if t == "ss":
-        userinfo = base64.b64encode(
-            f"{node.get('cipher','')}:{node.get('password','')}".encode()).decode().rstrip("=")
-        q = ""
-        if node.get("plugin"):                       # written back as the SIP002 plugin parameter
-            opts = node.get("plugin_opts") or {}
-            if node["plugin"] == "obfs":
-                ps = f"obfs-local;obfs={opts.get('mode', 'http')}"
-                if opts.get("host"):
-                    ps += f";obfs-host={opts['host']}"
-            elif node["plugin"] == "v2ray-plugin":
-                ps = f"v2ray-plugin;mode={opts.get('mode', 'websocket')}"
-                if opts.get("tls"):
-                    ps += ";tls"
-                if opts.get("host"):
-                    ps += f";host={opts['host']}"
-                if opts.get("path"):
-                    ps += f";path={opts['path']}"
-            else:
-                ps = node["plugin"]
-            q = "?" + urlencode({"plugin": ps})
-        return f"ss://{userinfo}@{hostb}:{port}{q}{frag}"
+        return _ss_link(node, hostb, port, frag)
 
     # hysteria2
     params = {}
@@ -788,3 +845,37 @@ def node_to_link(node: dict) -> str:
     auth = quote(str(node.get("password", "")), safe="")
     q = ("?" + urlencode(params)) if params else ""
     return f"hysteria2://{auth}@{hostb}:{port}/{q}{frag}"
+
+
+def _ss_link(node: dict, hostb: str, port, frag: str) -> str:
+    """A Shadowsocks node as a SIP002 link. The user info is base64url without padding for the
+    stream and AEAD ciphers; for the 2022 ciphers (SIP022) it is `method:password` with both
+    percent-encoded, which SIP002 requires for them. A plugin goes into the plugin parameter,
+    percent-encoded, after the '/' that SIP002 puts behind the port."""
+    method, password = str(node.get("cipher") or ""), str(node.get("password") or "")
+    if method.lower().startswith("2022-"):
+        userinfo = quote(method, safe="") + ":" + quote(password, safe="")
+    else:
+        userinfo = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
+    plugin = _plugin_string(node)
+    query = "/?plugin=" + quote(plugin, safe="") if plugin else ""
+    return f"ss://{userinfo}@{hostb}:{port}{query}{frag}"
+
+
+def _plugin_string(node: dict) -> str:
+    """The SIP003 plugin string of a Shadowsocks node, such as "obfs-local;obfs=http", or "" when
+    it has no plugin."""
+    name = str(node.get("plugin") or "")
+    opts = node.get("plugin_opts") if isinstance(node.get("plugin_opts"), dict) else {}
+    if name == "obfs":
+        fields = ["obfs-local", "obfs=" + _plugin_escape(opts.get("mode", "http"))]
+        if opts.get("host"):
+            fields.append("obfs-host=" + _plugin_escape(opts["host"]))
+    elif name == "v2ray-plugin":
+        fields = ["v2ray-plugin", "mode=" + _plugin_escape(opts.get("mode", "websocket"))]
+        if opts.get("tls"):
+            fields.append("tls")
+        fields += [f"{key}=" + _plugin_escape(opts[key]) for key in ("host", "path") if opts.get(key)]
+    else:
+        fields = [_plugin_escape(name)] if name else []
+    return ";".join(fields)

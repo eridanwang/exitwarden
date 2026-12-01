@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Drive a headless Chromium through a list of steps on one page and report what happened.
 
-    browser.py URL STEPS.json
+    browser.py URL STEPS.json [--ignore-certificate-errors]
 
-Run inside a lab machine; prints one JSON object. STEPS.json holds a list of steps, carried out in
+Run inside a lab machine; prints one JSON object. With --ignore-certificate-errors the browser
+takes the panel's self-signed certificate, as a user does who has compared its fingerprint. STEPS.json holds a list of steps, carried out in
 order on the page at URL:
 
     {"name": "...", "do": "<JavaScript expression>"}      evaluated once; a promise is awaited
@@ -148,7 +149,7 @@ class Page:
         return result.get("result", {}).get("value")
 
 
-def run(url: str, steps: list) -> dict:
+def run(url: str, steps: list, options=()) -> dict:
     binary = next((b for b in BINARIES if shutil.which(b)), None)
     if binary is None:
         return {"ok": False, "error": "no browser"}
@@ -156,7 +157,7 @@ def run(url: str, steps: list) -> dict:
     process = subprocess.Popen(
         [binary, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
          "--no-default-browser-check", "--remote-debugging-port=0", "--remote-allow-origins=*",
-         "--user-data-dir=" + profile, "about:blank"],
+         "--user-data-dir=" + profile, *options, "about:blank"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         port_file, deadline = os.path.join(profile, "DevToolsActivePort"), time.time() + 60
@@ -204,5 +205,6 @@ def run(url: str, steps: list) -> dict:
 
 if __name__ == "__main__":
     with open(sys.argv[2], encoding="utf-8") as f:
-        json.dump(run(sys.argv[1], json.load(f)), sys.stdout)
+        json.dump(run(sys.argv[1], json.load(f), [a for a in sys.argv[3:] if a == "--ignore-certificate-errors"]),
+                  sys.stdout)
     sys.stdout.write("\n")
