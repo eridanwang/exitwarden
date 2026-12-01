@@ -616,6 +616,11 @@ def _install_binary(answers, ask_questions: bool) -> None:
     settings = answers.store.data["settings"]
     stored = settings.get("github_mirror", "")
     mirror = stored
+    # No proxy runs yet, so the download leaves with this host's own address; a binary placed
+    # beforehand avoids that, and the message says so.
+    _p(f"{C_WARN}  mihomo is downloaded now, before any proxy runs, so GitHub (or the mirror) sees "
+       f"this host's own address. To avoid that, stop here, put the binary at {paths.MIHOMO_BIN} "
+       f"and run the wizard again.{C_END}")
     if ask_questions:
         _p(f"{C_DIM}  If GitHub is slow or blocked, a download mirror can be given (a public "
            f"https prefix such as https://ghproxy.com/).{C_END}")

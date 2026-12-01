@@ -128,7 +128,12 @@ change; read "Before you update" first.
   tab: a pause opens the gate and the firewall's kill switch part until it ends, and the
   firewall ends it on time by itself.
 - **Exit identity.** The watchdog looks the exit IP up every `exit_ip_check_minutes` through the
-  proxy, records it, and reports a change; outside `expected_exit` it closes the gate.
+  proxy, and at its next check after the selected exit or `expected_exit` changes; it records the
+  IP and reports a change, and outside `expected_exit` it closes the gate.
+- **The wizard says that the first mihomo download leaves with the host's own address**, since no
+  proxy runs yet, and how to avoid it.
+- **The panel's status** looks the exit IP up at most once a minute (and again after an exit is
+  selected or the config applied), so it stays quick while the exit does not answer.
 - **The leak self-test**: `exitwarden selftest --leak`, or (运行泄漏自检) on the Tools tab.
 - **`exitwarden settings`** lists every setting with its value and description, shows one with
   the values it takes and its default, and changes one.

@@ -125,9 +125,11 @@ state of a backup without the wizard's questions, after one confirmation that `-
 panel keeps the backup's password, or this host's, and otherwise gets a generated one that is
 printed.
 
-> The first run downloads mihomo straight from GitHub, which can be slow. A download mirror can be
-> given to the wizard, and later in the settings; what it delivers is checked against the built-in
-> SHA-256 all the same.
+> The first run downloads the pinned mihomo release straight from GitHub and checks it against the
+> built-in SHA-256. No proxy runs yet at that point, so GitHub sees this host's own address; the
+> wizard says so, and a binary placed at `/usr/local/bin/mihomo` beforehand is used instead. A
+> download mirror can be given to the wizard, and later in the settings; what it delivers is
+> checked against the same SHA-256.
 
 ---
 
@@ -1056,14 +1058,20 @@ for working on the panel (the password is `stub-password`).
 
 **The network lab.** `tests/netlab/run.py` runs exitwarden against the pinned mihomo release
 inside user and network namespaces. The lab is a home network with the machine under test, a
-second device and a router, and an internet with sites, resolvers, an NTP address, a STUN server,
-an office network, the Cloudflare Tunnel edge and proxy nodes, which writes down where every
-request came from. exitwarden is installed there with `install.sh` and the wizard; the scenarios
-then check routing, a node of every protocol and transport, the kill switch (a node that stops
-answering; mihomo stopped, restarting, crashed; boot), gateway mode, IPv6, Cloudflare Tunnel
-coexistence, chained exits, subscriptions, each part of leak protection, reloads and rollbacks,
-HTTPS and sessions, the panel's tools and the panel in a headless Chromium, uninstalling, the
-deployment from a backup and the takeover from pi-hy2.
+second device and a router, and an internet with sites, resolvers, proxy nodes, a remote machine,
+an NTP address, a STUN server, an office network and the Cloudflare Tunnel edge, which writes down
+where every request came from. It answers what exitwarden's defaults name, under their real names
+and over HTTPS with a certificate authority of the lab's own that the machine under test trusts:
+DNS over HTTPS at 1.1.1.1 and 8.8.8.8, the kill switch's test URLs, the exit IP service, and
+GitHub's releases API and downloads (from the lab's copy of the pinned release), with a download
+mirror. The home router forwards a port to the machine under test. exitwarden is installed there
+with `install.sh` and the wizard; the scenarios then check routing, a node of every protocol and
+transport, the kill switch (a node that stops answering; mihomo stopped, restarting, crashed;
+boot), gateway mode, IPv6, Cloudflare Tunnel coexistence, chained exits, subscriptions, each part
+of leak protection, reloads and rollbacks, HTTPS and sessions, the panel's tools and the panel in a
+headless Chromium, inbound connections, backup and restore, mihomo's download, verification and
+update, uninstalling, the deployment from a backup and the takeover from pi-hy2. A full run takes
+about nine minutes on a Raspberry Pi 5.
 
 ```bash
 python3 tests/netlab/run.py            # every scenario

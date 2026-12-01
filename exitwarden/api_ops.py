@@ -11,13 +11,14 @@ from __future__ import annotations
 import secrets
 import urllib.parse
 
-from . import api_input, apply, controller, deploy, health, host, log
+from . import api_input, api_state, apply, controller, deploy, health, host, log
 
 _LEVELS = ("", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
 def post_apply(req):
-    """POST /api/apply: render, check and apply the config, restarting mihomo."""
+    """POST /api/apply: render, check and apply the config, reloading or restarting mihomo."""
+    api_state.forget_exit_ip()
     ok, msg = apply.apply_config(req.store(), restart=True)  # subprocess I/O, unlocked
     return req.json({"ok": ok, "message": msg})
 
@@ -35,6 +36,7 @@ def post_rotate_secret(req):
 
 def post_service(req):
     """POST /api/service: restart, stop or start mihomo."""
+    api_state.forget_exit_ip()
     action = api_input.choice(req.body(), "action", ("restart", "stop", "start"), "restart")
     done = host.service_action("mihomo", action)
     if action != "stop" and done.returncode == 0:

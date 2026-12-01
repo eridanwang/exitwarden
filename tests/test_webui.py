@@ -7,7 +7,7 @@ import os
 import socket
 
 from tests import support
-from exitwarden import store, webui
+from exitwarden import api_state, paths, store, webui
 from exitwarden.store import Store
 
 
@@ -192,6 +192,25 @@ class ApiTest(PanelTest):
         status, body = request(port, "GET", "/api/status", auth)
         self.check("status reports the kill switch",
                    status == 200 and json.loads(body).get("kill_switch") == {"enabled": False}, body)
+
+    def test_status_looks_the_exit_ip_up_at_most_once_a_minute(self):
+        """The exit IP lookup goes through the node and is slow while the exit does not answer, so
+        the status shows a result up to a minute old; selecting an exit forgets it."""
+        port, path, status, auth = self.serve_two_nodes()
+        lookups = []
+        self.patch(api_state.health, "current_ip",
+                   lambda timeout=8, retries=3, settings=None: lookups.append(1) or f"203.0.113.{len(lookups)}")
+        self.patch(api_state.host, "service_status", lambda name: {"active": "active", "enabled": "enabled"})
+        self.patch(api_state.os.path, "exists", lambda p, real=os.path.exists: p == paths.MIHOMO_BIN or real(p))
+        self.patch_dict(api_state._exit_ip)
+        api_state.forget_exit_ip()
+        ips = [json.loads(request(port, "GET", "/api/status", auth)[1]).get("ip") for _ in range(3)]
+        self.check("three status requests in a row look the exit IP up once",
+                   ips == ["203.0.113.1"] * 3 and len(lookups) == 1, f"{ips} {lookups}")
+        request(port, "POST", "/api/active", auth, body={"id": Store(path).data["nodes"][1]["id"]})
+        ip = json.loads(request(port, "GET", "/api/status", auth)[1]).get("ip")
+        self.check("after another exit is selected the status looks it up again",
+                   ip == "203.0.113.2" and len(lookups) == 2, f"{ip} {lookups}")
 
 
 class StaticFileTest(PanelTest):

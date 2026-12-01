@@ -9,6 +9,8 @@ through its helpers (json, error, body, store, locked), and reads its input thro
 from __future__ import annotations
 
 import os
+import threading
+import time
 
 from . import (api_input, backup, config_gen, configdiff, health, host, killswitch, panelcert, parser, paths,
                rules, ruletest)
@@ -39,15 +41,38 @@ def get_state(req):
     })
 
 
+# The exit IP the status shows, looked up at most once a minute: each lookup is a request to the
+# exit IP service through the node, and while the exit does not answer it takes seconds, which
+# would make the status, and the panel with it, slow exactly during an outage. A change of the
+# selected exit, an apply and a service action forget it.
+EXIT_IP_MAX_AGE = 60
+_exit_ip = {"at": 0.0, "ip": ""}
+_exit_ip_lock = threading.Lock()
+
+
+def forget_exit_ip() -> None:
+    with _exit_ip_lock:
+        _exit_ip.update(at=0.0, ip="")
+
+
+def _cached_exit_ip(settings: dict) -> str:
+    with _exit_ip_lock:
+        if time.monotonic() - _exit_ip["at"] < EXIT_IP_MAX_AGE and _exit_ip["at"]:
+            return _exit_ip["ip"]
+    ip = health.current_ip(timeout=4, retries=1, settings=settings)
+    with _exit_ip_lock:
+        _exit_ip.update(at=time.monotonic(), ip=ip)
+    return ip
+
+
 def get_status(req):
     """GET /api/status: the services, the exit IP, warnings about the host and the kill switch."""
     store = req.store()
     mihomo_st = host.service_status("mihomo")
     installed = os.path.exists(paths.MIHOMO_BIN)
-    # The exit IP is probed only while mihomo runs: otherwise the request would block until
+    # The exit IP is looked up only while mihomo runs: otherwise the request would block until
     # its timeout, exactly when something is broken and the panel has to open at once.
-    # Retries and timeout are bounded as well, so that a cold start does not take long.
-    ip = (health.current_ip(timeout=5, retries=2)
+    ip = (_cached_exit_ip(store.data["settings"])
           if installed and mihomo_st.get("active") == "active" else "")
     return req.json({
         "ok": True,

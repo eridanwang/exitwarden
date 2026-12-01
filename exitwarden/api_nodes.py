@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from . import api_input, apply, controller, deploy, nodecheck, notify, parser, proxies, subscription
+from . import api_input, api_state, apply, controller, deploy, nodecheck, notify, parser, proxies, subscription
 
 
 def _checked(nodes: list, existing: list) -> tuple:
@@ -110,6 +110,7 @@ def delete_node(req, nid):
 
 def post_active(req):
     """POST /api/active: the selected exit, a node or AUTO, switched in the running mihomo too."""
+    api_state.forget_exit_ip()
     nid = api_input.text(req.body(), "id", required=True)
     with req.locked():
         store = req.store()
