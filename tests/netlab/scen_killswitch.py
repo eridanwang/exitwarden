@@ -43,7 +43,7 @@ def kill_switch_blocks_while_mihomo_is_down(ctx):
     since, finish = lab.now(), exercise(lab)
     disturb(lab)
     attempts = finish()
-    direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+    direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
     ctx.check("nothing arrived at the internet straight from home", not direct, summary(direct))
     through = sum(1 for a in attempts if a.get("peer") == L.NODE_A)
     failed = sum(1 for a in attempts if not a.get("ok"))
@@ -58,7 +58,7 @@ def kill_switch_firewall(ctx):
     """While mihomo is stopped, the firewall lets only local traffic and NTP out."""
     lab = deployed(ctx)
     lab.configure(kill_switch=True, kill_switch_interval=5)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open", timeout=60)
+    lab.wait(lambda: lab.gate() == "open", "the gate to open", timeout=60)
     lab.panel("POST", "/api/service", {"action": "stop"})
     lab.wait(lambda: lab.pi.run(["systemctl", "is-active", "mihomo"]).stdout.strip() != "active", "mihomo to stop")
     since = lab.now()
@@ -109,7 +109,7 @@ def apply_without_restart(ctx):
     second = lab.exitwarden("apply")
     ctx.check("the next apply restarts mihomo for the waiting config", second.returncode == 0
               and "mihomo restarted" in second.stdout, second.stdout + second.stderr)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open",
+    lab.wait(lambda: lab.gate() == "open", "the gate to open",
              lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=60)
     status = lab.kill_switch()
     ctx.check("then the firewall is loaded and the watchdog runs",
@@ -125,7 +125,7 @@ def kill_switch_gate(ctx):
     settle(lab, kill_switch=True, webhook_url="http://hook.test/outage")
     since = lab.now()
     lab.stop_node(lab.node_a)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "blocked", "the gate to close",
+    lab.wait(lambda: lab.gate() == "blocked", "the gate to close",
              lambda: lab.unit_log("exitwarden-guard"), timeout=90)
     took = lab.now() - since
     ctx.check("the gate closed after the node went away", True)
@@ -138,11 +138,11 @@ def kill_switch_gate(ctx):
         ctx.check(f"blocked: {label}", seen.get("ok") is False, seen)
     ctx.check("allowed: the home router", lab.pi.probe("http", f"http://{L.ROUTER}/").get("ok") is True)
     ctx.check("allowed: the panel from the home network", lab.panel("GET", "/api/status").get("ok") is True)
-    direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+    direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
     ctx.check("nothing arrived at the internet straight from home", not direct, summary(direct))
     back = lab.now()
     lab.start_node(lab.node_a, L.NODE_A)
-    lab.wait(lambda: lab.kill_switch().get("gate") == "open", "the gate to open again",
+    lab.wait(lambda: lab.gate() == "open", "the gate to open again",
              lambda: lab.unit_log("exitwarden-guard"), timeout=60)
     ctx.note(f"opened {lab.now() - back:.0f} s after the node came back")
     lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a again", lab.snapshot, timeout=40)
@@ -189,7 +189,7 @@ def boot(ctx):
     lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a after boot",
              lambda: lab.unit_log("exitwarden-guard") + lab.snapshot(), timeout=90)
     attempts = finish()
-    direct = [h for h in lab.direct(since) if h["service"] in ("http", "udp", "tls", "quic")]
+    direct = [h for h in lab.direct(since) if h["service"] in ("http", "https", "udp", "quic")]
     ctx.check("from power-on until traffic flows, nothing arrived at the internet straight from home",
               not direct, summary(direct))
     ctx.note(f"{len(attempts)} attempts during boot: {sum(1 for a in attempts if a.get('peer') == L.NODE_A)} through "

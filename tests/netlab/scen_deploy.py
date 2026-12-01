@@ -144,7 +144,7 @@ def takeover_from_pihy2(ctx):
         "nodes": [{"id": "n1", "type": "ss", "name": "node-b", "server": L.NODE_B, "port": 8388,
                    "cipher": "aes-256-gcm", "password": L.NODE_PASSWORD}],
         "subscriptions": [], "rules": [{"value": "example.org", "type": "auto", "policy": "DIRECT"}],
-        "settings": {"mixed_port": 7891, "default_up": "50 Mbps", "dns_nameservers": [L.RESOLVER], "secret": "pihy2"},
+        "settings": {"mixed_port": 7891, "default_up": "50 Mbps", "secret": "pihy2"},
         "webui": {"port": 9099, "bind": "0.0.0.0", "password": "pihy2-panel"},
         "active": "n1", "sub_interval_hours": 6, "_seq": 1, "_subseq": 0,
     }

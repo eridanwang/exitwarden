@@ -1,17 +1,25 @@
 """The lab's machines and their wiring.
 
-    client 192.168.1.60 --+
-                          +-- router 192.168.1.1 | 11.0.0.2 ---- 11.0.0.1 inet --+-- node-a 11.0.1.10
-    pi     192.168.1.50 --+   (bridge, NAT, DNS)                (sites, DNS)     +-- node-b 11.0.1.11
-                                                                                 +-- exit   11.0.3.20
+    client 192.168.1.60 --+                                                      +-- node-a 11.0.1.10
+                          +-- router 192.168.1.1 | 11.0.0.2 ---- 11.0.0.1 inet --+-- node-b 11.0.1.11
+    pi     192.168.1.50 --+   (bridge, NAT, DNS)                (sites, DNS)     +-- exit   11.0.3.20
+                                                                                 +-- remote 11.0.6.20
 
 `pi` is the machine under test: a host on a home network, with its own system directories, where
 exitwarden gets installed. `client` is another device on that network. `router` is the home
-router: it switches the home network, forwards to the internet with source NAT, and answers DNS.
-`inet` is the internet: the sites, the public and the domestic resolvers, an NTP address, a STUN
-server, an office network and the Cloudflare Tunnel edge addresses, all served by services.py,
-which logs every request with the address it came from. `node-a` and `node-b` are proxy nodes: mihomo with one listener per protocol
-and transport (see PORTS). `exit` is a plain SOCKS5/HTTP proxy for chained exits.
+router: it switches the home network, forwards to the internet with source NAT, forwards the port
+FORWARDED_PORT of its public address to the pi, and answers DNS. `inet` is the internet: the
+sites, the public and the domestic resolvers, DNS over HTTPS at the addresses of exitwarden's
+default DNS servers, the services that exitwarden's defaults name (SERVICES) under their names,
+GitHub as far as installing mihomo needs it, a download mirror, an NTP address, a STUN server, an
+office network and the Cloudflare Tunnel edge addresses, all served by services.py, which logs
+every request with the address it came from. `node-a` and `node-b` are proxy nodes: mihomo with
+one listener per protocol and transport (see PORTS). `exit` is a plain SOCKS5/HTTP proxy for
+chained exits. `remote` is a machine on the internet that connects to the home network.
+
+The lab has a CA of its own, made when the lab starts (make_tls), and one certificate signed by it
+for every name and address that it serves over HTTPS. The pi trusts that CA through its own
+/etc/ssl (see hostfs.py); no other machine does.
 
 Seen from the internet, everything that leaves the home network directly comes from HOME, the
 router's public address (or, over IPv6, from an address in HOME6). Traffic that went through a
@@ -41,12 +49,32 @@ ROUTER6, PI6, CLIENT6 = "2001:db8:1::1", "2001:db8:1::50", "2001:db8:1::60"
 SITE, SITE6 = "11.0.2.50", "2001:db8:2::50"
 RESOLVER = "11.0.2.53"
 DOMESTIC = ("223.5.5.5", "119.29.29.29")    # the resolvers exitwarden uses for direct traffic by default
+DOH = ("1.1.1.1", "8.8.8.8")                # the DNS-over-HTTPS servers of exitwarden's default settings
 EDGE = ("198.41.192.167", "198.41.200.13")  # Cloudflare Tunnel edge addresses
 EDGE_US = "198.41.218.10"                   # an edge address of Cloudflare's US region
 OFFICE = "11.0.5.80"                        # a network that may bypass the proxy (route_exclude)
 STUN_PORT = 19302                           # the port of exitwarden's default STUN server
 LAN_NAME, LAN_HOST = "printer.lan", "192.168.1.77"   # a name of the home network
 NODE_A, NODE_B, EXIT = "11.0.1.10", "11.0.1.11", "11.0.3.20"
+REMOTE = "11.0.6.20"                        # a machine on the internet
+FORWARDED_PORT = 8022                       # the router forwards this port of HOME to the same port of the pi
+# Hosts that exitwarden's defaults and its installation of mihomo name, each at an address of its
+# own: the test URLs of the kill switch, the exit IP service, GitHub's releases (the download, the
+# object host it redirects to, the API) and a download mirror, as github_mirror names one.
+OBJECT_HOST = "release-assets.githubusercontent.com"     # where GitHub redirects a release download
+SERVICES = {
+    "www.gstatic.com": "11.0.4.1",
+    "cp.cloudflare.com": "11.0.4.2",
+    "api.ipify.org": "11.0.4.3",
+    "github.com": "11.0.4.10",
+    OBJECT_HOST: "11.0.4.11",
+    "api.github.com": "11.0.4.12",
+    "mirror.test": "11.0.4.20",
+}
+MIRROR = "https://mirror.test/"
+# What the lab's server certificate covers: every name and address that it serves over HTTPS.
+TLS_NAMES = ("site.test", "sub.test", "hook.test", "hooks.test", *SERVICES)
+TLS_ADDRESSES = (SITE, *DOH)
 NODE_PASSWORD = "lab-secret"
 NODE_UUID = "11111111-2222-3333-4444-555555555555"
 NODE_NAME = "node.test"                     # the name in the certificate each node makes for itself
@@ -72,12 +100,42 @@ NAMES = {
         "region1.v2.argotunnel.com": {"A": [EDGE[0]]},
         "region2.v2.argotunnel.com": {"A": [EDGE[1]]},
         LAN_NAME: {"A": [LAN_HOST]},
+        **{name: {"A": [address]} for name, address in SERVICES.items()},
     },
 }
 
 
 class LabError(RuntimeError):
     pass
+
+
+def make_tls(folder: str) -> dict:
+    """The lab's CA, and a certificate for TLS_NAMES and TLS_ADDRESSES signed by it, with their
+    keys, made by openssl in `folder`. The extensions are the ones that Python's strict
+    verification and Go's want. Returns the paths: {"ca", "cert", "key"}."""
+    os.makedirs(folder)
+    path = {name: os.path.join(folder, name + ".pem") for name in ("ca", "ca-key", "cert", "key", "request")}
+    config = os.path.join(folder, "openssl.cnf")
+    names = [f"DNS:{name}" for name in TLS_NAMES] + [f"IP:{address}" for address in TLS_ADDRESSES]
+    with open(config, "w", encoding="utf-8") as f:
+        f.write("[req]\ndistinguished_name = name\n[name]\n"
+                "[ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n"
+                "[server]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\n"
+                "extendedKeyUsage = serverAuth\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n"
+                f"subjectAltName = {','.join(names)}\n")
+    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    for argv in (["req", "-x509", "-config", config, "-extensions", "ca", *key, "-keyout", path["ca-key"],
+                  "-out", path["ca"], "-days", "2", "-subj", "/CN=exitwarden lab CA"],
+                 ["req", "-new", "-config", config, *key, "-keyout", path["key"], "-out", path["request"],
+                  "-subj", "/CN=lab internet"],
+                 ["x509", "-req", "-in", path["request"], "-CA", path["ca"], "-CAkey", path["ca-key"],
+                  "-set_serial", str(int.from_bytes(os.urandom(8), "big")), "-days", "2",
+                  "-extfile", config, "-extensions", "server", "-out", path["cert"]]):
+        result = subprocess.run(["openssl", *argv], capture_output=True, text=True)
+        if result.returncode:
+            raise LabError(f"openssl {' '.join(argv)}\n{result.stdout}{result.stderr}")
+    return {"ca": path["ca"], "cert": path["cert"], "key": path["key"]}
 
 
 def host(script: str) -> None:
@@ -155,20 +213,24 @@ class Machine:
 
 
 class Lab:
-    def __init__(self, mihomo: str, verbose: bool = False):
+    def __init__(self, mihomo: str, archive: str, verbose: bool = False):
+        """`mihomo` is the pinned release unpacked, `archive` the release as GitHub serves it."""
         self.mihomo = mihomo
+        self.archive = archive
         self.verbose = verbose
         self.links = 0
         self.nodes = {}
+        self.tls = make_tls(os.path.join(LAB, "tls"))
         self.router, self.inet = Machine("router"), Machine("inet")
         self.node_a, self.node_b, self.exit = Machine("node-a"), Machine("node-b"), Machine("exit")
+        self.remote = Machine("remote")
         self.pi, self.client = Machine("pi"), Machine("client")
         self._wire()
         self._serve()
         for machine, address in ((self.node_a, NODE_A), (self.node_b, NODE_B)):
             self.start_node(machine, address)
         self.start_exit()
-        self.pi.python("hostfs.py", self.pi.dir, ROUTER, check=True)
+        self.pi.python("hostfs.py", self.pi.dir, ROUTER, self.tls["ca"], check=True)
         self.pi.sh(f"ln -s {self.mihomo} /usr/local/bin/mihomo")
 
     # ------------------------------------------------------------------ wiring
@@ -194,14 +256,17 @@ class Lab:
              "sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1; "
              "nft add table ip nat; "
              "nft add chain ip nat postrouting '{ type nat hook postrouting priority 100; }'; "
-             f"nft add rule ip nat postrouting oifname wan0 snat to {HOME}")
+             f"nft add rule ip nat postrouting oifname wan0 snat to {HOME}; "
+             "nft add chain ip nat prerouting '{ type nat hook prerouting priority -100; }'; "
+             f"nft add rule ip nat prerouting iifname wan0 tcp dport {FORWARDED_PORT} dnat to {PI}")
         i.sh(f"ip addr add {ISP}/30 dev home; ip -6 addr add 2001:db8::1/64 dev home nodad; "
              f"ip -6 route add {HOME6}:/64 via 2001:db8::2; "
              "sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1; "
-             + "; ".join(f"ip addr add {a}/32 dev lo" for a in (SITE, RESOLVER, *DOMESTIC, *EDGE, EDGE_US, OFFICE))
+             + "; ".join(f"ip addr add {a}/32 dev lo" for a in (SITE, RESOLVER, *DOMESTIC, *DOH, *EDGE, EDGE_US,
+                                                                  OFFICE, *SERVICES.values()))
              + f"; ip -6 addr add {SITE6}/128 dev lo nodad")
         for machine, port, address in ((self.node_a, "to-node-a", NODE_A), (self.node_b, "to-node-b", NODE_B),
-                                       (self.exit, "to-exit", EXIT)):
+                                       (self.exit, "to-exit", EXIT), (self.remote, "to-remote", REMOTE)):
             gateway = address.rsplit(".", 1)[0] + ".1"
             self.link(machine, "eth0", i, port)
             i.sh(f"ip addr add {gateway} peer {address} dev {port}")
@@ -221,14 +286,17 @@ class Lab:
         for edge in (*EDGE, EDGE_US):
             udp.append(f"{edge}:7844:edge")
             tcp += [f"{edge}:7844:edge", f"{edge}:8443:edge-other-port"]
+        options = {"--http": [SITE, f"[{SITE6}]", OFFICE, *SERVICES.values()],
+                   "--https": [SITE, *DOH, *SERVICES.values()],
+                   "--dns": [RESOLVER, *DOMESTIC, *DOH], "--udp": udp, "--tcp": tcp}
         self.inet.spawn([sys.executable, "-I", "-B", os.path.join(HERE, "services.py"),
                          "--log", self.hit_log(self.inet), "--ready", os.path.join(self.inet.dir, "ready"),
                          "--www", os.path.join(self.inet.dir, "www"), *common,
-                         "--http", SITE, "--http", f"[{SITE6}]", "--http", OFFICE, "--tls", SITE,
+                         "--cert", self.tls["cert"], "--key", self.tls["key"],
+                         "--release", self.archive, "--tampered", self.tampered_flag(),
                          "--stun", f"{SITE}:{STUN_PORT}",
-                         *[x for a in (RESOLVER, *DOMESTIC) for x in ("--dns", a)],
-                         *[x for item in udp for x in ("--udp", item)],
-                         *[x for item in tcp for x in ("--tcp", item)]], "services.log")
+                         *[x for flag, items in options.items() for item in items for x in (flag, item)]],
+                        "services.log")
         self.router.spawn([sys.executable, "-I", "-B", os.path.join(HERE, "services.py"),
                            "--log", self.hit_log(self.router), "--ready", os.path.join(self.router.dir, "ready"),
                            *common, "--dns", ROUTER, "--http", ROUTER], "services.log")
@@ -286,12 +354,13 @@ listeners:
                   f"the node on {machine.name}", lambda: machine.log("mihomo.log"))
 
     def restore(self) -> None:
-        """Undo what a scenario may have left behind in the lab itself: nodes that are stopped
-        and a client that uses the pi as its gateway."""
+        """Undo what a scenario may have left behind in the lab itself: nodes that are stopped,
+        a client that uses the pi as its gateway, and release downloads that deliver another file."""
         for machine, address in ((self.node_a, NODE_A), (self.node_b, NODE_B)):
             if machine.name not in self.nodes or self.nodes[machine.name].poll() is not None:
                 self.start_node(machine, address)
         self.client.sh(f"ip route replace default via {ROUTER}")
+        self.tamper(False)
 
     def stop_node(self, machine: Machine) -> None:
         process = self.nodes.pop(machine.name, None)
@@ -316,6 +385,18 @@ rules:
         self.exit.spawn([self.mihomo, "-d", os.path.join(self.exit.dir, "home"), "-f", config], "mihomo.log")
         self.wait(lambda: self.inet.probe("tcp", EXIT, 1080, "--connect-only")["ok"],
                   "the proxy on exit", lambda: self.exit.log("mihomo.log"))
+
+    def tampered_flag(self) -> str:
+        """The file whose presence has GitHub's object host and the mirror deliver another file in
+        place of every release asset (see services.py)."""
+        return os.path.join(self.inet.dir, "tampered")
+
+    def tamper(self, on: bool) -> None:
+        """Have the release downloads deliver another file (on), or the release itself (off)."""
+        if on:
+            open(self.tampered_flag(), "w").close()
+        elif os.path.exists(self.tampered_flag()):
+            os.remove(self.tampered_flag())
 
     # ------------------------------------------------------------------ observing
     @staticmethod
@@ -376,6 +457,13 @@ rules:
         """What the panel reports about the kill switch."""
         body = self.panel("GET", "/api/status").get("body")
         return (body or {}).get("kill_switch") or {} if isinstance(body, dict) else {}
+
+    def gate(self) -> str:
+        """The position of the kill switch's gate as the pi's mihomo has it: "open", "blocked",
+        "unknown", or "" when mihomo does not answer. Asked of mihomo's controller, for the waits
+        that follow the gate: the panel's status looks the exit IP up as well, which takes seconds
+        while the exit does not answer."""
+        return self.pi.probe("gate").get("gate", "")
 
     def through(self, node: str, name: str = "site.test") -> bool:
         """Whether a request from the pi to a site arrives from the given node's address."""
