@@ -219,7 +219,7 @@ class PanelSettingsTest(PanelTest):
         self.check("nothing is saved", stored["kill_switch"] is False and stored["kill_switch_interval"] == 30)
 
     def test_key_that_is_not_a_setting(self):
-        for sent in ({"no_such_setting": 1}, {"secret": "mine"}):
+        for sent in ({"no_such_setting": 1}, {"secret": "mine"}, {"mux_enabled": True}):
             status, body, stored = self.put(sent)
             self.check(f"{list(sent)[0]} is refused", status == 400 and list(sent)[0] in body, body)
         status, body, stored = self.put(["not", "an", "object"])

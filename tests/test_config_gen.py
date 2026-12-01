@@ -4,7 +4,7 @@ into it."""
 from tests import support
 from exitwarden import config_gen, parser, values
 
-# One node of each kind that the UDP and multiplexing settings treat differently.
+# One node of each kind that the UDP settings treat differently.
 NODES = [
     {"id": "n1", "type": "hysteria2", "name": "h", "server": "1.1.1.1", "port": 443, "password": "p"},
     {"id": "n2", "type": "vless", "name": "v", "server": "2.2.2.2", "port": 443, "uuid": "u"},
@@ -43,13 +43,6 @@ class SettingsTest(support.TestCase):
         group = [g for g in auto["proxy-groups"] if g["name"] == "AUTO"][0]
         self.check("AUTO interval configurable", group["interval"] == 120)
         self.check("AUTO tolerance configurable", group["tolerance"] == 10)
-
-    def test_multiplexing(self):
-        cfg = config_gen.build_config(NODES, [], support.settings())
-        self.check("mux absent by default", all("mux" not in p for p in cfg["proxies"]))
-        vmess = [p for p in config_gen.build_config(NODES, [], support.settings(mux_enabled=True))["proxies"]
-                 if p["type"] == "vmess"][0]
-        self.check("mux emitted when on", vmess.get("mux") is True and "mux-opts" in vmess)
 
     def test_udp_switch_of_a_proxy(self):
         """A stream protocol relays UDP unless the settings force TCP or the node says no.

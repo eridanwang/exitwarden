@@ -159,10 +159,13 @@ class FormatVersionTest(support.TestCase):
         store.MIGRATIONS[0]({"settings": "not an object"})
 
     def test_state_of_format_1_is_not_a_repair(self):
-        path = written(support.pihy2_state())
+        state = support.pihy2_state()
+        state["settings"]["mux_enabled"] = True
+        path = written(state)
         before = read(path)
         data = store.Store(path).data
-        self.check("a state of format 1 is upgraded on load", data["version"] == store.STATE_VERSION)
+        self.check("a state of format 1 is upgraded on load, without the mux switch",
+                   data["version"] == store.STATE_VERSION and "mux_enabled" not in data["settings"])
         self.check("and left as it is on disk until the next save", read(path) == before and kept_beside(path) == [])
 
     def test_state_of_a_newer_format_is_left_alone(self):

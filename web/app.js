@@ -662,7 +662,6 @@ function renderSettings() {
   el('set-ksinterval').value = s.kill_switch_interval || 30;
   el('set-ksfirewall').checked = s.kill_switch_firewall !== false;
   el('set-tcpconc').checked = s.tcp_concurrent !== false;
-  el('set-mux').checked = !!s.mux_enabled;
   el('set-noudp').checked = !!s.disable_proxy_udp;
   el('set-stack').value = s.tun_stack || 'system';
   el('set-log').value = s.log_level || 'warning';
@@ -703,7 +702,6 @@ async function saveSettings() {
     kill_switch_interval: parseInt(el('set-ksinterval').value) || 30,
     kill_switch_firewall: el('set-ksfirewall').checked,
     tcp_concurrent: el('set-tcpconc').checked,
-    mux_enabled: el('set-mux').checked,
     disable_proxy_udp: el('set-noudp').checked,
     tun_stack: el('set-stack').value,
     log_level: el('set-log').value,

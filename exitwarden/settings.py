@@ -314,7 +314,6 @@ TABLE = (
             "TCP keep-alive interval in seconds (0: mihomo's default)"),
     Setting("keep_alive_idle", Int(0, 86400), 600,
             "TCP keep-alive idle time in seconds (0: mihomo's default)"),
-    Setting("mux_enabled", BOOL, False, "Multiplex vmess, vless and trojan connections"),
     Setting("disable_proxy_udp", BOOL, False,
             "Carry TCP only: no UDP through a proxy that has the switch (not hysteria2 or tuic)"),
     Setting("auto_interval", Int(30, 86400), 300,

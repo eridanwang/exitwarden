@@ -25,16 +25,6 @@ def _udp(node: dict, settings: dict) -> bool:
     return bool(node.get("udp", True))
 
 
-def _apply_mux(p: dict, settings: dict) -> None:
-    """Sets `mux` and `mux-opts` on a TCP stream protocol (vmess, vless, trojan) when the global
-    `mux_enabled` setting is on. Multiplexing lets streams share proxy connections, which saves a
-    TCP and TLS handshake per stream; it is off by default because it works poorly with some sites
-    and under DPI."""
-    if settings.get("mux_enabled"):
-        p["mux"] = True
-        p["mux-opts"] = {"concurrency": 8}
-
-
 def _apply_transport(p: dict, node: dict):
     """Writes the transport fields (ws, grpc, httpupgrade) into the mihomo proxy.
     mihomo has no network called httpupgrade: HTTPUpgrade is its WebSocket transport with
@@ -104,7 +94,6 @@ def _proxy_vless(node: dict, settings: dict) -> dict:
                              "short-id": node.get("reality_sid", "")}
         p["tls"] = True   # REALITY requires tls: true, also when the panel's TLS box is unticked
     _apply_transport(p, node)
-    _apply_mux(p, settings)
     return p
 
 
@@ -123,7 +112,6 @@ def _proxy_vmess(node: dict, settings: dict) -> dict:
     if node.get("skip_cert_verify"):
         p["skip-cert-verify"] = True
     _apply_transport(p, node)
-    _apply_mux(p, settings)
     return p
 
 
@@ -140,7 +128,6 @@ def _proxy_trojan(node: dict, settings: dict) -> dict:
     if node.get("client_fingerprint"):
         p["client-fingerprint"] = node["client_fingerprint"]
     _apply_transport(p, node)
-    _apply_mux(p, settings)
     return p
 
 

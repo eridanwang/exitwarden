@@ -187,7 +187,6 @@ SETTINGS = [
     ("IPv6", {"ipv6": True}),
     ("IPv6 with kill switch", {"ipv6": True, "kill_switch": True}),
     ("DNS follows the rules", {"dns_respect_rules": True}),
-    ("mux", {"mux_enabled": True}),
     ("TCP only", {"disable_proxy_udp": True}),
     ("Cloudflare Tunnel coexistence", {"cloudflared_coexist": True}),
     ("fallback direct", {"final": "DIRECT"}),
@@ -195,7 +194,7 @@ SETTINGS = [
     ("mixed stack", {"tun_stack": "mixed"}),
     ("no auto-redirect", {"tun_auto_redirect": False}),
     ("everything at once", {"kill_switch": True, "gateway_mode": True, "ipv6": True, "dns_respect_rules": True,
-                            "mux_enabled": True, "disable_proxy_udp": True, "cloudflared_coexist": True}),
+                            "disable_proxy_udp": True, "cloudflared_coexist": True}),
 ]
 
 
