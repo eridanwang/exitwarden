@@ -1,7 +1,7 @@
 """The fixed locations exitwarden uses on the host: mihomo's binary, directory and unit,
 exitwarden's own units and system files, the installation directory, the state file and units of a
-pi-hy2 installation, and the two places of the kernel it looks at: the IPv4 settings of the
-interfaces and the TUN device.
+pi-hy2 installation, and the places of the kernel it looks at: the IPv4 settings of the
+interfaces, the IPv4 routing table and the TUN device.
 
 Other modules read them as attributes of this module at the time of use (`paths.MIHOMO_BIN`),
 never through a default argument or a constant of their own, so that the regression suite and the
@@ -27,8 +27,10 @@ TUN_MODULE_CONF = "/etc/modules-load.d/exitwarden-tun.conf"
 
 SYSCTL_FILE = "/etc/sysctl.d/99-exitwarden.conf"
 # The kernel's IPv4 settings: a directory for each interface, and `all` and `default`. Gateway mode
-# turns ICMP redirects off in every one of them.
+# turns ICMP redirects off in every one of them; next to them is the switch of IP forwarding.
 IPV4_CONF_DIR = "/proc/sys/net/ipv4/conf"
+# The kernel's main IPv4 routing table, where the default gateway is found.
+IPV4_ROUTES = "/proc/net/route"
 # The device node of the kernel's TUN driver, without which mihomo cannot make its TUN device.
 TUN_DEVICE_NODE = "/dev/net/tun"
 SUB_SERVICE = "/etc/systemd/system/exitwarden-sub-update.service"

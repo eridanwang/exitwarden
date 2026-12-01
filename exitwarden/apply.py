@@ -176,25 +176,29 @@ _RULE_ERROR_RE = re.compile(r"\brules\[(\d+)\]\s*(.*)")
 
 def validated_render(store) -> tuple[bool, str, list, str]:
     """Render the config and check it with mihomo. mihomo names the proxy ("proxy 3: ...") or rule
-    ("rules[7] ...") it cannot accept; when that is a node or a user rule, the item is left out
-    and the rest is checked again. One unusable entry, such as a subscription node with a cipher
-    mihomo does not know, then costs only that entry instead of every later apply.
+    ("rules[7] ...") it cannot accept; when that is a node, a user rule or a preset's line, the
+    item is left out and the rest is checked again. One unusable entry, such as a subscription
+    node with a cipher mihomo does not know, or a preset whose geodata cannot be downloaded, then
+    costs only that entry instead of every later apply. A config whose left-out items would send
+    traffic more directly than intended is refused instead, with the reason as the output (see
+    config_gen.fallback_refusal).
     Returns (ok, config text, skipped, mihomo output). `skipped` holds one
-    {"kind": "node" | "rule", "name", "reason"} per item left out."""
+    {"kind": "node" | "rule" | "preset", "name", "reason"} per item left out."""
     from . import config_gen
     settings = store.data["settings"]
     nodes = store.nodes_active_first()
     rules = list(store.data["rules"])
-    drop_nodes, drop_rules, skipped = set(), set(), []
+    drop_nodes, drop_rules, drop_lines, skipped = set(), set(), set(), []
     while True:
         use_nodes = [n for n in nodes if n.get("id") not in drop_nodes]
         rule_index = [i for i in range(len(rules)) if i not in drop_rules]
         cfg, origin = config_gen.build_config_with_origin(
-            use_nodes, [rules[i] for i in rule_index], settings, store.auto_first())
+            use_nodes, [rules[i] for i in rule_index], settings, store.auto_first(), drop_lines)
         text = config_gen.dump(cfg)
         ok, out = mihomo.test_config(text)
         if ok or len(skipped) >= _MAX_REJECTED:
-            return ok, text, skipped, out
+            refusal = config_gen.fallback_refusal(cfg, skipped, rules) if ok else ""
+            return (False, text, skipped, refusal) if refusal else (ok, text, skipped, out)
         m = _PROXY_ERROR_RE.search(out or "")
         if m and int(m.group(1)) < len(origin["proxies"]):
             node_id = origin["proxies"][int(m.group(1))]
@@ -202,14 +206,22 @@ def validated_render(store) -> tuple[bool, str, list, str]:
             if node is not None:
                 drop_nodes.add(node_id)
                 skipped.append({"kind": "node", "name": str(node.get("name") or node_id),
-                                "reason": m.group(2).strip()[:160]})
+                                "reason": m.group(2).strip()[:160], "id": node_id})
                 continue
         m = _RULE_ERROR_RE.search(out or "")
-        if m and int(m.group(1)) < len(origin["rules"]) and origin["rules"][int(m.group(1))] is not None:
-            i = rule_index[origin["rules"][int(m.group(1))]]
+        at = int(m.group(1)) if m else len(origin["rules"])
+        if at < len(origin["rules"]) and origin["rules"][at] is not None:
+            i = rule_index[origin["rules"][at]]
             drop_rules.add(i)
             skipped.append({"kind": "rule", "name": str(rules[i].get("value")),
-                            "reason": m.group(2).strip()[:160]})
+                            "reason": m.group(2).strip()[:160], "node": rules[i].get("node"),
+                            "policy": str(rules[i].get("policy") or "PROXY").upper()})
+            continue
+        if at < len(origin["rules"]) and origin["presets"][at] is not None:
+            line = origin["presets"][at]
+            drop_lines.add(line)
+            skipped.append({"kind": "preset", "name": line, "reason": m.group(2).strip()[:160],
+                            "policy": line.split(",")[2]})
             continue
         return False, text, skipped, out
 

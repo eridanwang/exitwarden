@@ -8,14 +8,18 @@ up, once for the run:
 * EXITWARDEN_DIR and EXITWARDEN_LOG_DIR pointing into the scratch directory before the package is
   imported, because `store` and `log` read them at import;
 * every location in `exitwarden.paths` redirected into the scratch directory, the kernel's IPv4
-  settings to a `conf` directory that holds `all`, `default`, `lo` and `eth0`, and the TUN device
-  node to a file that does not exist;
+  settings to a `conf` directory that holds `all`, `default`, `lo` and `eth0`, and the IPv4
+  routing table and the TUN device node to files that do not exist;
 * `host.run` answering commands instead of running them: a command is recorded in HOST_CALLS and
   gets the answer "not available". That covers systemctl, journalctl, ip, sysctl, modprobe, git,
   nft and systemd-run, and any other program of the host; only a program that is named by its
   absolute path inside the scratch directory is run;
 * `controller.request` raising, until a test installs a fake controller;
 * `controller.select_exit` asking the controller once, without a pause;
+* the requests that health sends through mihomo's proxy port (`health._fetch_through_proxy`)
+  failing, and the system resolver (`health.system_lookup`) and the STUN lookup
+  (`health.stun_exit_ip`) answering nothing, until a test installs a stand-in: the host may run
+  a proxy of its own on that port;
 * `deploy.spawn_uninstall` refusing, until a test installs a stand-in: it starts a process, and
   that process would uninstall from the real locations of the host.
 
@@ -62,7 +66,7 @@ os.environ["EXITWARDEN_DIR"] = os.path.join(ROOT, "state")
 os.environ["EXITWARDEN_LOG_DIR"] = os.path.join(ROOT, "log")
 tempfile.tempdir = TMP
 
-from exitwarden import controller, deploy, host, log, paths, store  # noqa: E402
+from exitwarden import controller, deploy, health, host, log, paths, store  # noqa: E402
 from exitwarden import settings as settings_table  # noqa: E402
 
 if os.path.dirname(os.path.dirname(os.path.realpath(store.__file__))) != REPO:
@@ -95,6 +99,7 @@ paths.PIHY2_STATE = os.path.join(ROOT, "misc", "pihy2-state.json")
 paths.PIHY2_UNITS = (os.path.join(ROOT, "systemd", "pihy2-web.service"),
                      os.path.join(ROOT, "systemd", "pihy2-sub-update.timer"))
 paths.IPV4_CONF_DIR = os.path.join(ROOT, "ipv4", "conf")         # see _make_ipv4_conf
+paths.IPV4_ROUTES = os.path.join(ROOT, "ipv4", "route")           # absent: no default gateway
 paths.TUN_DEVICE_NODE = os.path.join(ROOT, "misc", "tun")         # absent: the host has no TUN device
 
 INTERFACES = ("all", "default", "eth0", "lo")
@@ -146,9 +151,23 @@ def _no_spawn_uninstall(*args, **kwargs):
                          "installs a stand-in")
 
 
+def _no_proxy_port(*args, **kwargs):
+    raise OSError("no mihomo proxy port in the test run")
+
+
+def _no_lookup(*args, **kwargs):
+    return "", "no resolver in the test run"
+
+
 _STAND_INS = ((host, "run", _run), (controller, "request", _no_controller),
-              (controller, "select_exit", _select_exit_once), (deploy, "spawn_uninstall", _no_spawn_uninstall))
+              (controller, "select_exit", _select_exit_once), (deploy, "spawn_uninstall", _no_spawn_uninstall),
+              (health, "_fetch_through_proxy", _no_proxy_port), (health, "system_lookup", _no_lookup),
+              (health, "stun_exit_ip", _no_lookup))
+# The functions the stand-ins replace, by "module.name", for a test that runs one against a server
+# of its own on a loopback port.
+REAL = {}
 for _module, _name, _stand_in in _STAND_INS:
+    REAL[f"{_module.__name__}.{_name}"] = getattr(_module, _name)
     setattr(_module, _name, _stand_in)
 
 

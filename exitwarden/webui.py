@@ -9,8 +9,9 @@ and the server listens on a loopback address only.
 This module is the HTTP plumbing: the server, the request handler, authentication, the guard
 against cross-site requests and DNS rebinding, static files, the JSON helpers, and ROUTES, the
 table that maps each endpoint to a plain function. The functions of the endpoints are in the
-api_* modules, one per area (api_state, api_nodes, api_settings, api_ops), apart from those of
-authentication, which are here. Each takes the request handler and answers through its helpers.
+api_* modules, one per area (api_state, api_nodes, api_settings, api_ops, api_leak), apart from
+those of authentication, which are here. Each takes the request handler and answers through its
+helpers.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import api_nodes, api_ops, api_settings, api_state
+from . import api_leak, api_nodes, api_ops, api_settings, api_state
 from .log import setup_logging, bind_request_id, get_request_id, get_logger
 from .store import Store, state_lock, hash_password, password_is_hashed, verify_password
 
@@ -396,6 +397,11 @@ ROUTES = {
     ("POST", "/api/selftest"): (api_ops.post_selftest, LOGGED_IN),
     ("POST", "/api/restore-defaults"): (api_ops.post_restore_defaults, LOGGED_IN),
     ("POST", "/api/uninstall"): (api_ops.post_uninstall, LOGGED_IN),
+
+    ("POST", "/api/selftest/leak"): (api_leak.post_leaktest, LOGGED_IN),
+    ("POST", "/api/killswitch/pause"): (api_leak.post_pause, LOGGED_IN),
+    ("POST", "/api/killswitch/resume"): (api_leak.post_resume, LOGGED_IN),
+    ("GET", "/api/killswitch/history"): (api_leak.get_history, LOGGED_IN),
 }
 
 
