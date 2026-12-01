@@ -297,6 +297,23 @@ class HttpsTest(PanelTest):
                    status == 200 and json.loads(body) == {"ok": True, "https": False, "fingerprint": "",
                                                           "restart": True}, body)
 
+    def test_client_that_does_not_start_its_handshake(self):
+        """The TLS handshake runs in the thread of its connection, so a client that connects and
+        sends nothing holds up no other client."""
+        install_openssl(self)
+        panelcert.create()
+        path = support.tmp_path()
+        st = Store(path)
+        st.data["webui"].update(password=store.hash_password("long-password"), https=True)
+        st.save()
+        self.patch(webui, "Store", lambda: Store(path))
+        server, port = self.listen_in_the_background()
+        idle = socket.create_connection(("127.0.0.1", port), 5)
+        self.addCleanup(idle.close)
+        started = time.time()
+        self.check("another client is served meanwhile",
+                   tls_request(port)[0] == 200 and time.time() - started < 3)
+
     def test_refused_without_openssl(self):
         no_openssl(self)
         port, path, status, auth = self.serve_two_nodes()
