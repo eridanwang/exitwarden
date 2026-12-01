@@ -15,9 +15,10 @@ node being down. After `kill_switch_fails` failed checks in a row it selects REJ
 instead. The first check that succeeds selects PASS again. It talks to mihomo's controller only,
 so the node keeps being probed while traffic is blocked: a probe does not pass through the rules.
 
-With `exit_ip_check_minutes` set it also looks the exit IP up through the proxy, records it and
-reports a change; with `expected_exit` set, an exit IP outside those ranges closes the gate as
-well, until a later lookup finds it inside again. While the kill switch is paused the gate stays
+With `exit_ip_check_minutes` set it also looks the exit IP up through the proxy, at that interval
+and after the exit or the expected ranges change, records it and reports a change; with
+`expected_exit` set, an exit IP outside those ranges closes the gate as well, until a later lookup
+finds it inside again. While the kill switch is paused the gate stays
 open. Every change of the gate goes to the history (killswitch.history).
 
 Traffic while mihomo itself is not running is the firewall layer's business (see killswitch).
@@ -138,6 +139,7 @@ class Watchdog:
         self.fails = 0
         self.blocked_since = None        # when this watchdog closed the gate
         self.looked_up = None            # when the exit IP was last looked up
+        self.looked_for = None           # the exit and the expected ranges of that lookup
         self.outside = ""                # the exit IP while it is outside the expected ranges
         self.notify = notify or _notify.notify
         self.clock = clock
@@ -209,19 +211,23 @@ class Watchdog:
 
     def _check_exit(self, settings: dict, seen: dict, now: float) -> None:
         """Look the exit IP up when it is due, record it, report a change, and note whether it is
-        outside the expected ranges. Due is every `exit_ip_check_minutes`, and every check while
-        the exit IP is outside. Without expected ranges the lookup waits for the gate to be open:
-        it goes through the rules like other traffic, which the closed gate rejects."""
+        outside the expected ranges. Due is every `exit_ip_check_minutes`, every check while the
+        exit IP is outside, and the first check after the exit or the expected ranges changed, so
+        that a switch to a node outside them, or ranges that leave the exit out, close the gate at
+        that check and not at the next lookup on the clock. Without expected ranges the lookup
+        waits for the gate to be open: it goes through the rules like other traffic, which the
+        closed gate rejects."""
         if not config_gen.exit_ip_checks(settings):
             self.outside = ""
             return
         expected = config_gen.expected_exit(settings)
         minutes = values.safe_int(settings.get("exit_ip_check_minutes"), 0)
-        due = (self.looked_up is None or self.outside
+        looked_for = (seen["exit"], [str(net) for net in expected])
+        due = (self.looked_up is None or self.outside or looked_for != self.looked_for
                or now - self.looked_up >= 60 * minutes)
         if not due or not (expected or seen["gate"] == OPEN):
             return
-        self.looked_up = now
+        self.looked_up, self.looked_for = now, looked_for
         ip, error = health.exit_ip(settings)
         if not ip:
             _log.info("The exit IP lookup failed: %s", error)

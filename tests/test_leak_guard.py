@@ -263,6 +263,36 @@ class ExitIdentityTest(support.TestCase):
         self.check("the next lookup inside opens it, and the outage is reported", self.mihomo.gate == guard.OPEN
                    and self.notes[-1][0] == "kill_switch" and "restored" in self.notes[-1][1], self.notes)
 
+    def test_a_new_exit_or_new_ranges_are_looked_up_at_the_next_check(self):
+        self.mihomo.all.append("node-b")
+        self.mihomo.up.add("node-b")
+        on = support.settings(kill_switch=True, exit_ip_check_minutes=10, expected_exit=["203.0.113.0/24"])
+        dog = self.dog()
+        dog.step(on)
+        self.clock.now += 5
+        dog.step(on)
+        self.check("an exit IP inside the ranges opens the gate, and the next lookup waits for its minutes",
+                   self.mihomo.gate == guard.OPEN and len(self.lookups) == 1, self.lookups)
+        self.mihomo.now = "node-b"
+        self.answers = ["198.51.100.9"]
+        self.clock.now += 5
+        seen = dog.step(on)
+        self.check("a switch to another exit is looked up at the next check, and outside the ranges closes the gate",
+                   len(self.lookups) == 2 and seen["action"] == guard.BLOCKED
+                   and killswitch.history()[-1]["reason"] == "The exit IP 198.51.100.9 is outside the expected exit")
+        self.mihomo.now = "node-a"
+        self.clock.now += 5
+        dog.step(on)
+        self.clock.now += 5
+        dog.step(on)
+        self.check("back on the first exit, inside again opens the gate and the lookups wait again",
+                   self.mihomo.gate == guard.OPEN and len(self.lookups) == 3, self.lookups)
+        narrower = dict(on, expected_exit=["198.51.100.0/24"])
+        self.clock.now += 5
+        seen = dog.step(narrower)
+        self.check("ranges that leave the exit out are looked up at the next check, and close the gate",
+                   len(self.lookups) == 4 and seen["action"] == guard.BLOCKED, self.lookups)
+
     def test_address_in_a_range(self):
         net = ipaddress.ip_network("203.0.113.0/24")
         self.check("an address in the range", health.address_in("203.0.113.9", net))
