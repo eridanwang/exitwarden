@@ -1,7 +1,12 @@
 """The self-test of a deployment, on a host where nothing is deployed."""
 
 from tests import support
-from exitwarden import health, store
+from exitwarden import health, paths, store
+
+
+def check_of(result, key):
+    """The row of the self-test result with this key."""
+    return next(c for c in result["checks"] if c["key"] == key)
 
 
 class SelfTestTest(support.TestCase):
@@ -19,3 +24,12 @@ class SelfTestTest(support.TestCase):
         self.check("self_test covers core checks",
                    {"binary_installed", "config", "service_active", "egress", "state_perm", "logs", "udp_guard",
                     "geodata"} <= {c["key"] for c in result["checks"]})
+
+    def test_tun_device(self):
+        st = store.Store(support.tmp_path())
+        tun = check_of(health.self_test(st, probe_ip=False), "tun")
+        self.check("without the device node the self-test warns and names it",
+                   tun["status"] == "warn" and paths.TUN_DEVICE_NODE in tun["detail"], str(tun))
+        open(paths.TUN_DEVICE_NODE, "w").close()
+        tun = check_of(health.self_test(st, probe_ip=False), "tun")
+        self.check("with the device node the TUN check passes", tun["status"] == "ok", str(tun))

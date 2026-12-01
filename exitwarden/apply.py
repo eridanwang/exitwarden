@@ -66,9 +66,10 @@ def set_ip_forward(on: bool, log=print) -> None:
     if on:
         host.run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
         host.run(["sysctl", "-w", "net.ipv4.conf.all.rp_filter=2"])
-        switches = sorted(glob.glob("/proc/sys/net/ipv4/conf/*/send_redirects"))
-        if switches:
-            host.run(["sysctl", "-w"] + [path[len("/proc/sys/"):] + "=0" for path in switches])
+        interfaces = sorted(os.path.basename(os.path.dirname(switch)) for switch in
+                            glob.glob(os.path.join(paths.IPV4_CONF_DIR, "*", "send_redirects")))
+        if interfaces:
+            host.run(["sysctl", "-w"] + [f"net/ipv4/conf/{name}/send_redirects=0" for name in interfaces])
 
 
 def _unloaded_marker() -> str:

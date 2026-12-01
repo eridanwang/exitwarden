@@ -357,7 +357,9 @@ pip install pyyaml                                             # optional, tests
 
 > The suite in `tests/` is the **offline** regression suite for development and does not touch
 > the system: its harness, `tests/support.py`, keeps state, logs and temporary files in a private
-> scratch directory and answers the host's commands itself, so it can be run as any user.
+> scratch directory, points every host location exitwarden uses there (the kernel's
+> `/proc/sys/net/ipv4/conf` and `/dev/net/tun` included), and answers the host's commands itself,
+> so it can be run as any user.
 > `exitwarden selftest` examines a deployment **at run time**: whether this machine has
 > everything installed, whether it is running, and whether its config is valid. The two
 > complement each other.

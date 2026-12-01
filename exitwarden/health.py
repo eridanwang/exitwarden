@@ -129,10 +129,10 @@ def self_test(store, probe_ip: bool = True) -> dict:
     else:
         add("binary_runnable", "mihomo binary runs", "skip", "Not installed")
 
-    tun = os.path.exists("/dev/net/tun")
+    tun = os.path.exists(paths.TUN_DEVICE_NODE)
     add("tun", "TUN device", "ok" if tun else "warn",
-        "/dev/net/tun" if tun else "/dev/net/tun was not found (a container or a minimal kernel "
-                                   "may not support transparent proxying)")
+        paths.TUN_DEVICE_NODE if tun else f"{paths.TUN_DEVICE_NODE} was not found (a container or "
+                                          "a minimal kernel may not support transparent proxying)")
 
     if installed and bin_ok:
         skipped = []

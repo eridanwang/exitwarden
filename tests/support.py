@@ -7,7 +7,9 @@ up, once for the run:
   `tempfile` creates its files, so a mode change by the code under test shows;
 * EXITWARDEN_DIR and EXITWARDEN_LOG_DIR pointing into the scratch directory before the package is
   imported, because `store` and `log` read them at import;
-* every location in `exitwarden.paths` redirected into the scratch directory;
+* every location in `exitwarden.paths` redirected into the scratch directory, the kernel's IPv4
+  settings to a `conf` directory that holds `all`, `default`, `lo` and `eth0`, and the TUN device
+  node to a file that does not exist;
 * `host.run` answering commands instead of running them: a command is recorded in HOST_CALLS and
   gets the answer "not available". That covers systemctl, journalctl, ip, sysctl, modprobe, git,
   nft and systemd-run, and any other program of the host; only a program that is named by its
@@ -18,7 +20,7 @@ up, once for the run:
   that process would uninstall from the real locations of the host.
 
 TestCase is the base class of the tests. Every test starts with the scratch directories for the
-host's files empty and with HOST_CALLS empty. After every test, whatever the test replaced is put
+host's files empty, apart from that `conf` directory, and with HOST_CALLS empty. After every test, whatever the test replaced is put
 back, and the test fails if a module of the package, the package's logger or the mode of the
 scratch `tmp` is not as it was before the test.
 """
@@ -49,8 +51,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 ROOT = os.path.realpath(tempfile.mkdtemp(prefix="exitwarden-test-"))
 atexit.register(shutil.rmtree, ROOT, True)
 # The directories that stand in for those of the host: /etc/exitwarden, /var/log/exitwarden,
-# /etc/mihomo, /etc/systemd/system, /opt, and one for single files such as /usr/local/bin/mihomo.
-_HOST_DIRS = ("state", "log", "mihomo", "systemd", "opt", "misc")
+# /etc/mihomo, /etc/systemd/system, /opt, /proc/sys/net/ipv4, and one for single files such as
+# /usr/local/bin/mihomo.
+_HOST_DIRS = ("state", "log", "mihomo", "systemd", "opt", "ipv4", "misc")
 for _name in _HOST_DIRS + ("tmp",):
     os.mkdir(os.path.join(ROOT, _name))
 TMP = os.path.join(ROOT, "tmp")
@@ -91,6 +94,20 @@ paths.SYSCTL_FILE = os.path.join(ROOT, "misc", "99-exitwarden.conf")
 paths.PIHY2_STATE = os.path.join(ROOT, "misc", "pihy2-state.json")
 paths.PIHY2_UNITS = (os.path.join(ROOT, "systemd", "pihy2-web.service"),
                      os.path.join(ROOT, "systemd", "pihy2-sub-update.timer"))
+paths.IPV4_CONF_DIR = os.path.join(ROOT, "ipv4", "conf")         # see _make_ipv4_conf
+paths.TUN_DEVICE_NODE = os.path.join(ROOT, "misc", "tun")         # absent: the host has no TUN device
+
+INTERFACES = ("all", "default", "eth0", "lo")
+
+
+def _make_ipv4_conf():
+    """The kernel's IPv4 settings of a host with the interfaces lo and eth0, as far as exitwarden
+    reads them: a directory for each interface and for `all` and `default`, each with the switch
+    of ICMP redirects on."""
+    for name in INTERFACES:
+        os.makedirs(os.path.join(paths.IPV4_CONF_DIR, name))
+        with open(os.path.join(paths.IPV4_CONF_DIR, name, "send_redirects"), "w") as f:
+            f.write("1\n")
 
 # A location that is added to `paths` and not redirected above stops the run here, before any test.
 _PATHS = {name: value for name, value in vars(paths).items() if name.isupper()}
@@ -274,6 +291,7 @@ class TestCase(unittest.TestCase):
             self.fail("the harness is not in place: " + ", ".join(gaps))
         for name in _HOST_DIRS:
             _empty(os.path.join(ROOT, name))
+        _make_ipv4_conf()
         del HOST_CALLS[:]
         logger = logging.getLogger("exitwarden")
         # Cleanups run last-added first, so this one runs when every replacement that the test

@@ -67,8 +67,8 @@ class GatewayModeTest(support.TestCase):
                             "net.ipv4.conf.all.send_redirects=0", "net.ipv4.conf.default.send_redirects=0",
                             "net.ipv4.conf.*.send_redirects=0"], str(kept))
         self.check("gateway mode turns redirects off for all, default and every interface",
-                   any({"net/ipv4/conf/all/send_redirects=0", "net/ipv4/conf/default/send_redirects=0",
-                        "net/ipv4/conf/lo/send_redirects=0"} <= set(c) for c in sysctl), str(sysctl))
+                   ["sysctl", "-w"] + ["net/ipv4/conf/%s/send_redirects=0" % name for name in support.INTERFACES]
+                   in sysctl, str(sysctl))
         apply.set_ip_forward(False, log=lambda m: None)
         self.check("switching gateway mode off removes what it keeps across a reboot",
                    not os.path.exists(paths.SYSCTL_FILE))

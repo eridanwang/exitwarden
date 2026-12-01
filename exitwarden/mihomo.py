@@ -201,9 +201,9 @@ def ensure_tun(log=print) -> bool:
             f.write("tun\n")
     except OSError as e:
         log(f"Could not write the file that loads the tun module at boot: {e}")
-    ok = os.path.exists("/dev/net/tun")
+    ok = os.path.exists(paths.TUN_DEVICE_NODE)
     log("The TUN device is ready" if ok
-        else "/dev/net/tun was not found (a container may not provide it)")
+        else f"{paths.TUN_DEVICE_NODE} was not found (a container may not provide it)")
     return ok
 
 

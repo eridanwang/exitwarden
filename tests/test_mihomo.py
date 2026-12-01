@@ -42,6 +42,19 @@ class ConfigCheckTest(support.TestCase):
                        "ready", "configuration file /tmp/x/config.yaml test failed"], mihomo.messages(output))
 
 
+class TunDeviceTest(support.TestCase):
+
+    def test_tun_device(self):
+        logged = []
+        self.check("without the device node the TUN device is not ready, and the message names it",
+                   mihomo.ensure_tun(log=logged.append) is False and paths.TUN_DEVICE_NODE in logged[-1], str(logged))
+        with open(paths.TUN_MODULE_CONF) as f:
+            self.check("the tun module is loaded now and at every boot",
+                       ["modprobe", "tun"] in support.HOST_CALLS and f.read() == "tun\n")
+        open(paths.TUN_DEVICE_NODE, "w").close()
+        self.check("with the device node it is ready", mihomo.ensure_tun(log=logged.append) is True)
+
+
 class PinnedReleaseTest(support.TestCase):
 
     def test_architectures_with_a_checksum(self):

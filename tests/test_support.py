@@ -2,6 +2,7 @@
 that leaves something changed."""
 
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -24,6 +25,14 @@ class ProtectionTest(support.TestCase):
         for name, value in locations.items():
             for location in value if isinstance(value, tuple) else (value,):
                 self.assertTrue(support.inside_scratch(location), "%s = %s" % (name, location))
+
+    def test_kernel_locations_are_stand_ins(self):
+        """The kernel's IPv4 settings are a fake conf directory, and there is no TUN device."""
+        self.check("the conf directory holds all, default and two interfaces",
+                   sorted(os.listdir(paths.IPV4_CONF_DIR)) == list(support.INTERFACES)
+                   and all(os.path.isfile(os.path.join(paths.IPV4_CONF_DIR, name, "send_redirects"))
+                           for name in support.INTERFACES))
+        self.check("the TUN device node does not exist", not os.path.exists(paths.TUN_DEVICE_NODE))
 
     def test_shared_temporary_directory_has_the_mode_of_tmp(self):
         """The scratch `tmp` is world-writable with the sticky bit, like /tmp.
@@ -142,6 +151,12 @@ class AfterTestTest(support.TestCase):
         self.assertEqual((len(result.failures), result.errors), (1, []))
         self.assertIn("mode 700 on the shared temporary directory", result.failures[0][1])
         self.assertEqual(stat.S_IMODE(os.stat(support.TMP).st_mode), 0o1777)
+
+    def test_fake_conf_directory_is_made_again_for_every_test(self):
+        seen = []
+        self.result_of(lambda test: shutil.rmtree(os.path.join(paths.IPV4_CONF_DIR, "eth0")))
+        self.result_of(lambda test: seen.append(sorted(os.listdir(paths.IPV4_CONF_DIR))))
+        self.assertEqual(seen, [list(support.INTERFACES)])
 
     def test_failed_check_is_reported_and_the_checks_after_it_run(self):
         reached = []
