@@ -121,7 +121,8 @@ def put_settings(req):
 def put_webui(req):
     """PUT /api/webui: the panel's listen address, port, password and HTTPS. A changed password
     ends every session. Switching HTTPS makes the certificate when there is none, and the panel's
-    listener is made again once the answer is sent: the panel then answers at the new scheme."""
+    listener is made again once the answer is sent, and the panel answers with the scheme it was
+    switched to."""
     body = req.body()
     bind = api_input.text(body, "bind") if "bind" in body else None
     port = api_input.number(body, "port", 1, 65535) if "port" in body else None

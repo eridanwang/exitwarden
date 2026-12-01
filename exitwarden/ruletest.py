@@ -160,7 +160,7 @@ def _match(kind: str, payload: str, params: list, conn: _Connection) -> tuple:
             return None, "its range cannot be read"
         if conn.address is None:
             if conn.looked_up:
-                return None, "mihomo has looked the name up by now, and its address is not known here"
+                return None, "mihomo looked the name up at an earlier rule, and its address is not known here"
             if "no-resolve" in params:
                 return False, ""
             conn.looked_up = True

@@ -71,7 +71,7 @@ class ConfigDiffTest(PanelTest):
         st = Store()
         st.add_node(support.node(password="node-password"))
         result = configdiff.diff(st)
-        self.check("everything is new", result["changed"] and result["notes"][0] == "There is no config on disk yet"
+        self.check("every line is one that applying adds", result["changed"] and result["notes"][0] == "There is no config on disk yet"
                    and result["diff"].startswith("--- config.yaml on disk\n+++ config.yaml after applying\n"), result)
         self.check("and secrets are redacted", "node-password" not in result["diff"]
                    and st.data["settings"]["secret"] not in result["diff"]

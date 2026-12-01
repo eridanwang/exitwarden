@@ -539,8 +539,8 @@ def listen(port: int | None = None, bind: str | None = None) -> Server:
         except (OSError, RuntimeError, ValueError) as e:
             # Plain HTTP to the network would carry the password readable on the way, so the panel
             # stays on the host itself until the certificate can be had.
-            _log.error("HTTPS is switched on for the panel, but it cannot be served (%s). Until that "
-                       "is fixed the panel listens on 127.0.0.1 only, over plain HTTP.", e)
+            _log.error("HTTPS is switched on for the panel, but it cannot be served (%s). While it "
+                       "cannot, the panel listens on 127.0.0.1 only, over plain HTTP.", e)
             bind = "127.0.0.1"
     # ThreadingHTTPServer uses AF_INET (IPv4 only) unless told otherwise. For an IPv6 literal the
     # family has to be AF_INET6, or binding ('::1', port) raises gaierror and the panel does not

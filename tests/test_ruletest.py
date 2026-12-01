@@ -102,7 +102,7 @@ class NotEvaluatedTest(support.TestCase):
         self.check("each step", [(s["result"], s["note"][:30]) for s in result["steps"]] == [
             ("not evaluated", "needs geodata, not evaluated"), ("no match", ""),
             ("not evaluated", "needs geodata, not evaluated"),
-            ("not evaluated", "mihomo has looked the name up "), ("not evaluated", "depends on the program that co"),
+            ("not evaluated", "mihomo looked the name up at a"), ("not evaluated", "depends on the program that co"),
             ("match", "")], result["steps"])
         self.check("the summary says that an earlier rule may match first",
                    result["summary"] == "MATCH,PROXY matches first: the policy is PROXY, which uses node-a. "
