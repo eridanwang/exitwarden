@@ -2,7 +2,7 @@
 into it."""
 
 from tests import support
-from exitwarden import config_gen, parser
+from exitwarden import config_gen, parser, values
 
 # One node of each kind that the UDP and multiplexing settings treat differently.
 NODES = [
@@ -97,7 +97,7 @@ class SettingsTest(support.TestCase):
 
     def test_number_too_large_for_an_int(self):
         self.check("a number too large to be one is replaced by the default",
-                   config_gen._safe_int(10 ** 400, 7) == 7)
+                   values.safe_int(10 ** 400, 7) == 7)
 
     def test_header_of_the_config_file(self):
         self.check("the header of the generated config names exitwarden and the panel",

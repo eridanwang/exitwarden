@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import (apply, backup, config_gen, controller, deploy, health, host, killswitch, net,
-               notify, parser, paths, subscription)
+               notify, parser, paths, proxies, rules, subscription, values)
 from .log import setup_logging, bind_request_id, get_request_id, get_logger, read_logs
 from .store import Store, state_lock, hash_password, password_is_hashed, verify_password
 
@@ -342,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                 "subscriptions": store.data.get("subscriptions", []),
                 "sub_interval_hours": store.data.get("sub_interval_hours", 12),
                 "preset_catalog": [{"key": k, "name": v[0], "desc": v[1]}
-                                   for k, v in config_gen.RULE_PRESETS.items()],
+                                   for k, v in rules.RULE_PRESETS.items()],
                 "settings": {k: v for k, v in store.data["settings"].items()
                              if k != "secret"},
                 "webui": {"port": store.data["webui"]["port"],
@@ -376,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
             s = store.data["settings"]
             # The controller knows the nodes by their names in the config, where duplicates are
             # numbered. They are probed in parallel: dozens of nodes one after another take long.
-            names = config_gen.display_names(store.nodes_active_first())
+            names = proxies.display_names(store.nodes_active_first())
             nodes = list(store.data["nodes"])
             out = {}
             if nodes:
@@ -516,7 +516,7 @@ class Handler(BaseHTTPRequestHandler):
                 store = self._store()
                 if nid == "AUTO":
                     # The AUTO group exists only with two or more nodes in the rendered config.
-                    if len(config_gen.display_names(store.data["nodes"])) < 2:
+                    if len(proxies.display_names(store.data["nodes"])) < 2:
                         return self._err("Automatic selection needs at least two nodes")
                     store.set_auto_select(True)
                     disp = "AUTO"
@@ -527,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                     store.set_active(nid)
                     # The controller uses the node's name in the config, which is made unique and
                     # kept clear of reserved words there and can differ from the name in the state.
-                    disp = config_gen.display_names(store.nodes_active_first()).get(nid, node["name"])
+                    disp = proxies.display_names(store.nodes_active_first()).get(nid, node["name"])
                 store.save()
                 settings = dict(store.data["settings"])
             ok, info = controller.select("PROXY", disp, settings)   # network I/O, unlocked
@@ -684,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                 for r in body.get("rules") or []:
                     if isinstance(r, dict) and str(r.get("value") or "").strip():
                         try:
-                            config_gen.classify_rule(r.get("value"), r.get("type") or "auto")
+                            rules.classify_rule(r.get("value"), r.get("type") or "auto")
                         except ValueError as e:
                             return self._err(f"Rule '{str(r.get('value')).strip()}': {e}")
                 store.set_rules(body.get("rules", []))
@@ -755,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
                                          if isinstance(_v, str) else bool(_v))
                 if "kill_switch_interval" in settings:
                     settings["kill_switch_interval"] = max(
-                        5, min(3600, config_gen._safe_int(settings["kill_switch_interval"], 30)))
+                        5, min(3600, values.safe_int(settings["kill_switch_interval"], 30)))
                 store.set_settings(settings)
                 if "sub_interval_hours" in body:     # hours between subscription updates
                     h = int(body["sub_interval_hours"]) if str(body["sub_interval_hours"]).isdigit() else 12

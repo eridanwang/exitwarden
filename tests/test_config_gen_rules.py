@@ -2,7 +2,7 @@
 names, and what is left out because mihomo would reject it."""
 
 from tests import support
-from exitwarden import config_gen
+from exitwarden import config_gen, proxies, rules
 
 
 def rule_lines(value, rtype="auto", policy="PROXY"):
@@ -23,10 +23,10 @@ class RuleValueTest(support.TestCase):
                 ("ex*ple.com", "auto", ("DOMAIN-WILDCARD", "ex*ple.com")),
                 ("1.2.3.0/24", "auto", ("IP-CIDR", "1.2.3.0/24")), ("1.2.3.4", "auto", ("IP-CIDR", "1.2.3.4/32")),
                 ("CN", "geoip", ("GEOIP", "CN"))):
-            self.check(f"rule value {value!r} as {rtype}", config_gen.classify_rule(value, rtype) == want,
-                       str(config_gen.classify_rule(value, rtype)))
+            self.check(f"rule value {value!r} as {rtype}", rules.classify_rule(value, rtype) == want,
+                       str(rules.classify_rule(value, rtype)))
         self.check("IPv4-mapped IPv6 address gets /128",
-                   config_gen.classify_rule("::ffff:1.2.3.4") == ("IP-CIDR", "::ffff:1.2.3.4/128"))
+                   rules.classify_rule("::ffff:1.2.3.4") == ("IP-CIDR", "::ffff:1.2.3.4/128"))
 
     def test_value_that_cannot_be_a_rule_line_is_left_out(self):
         """A value with a comma or with whitespace gives no rule line.
@@ -42,7 +42,7 @@ class RuleValueTest(support.TestCase):
                    not any("nonode.example" in r for r in rule_lines("nonode.example", "domain-suffix", "NODE")))
 
     def test_presets_and_fallback(self):
-        self.check("presets expand in priority order", config_gen.expand_presets(["cn_direct", "ads"]) == [
+        self.check("presets expand in priority order", rules.expand_presets(["cn_direct", "ads"]) == [
             "GEOSITE,category-ads-all,REJECT", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT"])
         self.check("final policy DIRECT honoured",
                    config_gen.build_config([support.node()], [], support.settings(final="DIRECT"))["rules"][-1]
@@ -96,14 +96,14 @@ class RuleTargetTest(support.TestCase):
 
         With the map, a node that is not in it gives no line."""
         self.check("rule_to_mihomo ignores node without id2name",
-                   config_gen.rule_to_mihomo(
+                   rules.rule_to_mihomo(
                        {"value": "a.com", "type": "domain-suffix", "policy": "PROXY", "node": "f1"})
                    == "DOMAIN-SUFFIX,a.com,PROXY")
         self.check("rule_to_mihomo None on dangling",
-                   config_gen.rule_to_mihomo({"value": "a.com", "type": "domain-suffix", "node": "ghost"},
+                   rules.rule_to_mihomo({"value": "a.com", "type": "domain-suffix", "node": "ghost"},
                                              {"f1": "node-A"}, {"node-A"}) is None)
         self.check("rule_to_mihomo resolves node target",
-                   config_gen.rule_to_mihomo({"value": "a.com", "type": "domain-suffix", "node": "f1"},
+                   rules.rule_to_mihomo({"value": "a.com", "type": "domain-suffix", "node": "f1"},
                                              {"f1": "node-A"}, {"node-A"}) == "DOMAIN-SUFFIX,a.com,node-A")
 
 
@@ -125,7 +125,7 @@ class NodeNameTest(support.TestCase):
                    all(r.split(",")[1 if r.startswith("MATCH") else 2] in names | {"DIRECT", "PROXY", "REJECT"}
                        for r in cfg["rules"]), str(cfg["rules"]))
         self.check("the panel uses the same name",
-                   config_gen.display_names([front, exit_node])["f1"] == "US Los Angeles 01")
+                   proxies.display_names([front, exit_node])["f1"] == "US Los Angeles 01")
         self.check("chained socks5 exit rendered without UDP",
                    next(p for p in cfg["proxies"] if p["type"] == "socks5").get("udp") is False)
 

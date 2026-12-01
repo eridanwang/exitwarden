@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 import urllib.parse
 
-from . import config_gen, controller
+from . import config_gen, controller, values
 from . import notify as _notify          # Watchdog takes a parameter named notify
 from .log import get_logger
 from .store import Store
@@ -40,7 +40,7 @@ RETRY_SECONDS = 2                    # pause between attempts while the controll
 
 def interval(settings: dict) -> int:
     """Seconds between checks, from the `kill_switch_interval` setting."""
-    return max(MIN_INTERVAL, config_gen._safe_int(settings.get("kill_switch_interval"), 30))
+    return max(MIN_INTERVAL, values.safe_int(settings.get("kill_switch_interval"), 30))
 
 
 def _proxy(name: str, settings: dict) -> dict:

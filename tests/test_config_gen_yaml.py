@@ -2,7 +2,7 @@
 previews."""
 
 from tests import support
-from exitwarden import config_gen
+from exitwarden import config_gen, yaml_out
 
 # Names with YAML syntax in them and names of mihomo's own groups, a password with characters that
 # mean something in YAML and in URLs, and a rule value that tries to add keys of its own.
@@ -66,10 +66,10 @@ class YamlTextTest(support.TestCase):
     def test_keys(self):
         """A key is written bare only when a YAML reader takes it as plain text."""
         self.check("key ending in a newline is quoted",
-                   config_gen.to_yaml({"o": {"mode\n": "x"}}) == 'o:\n  "mode\\n": "x"',
-                   repr(config_gen.to_yaml({"o": {"mode\n": "x"}})))
+                   yaml_out.to_yaml({"o": {"mode\n": "x"}}) == 'o:\n  "mode\\n": "x"',
+                   repr(yaml_out.to_yaml({"o": {"mode\n": "x"}})))
         self.check("keys a YAML reader would retype are quoted",
-                   config_gen.to_yaml({"o": {"7": 1, "true": 2, "Host": 3}})
+                   yaml_out.to_yaml({"o": {"7": 1, "true": 2, "Host": 3}})
                    == 'o:\n  "7": 1\n  "true": 2\n  Host: 3')
 
 

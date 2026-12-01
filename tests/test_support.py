@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from tests import support
-from exitwarden import config_gen, controller, deploy, host, killswitch, log, paths, store
+from exitwarden import controller, deploy, host, killswitch, log, paths, proxies, store
 
 
 class ProtectionTest(support.TestCase):
@@ -89,13 +89,13 @@ class AfterTestTest(support.TestCase):
     def test_replacement_made_with_patch_is_undone(self):
         def body(test):
             test.patch(host, "run", None)
-            test.patch_dict(config_gen._PROXY_BUILDERS, {"hysteria2": None})
+            test.patch_dict(proxies._PROXY_BUILDERS, {"hysteria2": None})
 
-        builder = config_gen._PROXY_BUILDERS["hysteria2"]
+        builder = proxies._PROXY_BUILDERS["hysteria2"]
         result = self.result_of(body)
         self.assertEqual((result.failures, result.errors), ([], []))
         self.assertEqual(support._protection_gaps(), [])
-        self.assertIs(config_gen._PROXY_BUILDERS["hysteria2"], builder)
+        self.assertIs(proxies._PROXY_BUILDERS["hysteria2"], builder)
 
     def test_replacement_left_on_a_module_fails_the_test_and_is_undone(self):
         def body(test):
@@ -119,11 +119,11 @@ class AfterTestTest(support.TestCase):
         self.assertEqual(support._protection_gaps(), [])
 
     def test_change_left_in_a_dict_of_a_module_fails_the_test_and_is_undone(self):
-        builder = config_gen._PROXY_BUILDERS["hysteria2"]
-        result = self.result_of(lambda test: config_gen._PROXY_BUILDERS.update(hysteria2=None))
+        builder = proxies._PROXY_BUILDERS["hysteria2"]
+        result = self.result_of(lambda test: proxies._PROXY_BUILDERS.update(hysteria2=None))
         self.assertEqual((len(result.failures), result.errors), (1, []))
-        self.assertIn("contents of exitwarden.config_gen._PROXY_BUILDERS", result.failures[0][1])
-        self.assertIs(config_gen._PROXY_BUILDERS["hysteria2"], builder)
+        self.assertIn("contents of exitwarden.proxies._PROXY_BUILDERS", result.failures[0][1])
+        self.assertIs(proxies._PROXY_BUILDERS["hysteria2"], builder)
 
     def test_logging_left_set_up_fails_the_test_and_is_undone(self):
         def body(test):

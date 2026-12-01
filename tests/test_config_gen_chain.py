@@ -2,7 +2,7 @@
 that keeps UDP from leaving directly when an exit cannot carry it."""
 
 from tests import support
-from exitwarden import config_gen
+from exitwarden import config_gen, proxies
 
 # A front node, two exits that dial through it, an exit whose front does not exist and an exit
 # that names no front.
@@ -64,7 +64,7 @@ class ChainedExitTest(support.TestCase):
 
         The panel uses that name with the controller API; with another one it would switch or
         test a node that is not there."""
-        names = config_gen.display_names(SAME_NAME)
+        names = proxies.display_names(SAME_NAME)
         doc = support.pyyaml.safe_load(config_gen.render(SAME_NAME, [], support.settings()))
         exit_proxy = next(p for p in doc["proxies"] if p["type"] == "socks5")
         self.check("dialer-proxy matches display_names under dedup",
@@ -75,15 +75,15 @@ class ChainedExitTest(support.TestCase):
         """The numbers of equal names follow the node ids, not the order of the list.
 
         The panel passes the nodes with the selected one first and gets the names of the config."""
-        forward = config_gen.display_names(SAME_NAME)
-        backward = config_gen.display_names(list(reversed(SAME_NAME)))
+        forward = proxies.display_names(SAME_NAME)
+        backward = proxies.display_names(list(reversed(SAME_NAME)))
         self.check("dedup name order-independent (f2)", forward.get("f2") == backward.get("f2") == "relay #2")
 
     def test_front_that_cannot_be_built(self):
         """A front node that cannot be built takes its exit and the rules for that exit with it.
 
         mihomo rejects a config that refers to a proxy which is not there."""
-        self.patch_dict(config_gen._PROXY_BUILDERS, {"hysteria2": failing_builder})
+        self.patch_dict(proxies._PROXY_BUILDERS, {"hysteria2": failing_builder})
         cfg = config_gen.build_config([
             {"id": "f1", "type": "hysteria2", "name": "front", "server": "f.com", "port": 443, "password": "p"},
             {"id": "c1", "type": "socks5", "name": "exit", "server": "10.0.0.9", "port": 1080, "dialer_proxy": "f1"},
@@ -107,7 +107,7 @@ class UdpGuardTest(support.TestCase):
     exit cannot carry UDP, a NETWORK,udp rule ahead of the fallback gives UDP to a node that can."""
 
     def test_which_proxy_cannot_carry_udp(self):
-        incapable = config_gen.proxy_udp_incapable
+        incapable = proxies.proxy_udp_incapable
         self.check("http chain exit incapable", incapable({"type": "http", "dialer-proxy": "f"}))
         self.check("socks5 chain exit incapable (even udp:true)",
                    incapable({"type": "socks5", "dialer-proxy": "f", "udp": True}))

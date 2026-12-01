@@ -2,6 +2,10 @@
 
 Modules:
     parser        share links and subscriptions to node dictionaries, and nodes back to links
+    values        lenient conversions of stored and received values
+    yaml_out      the YAML writer for mihomo's config.yaml
+    rules         routing rules as mihomo rule lines, the always-direct ranges, the rule presets
+    proxies       nodes as entries of mihomo's proxies list
     config_gen    nodes, routing rules and settings to mihomo's config.yaml
     store         the persisted state (nodes, rules, settings) in /etc/exitwarden/state.json
     paths         the fixed locations exitwarden uses on the host

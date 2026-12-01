@@ -203,7 +203,7 @@ def self_test(store, probe_ip: bool = True) -> dict:
     # since an http exit has no such field, so the check renders the config and tests this
     # invariant.
     if running:
-        from . import config_gen
+        from . import config_gen, proxies
         _uerr = ""
         try:
             _ucfg = config_gen.build_config(
@@ -212,7 +212,7 @@ def self_test(store, probe_ip: bool = True) -> dict:
             _ucfg = {}
             _uerr = str(e)
         _incapable = [p.get("name", "?") for p in _ucfg.get("proxies", [])
-                      if config_gen.proxy_udp_incapable(p)]
+                      if proxies.proxy_udp_incapable(p)]
         _netudp = [r for r in _ucfg.get("rules", []) if r.startswith("NETWORK,udp,")]
         if not _ucfg:
             add("udp_guard", "UDP leak protection", "warn",

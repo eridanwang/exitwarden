@@ -257,7 +257,11 @@ LICENSE               MIT License
 install.sh            bootstrap script: copies the project to /opt/exitwarden and starts the wizard
 exitwarden/
   parser.py           share links and subscriptions to nodes, and nodes back to share links
-  config_gen.py       generates mihomo's config.yaml (with its own dependency-free YAML serializer)
+  values.py           lenient conversions of stored and received values
+  yaml_out.py         the dependency-free YAML writer for mihomo's config.yaml
+  rules.py            routing rules as mihomo rule lines, the always-direct ranges, the presets
+  proxies.py          nodes as mihomo proxies: a builder per protocol, transports, UDP, names
+  config_gen.py       assembles mihomo's config.yaml from the nodes, the rules and the settings
   store.py            the persisted state (/etc/exitwarden/state.json)
   paths.py            the fixed locations exitwarden uses on the host
   host.py             running commands and controlling services

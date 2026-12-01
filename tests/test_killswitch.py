@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 from tests import support
-from exitwarden import config_gen, host, killswitch, paths
+from exitwarden import config_gen, host, killswitch, paths, proxies
 
 GATE = "MATCH,%s" % config_gen.KILL_SWITCH_GROUP
 
@@ -53,7 +53,7 @@ class GateTest(support.TestCase):
 
     def test_node_with_the_name_of_the_gate_group(self):
         self.check("a node named like the gate group is renamed",
-                   config_gen.display_names([support.node(id="k1", name=config_gen.KILL_SWITCH_GROUP)])["k1"]
+                   proxies.display_names([support.node(id="k1", name=config_gen.KILL_SWITCH_GROUP)])["k1"]
                    != config_gen.KILL_SWITCH_GROUP)
 
     @support.needs_pyyaml

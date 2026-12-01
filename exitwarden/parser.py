@@ -10,8 +10,8 @@ Supported schemes:
 
 Percent-encoding is decoded, several links can be given at once (one per line), and a
 subscription that is base64 as a whole is detected and decoded. A Clash YAML subscription is
-read with yaml_lite. The result is a node dictionary, which config_gen maps to an entry of
-mihomo's `proxies` list.
+read with yaml_lite. The result is a node dictionary, which the proxies module maps to an entry
+of mihomo's `proxies` list.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _truthy(v: str) -> bool:
 def _int(v, default: int = 0) -> int:
     """Lenient conversion to int that accepts "443", "1.0", None and garbage, so that one bad
     value does not abort the parsing of a whole subscription. Values that float() takes but
-    int() cannot convert ('inf', '1e999', nan) give the default too, as in config_gen._safe_int."""
+    int() cannot convert ('inf', '1e999', nan) give the default too, as in values.safe_int."""
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -157,8 +157,8 @@ def _base_node(name: str, typ: str, host: str, port: int) -> dict:
 def _net_fields(node: dict, network: str, *,
                 ws_path="", ws_host="", grpc_sn=""):
     """Fill in the transport fields of a node. ws, httpupgrade and grpc are the transports whose
-    options config_gen emits; tcp sets nothing, and any other transport is refused, so that no
-    node carries a network without its options."""
+    options the proxies module emits; tcp sets nothing, and any other transport is refused, so
+    that no node carries a network without its options."""
     network = (network or "tcp").lower()
     if network in ("ws", "httpupgrade"):
         node["network"] = network
@@ -410,8 +410,8 @@ def _parse_tuic(link: str) -> dict:
         "password": password,
         "sni": _first(qs, "sni", "peer") or host,
         "alpn": _alpn(_first(qs, "alpn")) or ["h3"],
-        # Empty unless the link states them: config_gen supplies the defaults (bbr, native), and
-        # node_to_link writes only what was stated.
+        # Empty unless the link states them: the proxies module supplies the defaults (bbr,
+        # native), and node_to_link writes only what was stated.
         "congestion": _first(qs, "congestion_control", "congestion"),
         "udp_relay_mode": _first(qs, "udp_relay_mode"),
         # node_to_link writes allowInsecure, so it is accepted here as well (_first ignores case)
@@ -574,9 +574,9 @@ def proxy_to_node(p: dict) -> dict:
         node["plugin_opts"] = dict(po)
     if t in ("vless", "vmess", "tuic") and not node.get("uuid"):
         raise ParseError(f"The {t} proxy has no UUID")
-    # config_gen emits 'fingerprint' (the SHA-256 of the certificate, in hex) for hysteria2 only;
-    # the other protocols use client-fingerprint. Kept on their nodes, the field would suggest
-    # an effect it does not have, so only hysteria2 nodes carry it.
+    # The proxies module emits 'fingerprint' (the SHA-256 of the certificate, in hex) for
+    # hysteria2 only; the other protocols use client-fingerprint. Kept on their nodes, the field
+    # would suggest an effect it does not have, so only hysteria2 nodes carry it.
     if t != "hysteria2":
         node.pop("fingerprint", None)
     # An unquoted password, uuid or short-id that looks like a number is read from YAML as one.
@@ -622,7 +622,7 @@ def normalize_node(node: dict) -> dict:
     elif a is not None and not isinstance(a, list):
         node["alpn"] = []
     # A form or JSON may deliver these as "false" or 0. They are made real booleans:
-    # bool("false") is True, and config_gen would then get the UDP decision wrong.
+    # bool("false") is True, and the proxies module would then get the UDP decision wrong.
     for bf in ("udp", "fast_open"):
         if bf in node and not isinstance(node[bf], bool):
             node[bf] = _truthy(node[bf])
