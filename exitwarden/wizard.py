@@ -351,11 +351,12 @@ def _run_wizard():
 
     store, imported = _offer_pihy2_import(Store(), ask_first=not take_over)
     fresh = fresh or imported
-    # A deployment that exists (its mihomo service, or nodes in the state) gets the management
-    # menu first: go on with the wizard, self-test, status, restore defaults, uninstall. A mihomo
-    # binary alone is not one: placing it by hand is the documented way around a failed download.
-    # Neither is a state that was imported a moment ago, nor a pi-hy2 that is being taken over.
-    existing = os.path.exists(paths.MIHOMO_SERVICE) or bool(store.data["nodes"])
+    # A deployment that exists (exitwarden's mihomo unit, or nodes in the state) gets the
+    # management menu first: go on with the wizard, self-test, status, restore defaults,
+    # uninstall. A mihomo binary alone is not one: placing it by hand is the documented way around
+    # a failed download. Neither is a mihomo unit of the user's own, a state that was imported a
+    # moment ago, nor a pi-hy2 that is being taken over.
+    existing = deploy.deployed() or bool(store.data["nodes"])
     if existing and not imported and not take_over:
         if deploy.deployed() and installed.deployed_version() != __version__:
             _bring_up_to_date(store)
