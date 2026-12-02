@@ -93,8 +93,8 @@ minimal version of the setup by hand, step by step.
 
 Get the code onto the host in one of two ways, then run install.sh as root.
 
-**A release archive.** From the repository's Releases page, download `exitwarden-<version>.tar.gz`
-and `SHA256SUMS` into one directory, and there:
+**A release archive.** From the [Releases page](https://github.com/eridanwang/exitwarden/releases),
+download `exitwarden-<version>.tar.gz` and `SHA256SUMS` into one directory, and there:
 
 ```bash
 sha256sum -c SHA256SUMS                   # must print: exitwarden-<version>.tar.gz: OK
@@ -103,11 +103,11 @@ cd exitwarden-<version>
 sudo bash install.sh
 ```
 
-**A clone of the repository**, with the address that the repository's Code button shows:
+**A clone of the repository:**
 
 ```bash
 sudo apt install -y git                   # when git is missing
-git clone <repository-address> exitwarden
+git clone https://github.com/eridanwang/exitwarden.git
 cd exitwarden
 sudo bash install.sh
 ```
