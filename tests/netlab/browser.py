@@ -175,12 +175,19 @@ def run(url: str, steps: list, options=()) -> dict:
             name = step["name"]
             try:
                 if "wait" in step:
-                    until, values[name] = time.time() + step.get("timeout", 15), False
+                    until, values[name], error = time.time() + step.get("timeout", 15), False, None
                     while time.time() < until:
-                        if page.evaluate(step["wait"]):
-                            values[name] = True
-                            break
+                        # An expression that throws is not true yet: the first wait can run while the
+                        # browser still shows about:blank, before the navigation has committed.
+                        try:
+                            if page.evaluate(step["wait"]):
+                                values[name], error = True, None
+                                break
+                        except ValueError as e:
+                            error = e
                         time.sleep(0.25)
+                    if error is not None:
+                        raise error
                 else:
                     values[name] = page.evaluate(step["do"], step.get("timeout", 30))
             except ValueError as e:

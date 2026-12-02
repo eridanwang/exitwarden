@@ -10,9 +10,9 @@ jobs:
     # The regression suite on the newest Python the project is tested with.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Install PyYAML (cross-check only, not a runtime dependency)
@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     container: python:3.9-slim
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install PyYAML (cross-check only, not a runtime dependency)
         run: pip install pyyaml
       - name: Run the offline regression suite
@@ -35,9 +35,9 @@ jobs:
     # The panel's front end: the Node tests in tests/web/ (rule preview, form values, markup).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Run the panel's Node tests
@@ -51,7 +51,7 @@ jobs:
     # exitwarden against a real mihomo in network namespaces; see tests/netlab/run.py.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The pi-hy2 scenarios install pi-hy2 from this repository's history (git archive).
           fetch-depth: 0
