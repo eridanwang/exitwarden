@@ -52,6 +52,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The pi-hy2 scenarios install pi-hy2 from this repository's history (git archive).
+          fetch-depth: 0
       - name: Install the tools the lab uses
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping
       - name: Load the kernel modules the lab relies on
