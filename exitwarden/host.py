@@ -70,6 +70,12 @@ def package_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# The exit status of a command or service that finds a state written by a newer exitwarden
+# (EX_CONFIG). The units of the long-running services list it in RestartPreventExitStatus=, so
+# systemd does not restart them in a loop: running again changes nothing until exitwarden is
+# updated.
+EXIT_NEWER_STATE = 78
+
 # Sandboxing for exitwarden's own services (the panel, the watchdog, the subscription update).
 # They run as root and have to call systemctl, sysctl, nft and ip and write under /etc, so the
 # file system stays writable and /proc/sys too; what they never need is taken away: loading kernel
@@ -119,23 +125,6 @@ def service_action(name: str, action: str, log=print) -> subprocess.CompletedPro
 def enable_start(name: str, log=print) -> None:
     service_action(name, "enable", log)
     service_action(name, "restart", log)
-
-
-def wait_active(name: str, timeout: float = 6.0, settle: float = 1.5) -> bool:
-    """Poll `systemctl is-active` until the unit is active or `timeout` seconds have passed
-    (binding its ports after a restart takes a moment).
-    A unit of Type=simple reports active as soon as its process exists, also when that process is
-    about to exit (a port already in use, for instance). The unit therefore counts as started only
-    if it is still active `settle` seconds after it first was."""
-    import time
-    deadline = time.time() + timeout
-    while True:
-        if run(["systemctl", "is-active", name]).stdout.strip() == "active":
-            time.sleep(settle)
-            return run(["systemctl", "is-active", name]).stdout.strip() == "active"
-        if time.time() >= deadline:
-            return False
-        time.sleep(0.4)
 
 
 def service_status(name: str) -> dict:

@@ -301,18 +301,36 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
     valid_names = {p["name"] for p in built_proxies}     # what a rule may name as its target
     udp_incapable = {p["name"] for p in built_proxies if proxies.proxy_udp_incapable(p)}
     reject_udp = s.get("udp_fallback") == "reject" and bool(udp_incapable)
+    # Where UDP goes that its exit cannot carry: dropped with udp_fallback=reject; otherwise a node
+    # that carries UDP, in order of preference a UDP-native node (hysteria2, tuic) that is the front
+    # of a chained exit, any UDP-native node, a UDP-capable node (vless, vmess, ... with udp: true)
+    # that is a front, any UDP-capable node, and failing all of these REJECT, which drops the
+    # traffic but does not leak. Empty when every outbound carries UDP.
+    udp_target = ""
+    if udp_incapable:
+        fronts = {p["dialer-proxy"] for p in built_proxies if p.get("dialer-proxy")}
+        native = [p["name"] for p in built_proxies if p.get("type") in ("hysteria2", "tuic")]
+        capable = [p["name"] for p in built_proxies if not proxies.proxy_udp_incapable(p)]
+        candidates = ([n for n in native if n in fronts] + native + [n for n in capable if n in fronts]
+                      + capable)
+        udp_target = "REJECT" if reject_udp else (candidates[0] if candidates else "REJECT")
+    front_of = {p["name"]: p["dialer-proxy"] for p in built_proxies if p.get("dialer-proxy")}
 
     def udp_companion(line: str) -> list:
-        """With udp_fallback=reject, the line that drops the UDP of a rule whose exit may not
-        carry it: a rule for PROXY, whose selected exit can change at any time, or for a node
-        that cannot carry UDP. mihomo passes such UDP on to the next rule, which would let it
-        leave through another exit, or directly through a DIRECT rule further down; the line
-        right after the rule takes it first. mihomo's logic rules cannot hold a value with
-        parentheses, so such a rule has none."""
+        """The line that takes the UDP of a rule whose exit may not carry it: a rule for PROXY,
+        whose selected exit can change at any time, or for a node that cannot carry UDP. mihomo
+        passes such UDP on to the next rule, which would let it leave through another exit than
+        its TCP, or directly through a DIRECT rule further down; the line right after the rule
+        takes it first and sends it to udp_target, or for a chained exit named by the rule to
+        that exit's own front node. mihomo's logic rules cannot hold a value with parentheses, so
+        such a rule has none."""
         kind, value, target, *params = line.split(",")
-        if not reject_udp or (target != "PROXY" and target not in udp_incapable) or re.search(r"[()]", value):
+        if not udp_target or (target != "PROXY" and target not in udp_incapable) or re.search(r"[()]", value):
             return []
-        return [f"AND,(({','.join([kind, value] + params)}),(NETWORK,UDP)),REJECT"]
+        where = udp_target
+        if not reject_udp and front_of.get(target) and front_of[target] not in udp_incapable:
+            where = front_of[target]
+        return [f"AND,(({','.join([kind, value] + params)}),(NETWORK,UDP)),{where}"]
     if nodes:
         cfg["proxies"] = built_proxies
         names = [n["name"] for n in nodes]  # the caller puts the selected node first
@@ -400,43 +418,17 @@ def build_config_with_origin(nodes: list[dict], rules: list[dict], settings: dic
     if not nodes:
         # Without a usable node nothing can be proxied: go direct, or block when the kill switch is on.
         final = "REJECT" if guard else "DIRECT"
-    # UDP leak guard: when some outbound cannot carry UDP, a NETWORK,udp rule catches the UDP that
-    # would otherwise fall past MATCH into "unmatched, so DIRECT", which would expose the real
-    # public IP. mihomo passes UDP on to the next rule when a rule's proxy cannot carry it.
-    #
-    # With udp_fallback=front the rule goes in before MATCH and pins UDP to a node that can carry
-    # it. The target, in order of preference: a UDP-native node (hysteria2, tuic) that is the front
-    # of a chained exit; any UDP-native node; a UDP-capable node (vless, vmess, ... with udp: true)
-    # that is a front; any UDP-capable node; failing all of these, REJECT, which drops the traffic
-    # but does not leak. The rule is needed with final=DIRECT as well: UDP matched by a proxy rule
-    # whose exit cannot carry it would otherwise continue down to MATCH,DIRECT. Its cost there is
-    # that UDP no other rule matches goes to the chosen node instead of direct.
-    #
-    # With udp_fallback=reject that UDP is dropped, so that it never leaves through another exit
-    # than TCP (see udp_companion for the rules above). With the fallback PROXY the rule follows
-    # MATCH,PROXY: only UDP that the selected exit cannot carry passes MATCH and reaches it, and
-    # UDP that the exit carries keeps going through it. With the fallback DIRECT it precedes
-    # MATCH,DIRECT, which would take that UDP; UDP that no other rule matches is then dropped
-    # instead of going direct.
-    #
-    # A config in which every outbound carries UDP gets no such rule.
-    udp_line = ""
-    if udp_incapable:
-        if reject_udp:
-            udp_line = "NETWORK,udp,REJECT"
-        else:
-            fronts = {p["dialer-proxy"] for p in built_proxies if p.get("dialer-proxy")}
-            native = [p["name"] for p in built_proxies if p.get("type") in ("hysteria2", "tuic")]
-            capable = [p["name"] for p in built_proxies if not proxies.proxy_udp_incapable(p)]
-            target = next((n for n in native if n in fronts), None)
-            if target is None:
-                target = native[0] if native else None
-            if target is None:
-                target = next((n for n in capable if n in fronts), None)
-            if target is None and capable:
-                target = capable[0]
-            udp_line = f"NETWORK,udp,{target}" if target else "NETWORK,udp,REJECT"
-    if reject_udp and final == "PROXY":
+    # UDP leak guard: when some outbound cannot carry UDP, a NETWORK,udp rule to udp_target catches
+    # the UDP that would otherwise fall past MATCH into "unmatched, so DIRECT", which would expose
+    # the real public IP. mihomo passes UDP on to the next rule when a rule's proxy cannot carry
+    # it, MATCH included. With the fallback PROXY the rule follows MATCH,PROXY: only UDP that the
+    # selected exit cannot carry passes MATCH and reaches it, and UDP that the exit carries keeps
+    # going through it, so TCP and UDP leave through the same exit whenever they can. With the
+    # fallback DIRECT the rule precedes MATCH,DIRECT, which would take that UDP; UDP that no other
+    # rule matches then goes to udp_target (with udp_fallback=reject: is dropped) instead of
+    # direct. A config in which every outbound carries UDP gets no such rule.
+    udp_line = f"NETWORK,udp,{udp_target}" if udp_target else ""
+    if udp_line and final == "PROXY":
         rule_lines += [f"MATCH,{final}", udp_line]
     else:
         rule_lines += ([udp_line] if udp_line else []) + [f"MATCH,{final}"]

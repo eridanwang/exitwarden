@@ -165,20 +165,20 @@ def boot(ctx):
     """At boot the firewall is loaded before the network comes up, so nothing leaves ahead of mihomo."""
     lab = deployed(ctx)
     settle(lab, kill_switch=True)
-    unit = lab.pi.run(["cat", "/etc/systemd/system/exitwarden-killswitch.service"]).stdout
+    unit = lab.pi.run(["cat", "/etc/systemd/system/exitwarden-firewall.service"]).stdout
     ctx.check("the firewall unit is ordered before the network and wanted at early boot",
               "Before=network-pre.target" in unit and "DefaultDependencies=no" in unit
               and "WantedBy=sysinit.target" in unit, unit)
     enabled = {name: lab.pi.run(["systemctl", "is-enabled", name]).stdout.strip()
-               for name in ("exitwarden-killswitch", "mihomo", "exitwarden-guard", "exitwarden-web")}
+               for name in ("exitwarden-firewall", "mihomo", "exitwarden-guard", "exitwarden-web")}
     ctx.check("firewall, mihomo, watchdog and panel are enabled for boot",
               set(enabled.values()) == {"enabled"}, enabled)
     # Power off: every process ends and the kernel forgets its firewall tables, routes and devices.
-    lab.pi.sh("systemctl stop mihomo exitwarden-web exitwarden-killswitch; nft flush ruleset; ip link set eth0 down")
+    lab.pi.sh("systemctl stop mihomo exitwarden-web exitwarden-firewall; nft flush ruleset; ip link set eth0 down")
     since = lab.now()
     # Power on, in systemd's order: what is ordered before network-pre.target, then the network,
     # then the services that want the network.
-    lab.pi.sh("systemctl start exitwarden-killswitch")
+    lab.pi.sh("systemctl start exitwarden-firewall")
     lab.pi.sh(f"ip link set eth0 up; ip -6 addr replace {L.PI6}/64 dev eth0 nodad; "
               f"ip route replace default via {L.ROUTER}; ip -6 route replace default via {L.ROUTER6}")
     finish = exercise(lab)

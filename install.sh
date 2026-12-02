@@ -36,7 +36,16 @@ if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; 
 fi
 grn "python3: $(python3 --version 2>&1)"
 
-# 3. Copy the project to /opt/exitwarden
+# 3. nft (nftables), for the firewall layer: the kill switch's firewall part, the IPv6 guard and the
+#    gateway guard. Without it exitwarden runs, but every apply says that these are missing.
+if ! command -v nft >/dev/null 2>&1; then
+  ylw "nft was not found; trying to install nftables with apt"
+  if ! { apt-get update -y && apt-get install -y --no-install-recommends nftables; }; then
+    ylw "Installing nftables failed: the firewall layer is missing until nftables is installed."
+  fi
+fi
+
+# 4. Copy the project to /opt/exitwarden
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 grn "Install directory: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
@@ -56,7 +65,7 @@ else
 fi
 find "$INSTALL_DIR" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
-# 4. Create the exitwarden command
+# 5. Create the exitwarden command
 cat > "$BIN" <<EOF
 #!/bin/sh
 exec env PYTHONPATH=$INSTALL_DIR python3 -m exitwarden "\$@"
@@ -64,7 +73,7 @@ EOF
 chmod +x "$BIN"
 grn "Created the command: exitwarden (runs python3 -m exitwarden)"
 
-# 5. Start the deployment wizard, with the options this script was given
+# 6. Start the deployment wizard, with the options this script was given
 grn "Starting the deployment wizard"
 echo
 exec env PYTHONPATH="$INSTALL_DIR" python3 -m exitwarden install "$@"

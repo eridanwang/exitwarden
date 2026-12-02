@@ -134,7 +134,7 @@ class SyncTest(support.TestCase):
         self.check("the firewall rules are written and loaded",
                    os.path.exists(killswitch.rules_file())
                    and ["/usr/sbin/nft", "-f", killswitch.rules_file()] in ran)
-        with open(paths.KILLSWITCH_SERVICE) as f:
+        with open(paths.FIREWALL_SERVICE) as f:
             self.check("the firewall unit loads them before the network is up",
                        "Before=network-pre.target" in f.read())
         self.check("the watchdog starts with every start of mihomo and stops and restarts with it",
@@ -146,7 +146,7 @@ class SyncTest(support.TestCase):
                    and ["systemctl", "restart", "exitwarden-guard"] not in ran, str(ran))
         killswitch.sync(dict(on, kill_switch_firewall=False, ipv6_guard=False), log=lambda m: None)
         self.check("the firewall layer can be turned off on its own",
-                   not os.path.exists(paths.KILLSWITCH_SERVICE) and not os.path.exists(killswitch.rules_file())
+                   not os.path.exists(paths.FIREWALL_SERVICE) and not os.path.exists(killswitch.rules_file())
                    and os.path.exists(paths.GUARD_SERVICE))
         killswitch.sync(support.settings(), log=lambda m: None)
         self.check("turning the kill switch off removes its units", not os.path.exists(paths.GUARD_SERVICE))
@@ -156,3 +156,44 @@ class StatusTest(support.TestCase):
 
     def test_status_while_off(self):
         self.check("status with the kill switch off", killswitch.status(support.settings()) == {"enabled": False})
+
+
+class EnsureFirewallTest(support.TestCase):
+    """The watchdog loads the firewall table again when another program flushed it."""
+
+    def setUp(self):
+        super().setUp()
+        self.ran, self.table_there = [], True
+        self.patch(shutil, "which", lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else None)
+
+        def run(cmd, check=False, timeout=60):
+            self.ran.append(list(cmd))
+            listed = cmd[1:4] == ["list", "table", "inet"]
+            return subprocess.CompletedProcess(cmd, 0 if (not listed or self.table_there) else 1, "", "")
+        self.patch(host, "run", run)
+
+    def test_table_present_flushed_and_not_wanted(self):
+        settings = {"kill_switch": True, "kill_switch_firewall": True}
+        killswitch.load_firewall(settings, log=lambda m: None)
+        del self.ran[:]
+        self.check("a table that is there is left alone, after one look",
+                   not killswitch.ensure_firewall(settings, log=lambda m: None)
+                   and self.ran == [["/usr/sbin/nft", "list", "table", "inet", killswitch.NFT_TABLE]], self.ran)
+        self.table_there = False
+        said = []
+        self.check("a flushed table is loaded again, and the log says why",
+                   killswitch.ensure_firewall(settings, log=said.append)
+                   and ["/usr/sbin/nft", "-f", killswitch.rules_file()] in self.ran
+                   and any("flushed" in line for line in said), f"{self.ran} {said}")
+        del self.ran[:]
+        self.check("nothing is looked at when no part of the firewall is wanted",
+                   not killswitch.ensure_firewall({"kill_switch": False, "ipv6_guard": False}, log=lambda m: None)
+                   and self.ran == [], self.ran)
+
+    def test_boot_order_after_the_system_firewall(self):
+        killswitch.load_firewall({"kill_switch": True}, log=lambda m: None)
+        with open(paths.FIREWALL_SERVICE) as f:
+            unit = f.read()
+        self.check("the unit loads the table after nftables.service, whose ruleset flush would remove it",
+                   "After=local-fs.target nftables.service\n" in unit
+                   and "Before=network-pre.target mihomo.service\n" in unit, unit)

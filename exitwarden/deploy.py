@@ -110,6 +110,7 @@ Environment=PYTHONPATH={pkg}
 ExecStart={py} -m exitwarden web
 Restart=on-failure
 RestartSec=5
+RestartPreventExitStatus={host.EXIT_NEWER_STATE}
 {host.SERVICE_HARDENING}
 [Install]
 WantedBy=multi-user.target

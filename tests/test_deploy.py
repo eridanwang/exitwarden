@@ -266,10 +266,13 @@ class HardeningTest(support.TestCase):
             text = self.unit(path)
             self.check(f"{os.path.basename(path)} carries the common sandboxing",
                        host.SERVICE_HARDENING in text, text)
-        firewall = self.unit(paths.KILLSWITCH_SERVICE)
+        for path in (paths.WEBUI_SERVICE, paths.GUARD_SERVICE):
+            self.check(f"{os.path.basename(path)} is not restarted in a loop on a state of a newer format",
+                       f"RestartPreventExitStatus={host.EXIT_NEWER_STATE}\n" in self.unit(path))
+        firewall = self.unit(paths.FIREWALL_SERVICE)
         self.check("the firewall unit keeps CAP_NET_ADMIN only",
                    "CapabilityBoundingSet=CAP_NET_ADMIN\n" in firewall and "NoNewPrivileges=yes\n" in firewall, firewall)
         self.check("no unit sets ProtectHome or ProtectKernelTunables, which the services depend on",
                    all("ProtectHome" not in self.unit(p) and "ProtectKernelTunables" not in self.unit(p)
                        for p in (paths.MIHOMO_SERVICE, paths.WEBUI_SERVICE, paths.SUB_SERVICE, paths.GUARD_SERVICE,
-                                 paths.KILLSWITCH_SERVICE)))
+                                 paths.FIREWALL_SERVICE)))

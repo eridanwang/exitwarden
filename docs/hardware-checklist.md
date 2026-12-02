@@ -111,7 +111,7 @@ Do:
 
 ```bash
 systemd-analyze verify /etc/systemd/system/mihomo.service /etc/systemd/system/exitwarden-*.service /etc/systemd/system/exitwarden-sub-update.timer
-systemctl show -p NoNewPrivileges -p CapabilityBoundingSet -p RestrictAddressFamilies mihomo exitwarden-killswitch
+systemctl show -p NoNewPrivileges -p CapabilityBoundingSet -p RestrictAddressFamilies mihomo exitwarden-firewall
 grep CapBnd /proc/$(systemctl show -p MainPID --value mihomo)/status
 systemctl show -p NoNewPrivileges -p ProtectKernelModules -p ProtectClock -p RestrictAddressFamilies exitwarden-web exitwarden-guard exitwarden-sub-update
 ```
@@ -123,7 +123,7 @@ Pass:
 - mihomo has `NoNewPrivileges=yes` and exactly these capabilities: `cap_dac_override`,
   `cap_dac_read_search`, `cap_net_bind_service`, `cap_net_admin`, `cap_net_raw`,
   `cap_sys_ptrace` and `cap_sys_time`; its process shows `CapBnd: 0000000002083406`.
-- exitwarden-killswitch has `NoNewPrivileges=yes`, `cap_net_admin` only, and the address families
+- exitwarden-firewall has `NoNewPrivileges=yes`, `cap_net_admin` only, and the address families
   `AF_UNIX` and `AF_NETLINK` only.
 - The panel, the watchdog and the subscription update have `NoNewPrivileges=yes`,
   `ProtectKernelModules=yes`, `ProtectClock=yes`, and the address families `AF_UNIX`, `AF_INET`,
@@ -285,7 +285,7 @@ boots, keep reloading https://api.ipify.org on a device that uses the Pi as its 
 use gateway mode. As soon as SSH answers:
 
 ```bash
-for u in exitwarden-killswitch.service network-pre.target NetworkManager.service mihomo.service exitwarden-guard.service exitwarden-web.service; do printf '%-32s %s\n' "$u" "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$u")"; done
+for u in exitwarden-firewall.service network-pre.target NetworkManager.service mihomo.service exitwarden-guard.service exitwarden-web.service; do printf '%-32s %s\n' "$u" "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$u")"; done
 nft list table inet exitwarden | grep chain
 timedatectl show -p NTPSynchronized --value
 exitwarden status

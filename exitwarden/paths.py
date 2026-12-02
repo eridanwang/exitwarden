@@ -36,7 +36,7 @@ TUN_DEVICE_NODE = "/dev/net/tun"
 SUB_SERVICE = "/etc/systemd/system/exitwarden-sub-update.service"
 SUB_TIMER = "/etc/systemd/system/exitwarden-sub-update.timer"
 GUARD_SERVICE = "/etc/systemd/system/exitwarden-guard.service"
-KILLSWITCH_SERVICE = "/etc/systemd/system/exitwarden-killswitch.service"
+FIREWALL_SERVICE = "/etc/systemd/system/exitwarden-firewall.service"
 
 # pi-hy2 is the tool exitwarden is derived from. Its state file has the layout that
 # migrate_state reads, so an installation can be carried over. Both tools manage the one mihomo

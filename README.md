@@ -563,7 +563,7 @@ fixed addresses, and connections to them still go through the TUN device and the
 from leaving outside the proxy. It has three parts: the kill switch's (`kill_switch` with
 `kill_switch_firewall`), the IPv6 guard (`ipv6_guard` while `ipv6` is off) and the gateway guard
 (`gateway_mode`). It is loaded whenever one part is wanted, which with the defaults is every
-installation that has the `nft` command, and the unit `exitwarden-killswitch` loads it at every
+installation that has the `nft` command, and the unit `exitwarden-firewall` loads it at every
 boot, before the network comes up. Destinations of the local network, and the ranges of
 `route_exclude`, are accepted first; mihomo's own connections carry a routing mark that the
 firewall accepts; ICMP redirects from the host are dropped. An apply loads the table before mihomo
@@ -984,11 +984,11 @@ At run time:
 | `/etc/mihomo/config.yaml` | The config that exitwarden generates from the state; `config.yaml.last-good` is the one mihomo last came up with |
 | `/etc/exitwarden/state.json` | The state: nodes, subscriptions, rules, settings and the panel's access |
 | `/etc/exitwarden/installed.json` | What exitwarden installed, for uninstalling, and the version that deployed last |
-| `/etc/exitwarden/killswitch.nft` | The firewall rules that `exitwarden-killswitch.service` loads at boot |
+| `/etc/exitwarden/firewall.nft` | The firewall rules that `exitwarden-firewall.service` loads at boot |
 | `/etc/exitwarden/panel-cert.pem`, `panel-key.pem` | The panel's certificate and key, with HTTPS on |
 | `/var/log/exitwarden/exitwarden.log` | exitwarden's own log (`exitwarden logs`); the services log to the journal as well |
 | `/opt/exitwarden`, `/usr/local/bin/exitwarden` | The installed code and the command |
-| `/etc/systemd/system/` | `mihomo.service`, `exitwarden-web.service`, `exitwarden-sub-update.service` and `.timer`; with the kill switch on `exitwarden-guard.service`, and with the firewall layer `exitwarden-killswitch.service` |
+| `/etc/systemd/system/` | `mihomo.service`, `exitwarden-web.service`, `exitwarden-sub-update.service` and `.timer`; with the kill switch on `exitwarden-guard.service`, and with the firewall layer `exitwarden-firewall.service` |
 | `/etc/sysctl.d/99-exitwarden.conf` | The kernel parameters of gateway mode |
 | `/etc/modules-load.d/exitwarden-tun.conf` | Loads the tun module at boot |
 

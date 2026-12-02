@@ -75,11 +75,11 @@ class RuleTargetTest(support.TestCase):
         self.check("residential target still chained",
                    by_name.get("US-residential", {}).get("dialer-proxy") == "HK-front",
                    str(by_name.get("US-residential")))
-        # The rule that keeps UDP away from an exit that cannot carry it stays ahead of the fallback.
+        # The rule that keeps UDP away from an exit that cannot carry it follows the fallback PROXY.
         udp = [r for r in rules if r.startswith("NETWORK,udp,")]
         fallback = next(i for i, r in enumerate(rules) if r.startswith("MATCH"))
-        self.check("NETWORK,udp still before MATCH with per-domain rules",
-                   bool(udp) and rules.index(udp[0]) < fallback, str(rules))
+        self.check("NETWORK,udp follows MATCH,PROXY with per-domain rules",
+                   bool(udp) and rules.index(udp[0]) == fallback + 1, str(rules))
 
     def test_rule_names_a_node_by_its_name_in_the_config(self):
         """Two nodes with one name are numbered in the config, and a rule uses the numbered name."""

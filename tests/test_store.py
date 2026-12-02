@@ -10,7 +10,7 @@ import stat
 
 from tests import support
 from exitwarden import __main__ as cli
-from exitwarden import backup, config_gen, settings, store
+from exitwarden import backup, config_gen, host, settings, store
 
 SS_NODE = {"type": "ss", "name": "x", "server": "a.com", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"}
 
@@ -195,8 +195,9 @@ class FormatVersionTest(support.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
             cli.main(["sub", "list"])
-        self.check("the command line says so and exits non-zero",
-                   caught.exception.code == 1 and "written by a newer exitwarden" in out.getvalue(), out.getvalue())
+        self.check("the command line says so and exits with the status that stops systemd's restarts",
+                   caught.exception.code == host.EXIT_NEWER_STATE == 78
+                   and "written by a newer exitwarden" in out.getvalue(), out.getvalue())
 
 
 class RepairTest(support.TestCase):

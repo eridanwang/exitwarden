@@ -102,10 +102,10 @@ class LoadTest(support.TestCase):
         killswitch.sync(support.settings(), log=lambda m: None)
         self.check("the IPv6 guard, on by default, loads the table and its boot unit",
                    ["/usr/sbin/nft", "-f", killswitch.rules_file()] in self.ran
-                   and os.path.exists(paths.KILLSWITCH_SERVICE) and not os.path.exists(paths.GUARD_SERVICE))
+                   and os.path.exists(paths.FIREWALL_SERVICE) and not os.path.exists(paths.GUARD_SERVICE))
         killswitch.sync(support.settings(ipv6=True), log=lambda m: None)
         self.check("with no part wanted the table goes", ["/usr/sbin/nft", "delete", "table", "inet", "exitwarden"]
-                   in self.ran and not os.path.exists(paths.KILLSWITCH_SERVICE)
+                   in self.ran and not os.path.exists(paths.FIREWALL_SERVICE)
                    and not os.path.exists(killswitch.rules_file()))
 
     def test_load_while_paused(self):
@@ -116,7 +116,7 @@ class LoadTest(support.TestCase):
             paused = f.read()
         with open(killswitch.rules_file()) as f:
             full = f.read()
-        with open(paths.KILLSWITCH_SERVICE) as f:
+        with open(paths.FIREWALL_SERVICE) as f:
             unit = f.read()
         self.check("while paused the paused rules are loaded now", self.ran[0] == ["/usr/sbin/nft", "-f",
                                                                                 killswitch.paused_rules_file()]

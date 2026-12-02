@@ -572,7 +572,7 @@ def main(argv=None):
         args.func(args)
     except NewerStateError as e:          # the state is left alone; this version cannot use it
         print(e)
-        sys.exit(1)
+        sys.exit(host.EXIT_NEWER_STATE)
 
 
 if __name__ == "__main__":

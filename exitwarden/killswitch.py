@@ -38,12 +38,12 @@ def _state_file(name: str) -> str:
 
 def rules_file() -> str:
     """The firewall rules as the settings want them; the boot-time unit loads this file."""
-    return _state_file("killswitch.nft")
+    return _state_file("firewall.nft")
 
 
 def paused_rules_file() -> str:
     """The firewall rules loaded while the kill switch is paused; never loaded at boot."""
-    return _state_file("killswitch-paused.nft")
+    return _state_file("firewall-paused.nft")
 
 
 def firewall_parts(settings: dict) -> list:
@@ -168,7 +168,7 @@ def load_firewall(settings: dict | None = None, log=print) -> bool:
     unit = f"""[Unit]
 Description=exitwarden firewall (no traffic to the internet outside the proxy)
 DefaultDependencies=no
-After=local-fs.target
+After=local-fs.target nftables.service
 Wants=network-pre.target
 Before=network-pre.target mihomo.service
 
@@ -184,10 +184,24 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 [Install]
 WantedBy=sysinit.target
 """
-    if host.write_if_changed(paths.KILLSWITCH_SERVICE, unit):
+    if host.write_if_changed(paths.FIREWALL_SERVICE, unit):
         host.run(["systemctl", "daemon-reload"])
-    host.service_action("exitwarden-killswitch", "enable", log)
-    host.service_action("exitwarden-killswitch", "start", log)
+    host.service_action("exitwarden-firewall", "enable", log)
+    host.service_action("exitwarden-firewall", "start", log)
+    return True
+
+
+def ensure_firewall(settings: dict, log=print) -> bool:
+    """Load the firewall table again when it is wanted, its unit is installed, and the table is
+    gone: `systemctl restart nftables` and other tools that flush the whole ruleset remove it.
+    Returns whether it had to be loaded. Runs one nft command when the table is there."""
+    if not (os.path.exists(paths.FIREWALL_SERVICE) and firewall_wanted(settings)):
+        return False
+    nft = shutil.which("nft")
+    if not nft or host.run([nft, "list", "table", "inet", NFT_TABLE]).returncode == 0:
+        return False
+    log("Firewall: the table was gone (flushed by another program); loading it again")
+    load_firewall(settings, log)
     return True
 
 
@@ -195,12 +209,12 @@ def remove_firewall(log=print) -> None:
     """Remove the firewall table, its rules files and the unit that loads it. Does nothing, and
     runs no command, when the firewall layer was never set up."""
     files = [f for f in (rules_file(), paused_rules_file()) if os.path.exists(f)]
-    if not (os.path.exists(paths.KILLSWITCH_SERVICE) or files):
+    if not (os.path.exists(paths.FIREWALL_SERVICE) or files):
         return
-    if os.path.exists(paths.KILLSWITCH_SERVICE):
-        host.service_action("exitwarden-killswitch", "disable", log)
-        host.service_action("exitwarden-killswitch", "stop", log)
-        os.remove(paths.KILLSWITCH_SERVICE)
+    if os.path.exists(paths.FIREWALL_SERVICE):
+        host.service_action("exitwarden-firewall", "disable", log)
+        host.service_action("exitwarden-firewall", "stop", log)
+        os.remove(paths.FIREWALL_SERVICE)
         host.run(["systemctl", "daemon-reload"])
     nft = shutil.which("nft")
     if nft:
@@ -230,6 +244,7 @@ Environment=PYTHONPATH={pkg}
 ExecStart={py} -m exitwarden guard
 Restart=always
 RestartSec=5
+RestartPreventExitStatus={host.EXIT_NEWER_STATE}
 {host.SERVICE_HARDENING}
 [Install]
 WantedBy=mihomo.service
@@ -266,7 +281,7 @@ def status(settings: dict) -> dict:
             "gate": {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(guard.gate(settings), "unknown"),
             "watchdog": host.service_status("exitwarden-guard")["active"] or "unknown"}
     if "kill_switch" in firewall_parts(settings):
-        info["firewall"] = host.run(["systemctl", "is-active", "exitwarden-killswitch"]).stdout.strip() or "unknown"
+        info["firewall"] = host.run(["systemctl", "is-active", "exitwarden-firewall"]).stdout.strip() or "unknown"
     until = paused_until()
     if until:
         info["paused_until"] = until

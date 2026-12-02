@@ -108,10 +108,13 @@ class RangesTest(support.TestCase):
 
 class UdpFallbackTest(support.TestCase):
 
-    def test_front_as_it_is(self):
+    def test_front(self):
         rules = rules_of([support.node(), CHAINED])
-        self.check("front: UDP goes to the front node, ahead of the fallback",
-                   rules[-2:] == ["NETWORK,udp,US Los Angeles 01", "MATCH,PROXY"], rules)
+        self.check("front: UDP that the selected exit cannot carry goes to the front node, after the fallback",
+                   rules[-2:] == ["MATCH,PROXY", "NETWORK,udp,US Los Angeles 01"], rules)
+        rules = rules_of([support.node(), CHAINED], final="DIRECT")
+        self.check("with the fallback DIRECT the UDP rule comes first, so that UDP never falls to DIRECT",
+                   rules[-2:] == ["NETWORK,udp,US Los Angeles 01", "MATCH,DIRECT"], rules)
 
     def test_reject(self):
         nodes = [support.node(), CHAINED]
@@ -151,7 +154,16 @@ class UdpFallbackTest(support.TestCase):
         position = rules.index("AND,((DOMAIN-SUFFIX,netflix.com),(NETWORK,UDP)),REJECT")
         self.check("the added line belongs to its user rule", origin["rules"][position] == 1)
         front = rules_of([support.node(), CHAINED], user)
-        self.check("front adds no such lines", not any(r.startswith("AND") for r in front), front)
+        after = {r: front[front.index(r) + 1] for r in front if not r.startswith(("AND", "MATCH", "NETWORK"))}
+        self.check("front: a rule for PROXY is followed by one that sends its UDP to the UDP node",
+                   after["DOMAIN-SUFFIX,video.example,PROXY"]
+                   == "AND,((DOMAIN-SUFFIX,video.example),(NETWORK,UDP)),US Los Angeles 01", front)
+        self.check("front: a rule for a chained exit sends its UDP to that exit's own front node",
+                   after["DOMAIN-SUFFIX,netflix.com,home"]
+                   == "AND,((DOMAIN-SUFFIX,netflix.com),(NETWORK,UDP)),US Los Angeles 01", front)
+        self.check("front: a DIRECT rule and a rule for a node that carries UDP get none",
+                   not after["DOMAIN-SUFFIX,cn,DIRECT"].startswith("AND")
+                   and not after["DOMAIN-SUFFIX,hy.example,US Los Angeles 01"].startswith("AND"), front)
 
 
 class ExitLookupRuleTest(support.TestCase):

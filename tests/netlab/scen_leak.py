@@ -248,6 +248,47 @@ def udp_that_an_exit_cannot_carry(ctx):
     settle(lab, kill_switch=False, udp_fallback="front")
 
 
+@scenario(order=555)
+def udp_front_follows_the_selected_exit(ctx):
+    """udp_fallback=front: UDP leaves through the selected exit whenever it can, and the UDP of a rule whose exit cannot carry it never falls to a DIRECT rule."""
+    lab = deployed(ctx)
+    settle(lab, kill_switch=False, udp_fallback="front")
+    exit_id = add_chained_exit(lab)
+    added = lab.panel("POST", "/api/nodes", {"text": node_link(L.NODE_B, "node-b")})
+    second = added["body"]["added"][0]["id"]
+    try:
+        lab.panel("POST", "/api/active", {"id": second})
+        def settle_through(node, name="site.test"):
+            lab.wait(lambda: lab.through(node, name), f"traffic to {name} through the selected node",
+                     lab.snapshot, timeout=60)
+        lab.panel("POST", "/api/apply")
+        settle_through(L.NODE_B)
+        since = lab.now()
+        seen = lab.pi.probe("udp", L.SITE, 9000)
+        ctx.check("with a chained exit in the list and node-b selected, UDP leaves through node-b, like TCP",
+                  seen.get("peer") == L.NODE_B, seen)
+        lab.panel("POST", "/api/active", {"id": exit_id})
+        lab.panel("PUT", "/api/rules", {"rules": [{"value": "udp.test", "type": "domain", "policy": "PROXY"},
+                                                  {"value": "test", "type": "domain-suffix", "policy": "DIRECT"}]})
+        lab.configure(final="DIRECT")
+        settle_through(L.EXIT, "udp.test")
+        seen = lab.pi.probe("http", "http://udp.test/")
+        ctx.check("the chained exit selected: a rule for PROXY sends its TCP through the exit",
+                  seen.get("peer") == L.EXIT, seen)
+        seen = lab.pi.probe("udp", "udp.test", 9000)
+        ctx.check("and its UDP, which the exit cannot carry, through the exit's front node instead of the DIRECT "
+                  "rule below it", seen.get("peer") == L.NODE_A, seen)
+        direct = [h for h in direct_traffic(lab, since) if h.get("service") == "udp"]
+        ctx.check("no UDP arrived straight from home", not direct, summary(direct))
+    finally:
+        lab.panel("POST", "/api/active", {"id": node_id(lab, "node-a")})
+        lab.panel("PUT", "/api/rules", {"rules": [{"value": "cn", "type": "domain-suffix", "policy": "DIRECT"}]})
+        lab.configure(final="PROXY")
+        for node in (exit_id, second):
+            lab.panel("DELETE", f"/api/nodes/{node}")
+    settle(lab, kill_switch=False)
+
+
 @scenario(order=560)
 def ranges_that_bypass_the_proxy(ctx):
     """route_exclude: an office network is reached directly in every state, and nothing else is."""

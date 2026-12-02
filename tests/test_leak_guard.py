@@ -342,4 +342,4 @@ class CommandTest(support.TestCase):
         code, out = self.run_cli("killswitch", "resume")
         self.check("resuming without a pause fails with the reason",
                    code == 1 and out == "The kill switch is not paused\n", out)
-        self.check("the unit of the firewall is not touched", not os.path.exists(paths.KILLSWITCH_SERVICE))
+        self.check("the unit of the firewall is not touched", not os.path.exists(paths.FIREWALL_SERVICE))

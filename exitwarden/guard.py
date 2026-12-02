@@ -255,7 +255,7 @@ def pause(settings: dict, minutes: int, log=print) -> tuple[bool, str]:
     minutes = int(minutes)
     old = "paused" if killswitch.paused_until() else STATES.get(gate(settings), "unknown")
     until = killswitch.set_pause(minutes)
-    if (os.path.exists(paths.KILLSWITCH_SERVICE) and "kill_switch" in killswitch.firewall_parts(settings)
+    if (os.path.exists(paths.FIREWALL_SERVICE) and "kill_switch" in killswitch.firewall_parts(settings)
             and not killswitch.load_firewall(settings, log)):
         killswitch.clear_pause()
         killswitch.load_firewall(settings, log)
@@ -275,7 +275,7 @@ def resume(settings: dict, reason: str = "Resumed by the user", log=print) -> tu
     if not killswitch.pause_record():
         return False, "The kill switch is not paused"
     killswitch.clear_pause()
-    if os.path.exists(paths.KILLSWITCH_SERVICE) and killswitch.firewall_wanted(settings):
+    if os.path.exists(paths.FIREWALL_SERVICE) and killswitch.firewall_wanted(settings):
         killswitch.load_firewall(settings, log)
     killswitch.record_gate("paused", STATES.get(gate(settings), "unknown"), reason)
     return True, ("The kill switch is on again: its firewall part is loaded, and the watchdog moves "
@@ -288,6 +288,10 @@ def run(sleep=time.sleep) -> None:
     dog = Watchdog()
     while True:
         settings = Store().data["settings"]
+        try:
+            killswitch.ensure_firewall(settings, log=_log.warning)
+        except Exception:
+            _log.exception("checking the firewall table failed")
         if not settings.get("kill_switch"):
             sleep(interval(settings))
             continue

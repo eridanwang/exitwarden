@@ -402,7 +402,8 @@ def self_test(store, probe_ip: bool = True) -> dict:
     # Geodata is needed only when GEOIP or GEOSITE rules are in use. mihomo downloads it by itself
     # while it runs (through the proxy), so it can be missing before the first deployment.
     try:
-        uses_geo = ("GEOIP," in store.render_config() or "GEOSITE," in store.render_config())
+        rendered = store.render_config()
+        uses_geo = "GEOIP," in rendered or "GEOSITE," in rendered
         geo_files = [f for f in ("geoip.metadb", "geosite.dat", "GeoIP.dat", "GeoSite.dat", "country.mmdb")
                      if os.path.exists(os.path.join(paths.MIHOMO_DIR, f))]
         if not uses_geo:

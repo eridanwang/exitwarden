@@ -121,9 +121,8 @@ class UdpGuardTest(support.TestCase):
         udp = [r for r in rules if r.startswith("NETWORK,udp,")]
         self.check("chained exit emits NETWORK,udp", bool(udp), str(rules))
         self.check("NETWORK,udp targets front node", bool(udp) and udp[0] == "NETWORK,udp,front", str(udp))
-        self.check("NETWORK,udp precedes MATCH",
-                   bool(udp) and rules.index(udp[0]) < rules.index(next(r for r in rules if r.startswith("MATCH"))),
-                   str(rules))
+        self.check("NETWORK,udp follows MATCH,PROXY, so UDP that the selected exit carries keeps using it",
+                   bool(udp) and rules.index(udp[0]) == rules.index("MATCH,PROXY") + 1, str(rules))
 
     @support.needs_pyyaml
     def test_config_with_the_udp_rule_is_yaml(self):

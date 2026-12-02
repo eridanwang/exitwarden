@@ -17,7 +17,7 @@ import lab as L
 
 LAB = L.LAB
 _MODULES = ("scen_configs", "scen_deploy", "scen_killswitch", "scen_network", "scen_panel", "scen_leak",
-            "scen_reliability", "scen_panel2", "scen_lab")
+            "scen_reliability", "scen_panel2", "scen_lab", "scen_publish")
 _SCENARIOS = {}                           # order -> scenario
 
 

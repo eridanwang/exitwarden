@@ -222,7 +222,7 @@ class ApplyTest(support.TestCase):
         self.check("switching off removes the firewall table before mihomo loads the config",
                    ok and events.index("nft delete table inet exitwarden") < events.index(RELOAD), str(events))
         self.check("switching off removes the units and the gate",
-                   not os.path.exists(paths.GUARD_SERVICE) and not os.path.exists(paths.KILLSWITCH_SERVICE)
+                   not os.path.exists(paths.GUARD_SERVICE) and not os.path.exists(paths.FIREWALL_SERVICE)
                    and GATE not in config_on_disk())
 
 

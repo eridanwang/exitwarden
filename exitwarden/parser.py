@@ -25,10 +25,10 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import math
 import re
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
+from . import values
 from .proxies import TRANSPORTS
 
 
@@ -44,18 +44,6 @@ _SCHEMES = ("hysteria2://", "hy2://", "vless://", "vmess://",
 # ---------------------------------------------------------------- helpers
 def _truthy(v: str) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
-
-
-def _int(v, default: int = 0) -> int:
-    """Lenient conversion to int that accepts "443", "1.0", None and garbage, so that one bad
-    value does not abort the parsing of a whole subscription. Values that float() takes but
-    int() cannot convert ('inf', '1e999', nan), and integers too large for float(), give the
-    default too, as in values.safe_int."""
-    try:
-        f = float(v)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return int(f) if math.isfinite(f) else default
 
 
 def _normalize_fingerprint(v: str) -> str:
@@ -280,7 +268,7 @@ def _parse_vmess(link: str) -> dict:
     if not isinstance(j, dict):   # JSON but not an object: j.get() below would raise AttributeError
         raise ParseError("The VMess link is not base64 of a JSON object")
     host = j.get("add", "")
-    port = _int(j.get("port"), 443)
+    port = values.safe_int(j.get("port"), 443)
     if not host:
         raise ParseError("The VMess link has no server address")
     # `type` is the header type, which counts on TCP only.
@@ -292,7 +280,7 @@ def _parse_vmess(link: str) -> dict:
     node = _base_node(str(j.get("ps", "")), "vmess", host, port)
     node.update({
         "uuid": str(j.get("id", "")),
-        "alter_id": _int(j.get("aid"), 0),
+        "alter_id": values.safe_int(j.get("aid"), 0),
         "cipher": j.get("scy") or "auto",
         "tls": str(j.get("tls", "")).lower() in ("tls", "true", "1"),
         "sni": j.get("sni") or "",
@@ -566,7 +554,7 @@ def proxy_to_node(p: dict) -> dict:
         server = server[1:-1]            # [::1] -> ::1; node_to_link adds the brackets itself
     if not server:
         raise ParseError("The server address is missing")
-    node = _base_node(str(p.get("name") or server), t, server, _int(p.get("port"), 443))
+    node = _base_node(str(p.get("name") or server), t, server, values.safe_int(p.get("port"), 443))
 
     for src, dst in _MIHOMO_FIELD_MAP.items():
         if p.get(src) not in (None, ""):
@@ -611,7 +599,7 @@ def proxy_to_node(p: dict) -> dict:
     # alterId may be a string or garbage in the YAML. It is made an int here with _int, like the
     # port, so that the node carries a clean number.
     if "alter_id" in node:
-        node["alter_id"] = _int(node["alter_id"], 0)
+        node["alter_id"] = values.safe_int(node["alter_id"], 0)
     return node
 
 
@@ -682,9 +670,9 @@ def normalize_node(node: dict) -> dict:
             # A lone surrogate (from a "\ud83d"-style JSON escape) cannot be written as UTF-8.
             node[f] = node[f].encode("utf-8", "replace").decode("utf-8")
     if "port" in node:
-        node["port"] = _int(node.get("port"), 443)
+        node["port"] = values.safe_int(node.get("port"), 443)
     if "alter_id" in node:
-        node["alter_id"] = _int(node["alter_id"], 0)
+        node["alter_id"] = values.safe_int(node["alter_id"], 0)
     a = node.get("alpn")
     if isinstance(a, str):
         node["alpn"] = _alpn(a)
