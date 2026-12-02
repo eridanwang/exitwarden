@@ -74,11 +74,14 @@ minimal version of the setup by hand, step by step.
 ## Requirements
 
 - A Linux host with systemd, the TUN driver (`/dev/net/tun`) and root access. A Raspberry Pi with
-  Raspberry Pi OS is the main target.
+  Raspberry Pi OS is the main target: the unit tests and the network lab run on a Raspberry Pi 5
+  with Raspberry Pi OS based on Debian 13 (arm64, Python 3.13, nftables 1.1).
+  [`docs/hardware-checklist.md`](docs/hardware-checklist.md) lists what only real hardware shows.
 - Python 3.9 or later. install.sh installs `python3` with apt when there is none.
-- The `nft` command (nftables), for the firewall layer. Without it applying says so: the kill
-  switch's watchdog still works, but nothing keeps traffic from leaving while mihomo is not
-  running, and the IPv6 guard and the gateway guard are missing.
+- The `nft` command (nftables), for the firewall layer. install.sh installs `nftables` with apt
+  when there is none. Without it applying says so: the kill switch's watchdog still works, but
+  nothing keeps traffic from leaving while mihomo is not running, and the IPv6 guard and the
+  gateway guard are missing.
 - The `openssl` command, for HTTPS in the panel.
 - mihomo, which the wizard downloads: v1.19.27 for arm64, amd64, armv7, armv6 or 386, checked
   against its built-in SHA-256. A binary that you place at `/usr/local/bin/mihomo` yourself is
@@ -88,14 +91,32 @@ minimal version of the setup by hand, step by step.
 
 ## Quick start
 
-On the host, as root, in a copy of this repository or in an unpacked release archive:
+Get the code onto the host in one of two ways, then run install.sh as root.
+
+**A release archive.** From the repository's Releases page, download `exitwarden-<version>.tar.gz`
+and `SHA256SUMS` into one directory, and there:
 
 ```bash
+sha256sum -c SHA256SUMS                   # must print: exitwarden-<version>.tar.gz: OK
+tar -xzf exitwarden-<version>.tar.gz
+cd exitwarden-<version>
 sudo bash install.sh
 ```
 
-install.sh copies the project to `/opt/exitwarden`, creates the `exitwarden` command and starts
-the wizard, which takes you through these steps:
+**A clone of the repository**, with the address that the repository's Code button shows:
+
+```bash
+sudo apt install -y git                   # when git is missing
+git clone <repository-address> exitwarden
+cd exitwarden
+sudo bash install.sh
+```
+
+install.sh checks for `python3` and `nft` and installs what is missing with apt, copies the
+project to `/opt/exitwarden`, creates the `exitwarden` command and starts the wizard. The
+directory that you ran it from is not used afterwards: delete it, or keep the clone to update with
+`git pull` (see [Updating](#updating-exitwarden-and-mihomo)). The wizard takes you through these
+steps:
 
 1. **Nodes**: a subscription URL, share links (one per line, as many as you like), or both. The
    links are parsed and shown for you to confirm. When there is a link to start with, the
@@ -569,6 +590,14 @@ boot, before the network comes up. Destinations of the local network, and the ra
 firewall accepts; ICMP redirects from the host are dropped. An apply loads the table before mihomo
 loads a config. `nft list table inet exitwarden` shows it.
 
+The table lives beside the rules of other programs, but a program that flushes the whole ruleset
+removes it too: `systemctl restart nftables`, for one, loads `/etc/nftables.conf`, which starts
+with `flush ruleset`. At boot `exitwarden-firewall` loads the table after `nftables.service` for
+that reason. With the kill switch on, its watchdog loads the table again at its next check (30
+seconds with the default `kill_switch_interval`) and logs that it did; otherwise `sudo systemctl
+restart exitwarden-firewall`, or an apply, loads it again. The leak self-test reports a missing
+part.
+
 **IPv6 guard.** While IPv6 is not proxied (`ipv6` off, the default), mihomo answers no AAAA
 queries, and the guard rejects the IPv6 packets that this host sends or forwards to anything but
 loopback, unique local (fc00::/7), link-local and multicast addresses: a program that connects to
@@ -743,8 +772,16 @@ archive:
 
 ```bash
 sha256sum -c SHA256SUMS            # next to the archive
-tar xzf exitwarden-<version>.tar.gz
+tar -xzf exitwarden-<version>.tar.gz
 cd exitwarden-<version>
+sudo bash install.sh
+```
+
+With a clone of the repository:
+
+```bash
+cd exitwarden                      # the clone
+git pull
 sudo bash install.sh
 ```
 
@@ -1067,10 +1104,12 @@ GitHub's releases API and downloads (from the lab's copy of the pinned release),
 mirror. The home router forwards a port to the machine under test. exitwarden is installed there
 with `install.sh` and the wizard; the scenarios then check routing, a node of every protocol and
 transport, the kill switch (a node that stops answering; mihomo stopped, restarting, crashed;
-boot), gateway mode, IPv6, Cloudflare Tunnel coexistence, chained exits, subscriptions, each part
+boot; a flush of the whole ruleset), gateway mode, IPv6, Cloudflare Tunnel coexistence, chained exits, subscriptions, each part
 of leak protection, reloads and rollbacks, HTTPS and sessions, the panel's tools and the panel in a
 headless Chromium, inbound connections, backup and restore, mihomo's download, verification and
-update, uninstalling, the deployment from a backup and the takeover from pi-hy2. A full run takes
+update, uninstalling, the deployment from a backup, the takeover from pi-hy2, the update of a host
+that an earlier version deployed, and a new user's first deployment from a release archive and
+from a git clone, through to the clean machine that `uninstall --purge` leaves. A full run takes
 about nine minutes on a Raspberry Pi 5.
 
 ```bash

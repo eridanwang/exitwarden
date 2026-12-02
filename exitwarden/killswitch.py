@@ -188,7 +188,14 @@ WantedBy=sysinit.target
         host.run(["systemctl", "daemon-reload"])
     host.service_action("exitwarden-firewall", "enable", log)
     host.service_action("exitwarden-firewall", "start", log)
+    _remove_killswitch_unit(log)
     return True
+
+
+def table_loaded() -> bool:
+    """Whether the firewall table is in the kernel's ruleset now."""
+    nft = shutil.which("nft")
+    return bool(nft) and host.run([nft, "list", "table", "inet", NFT_TABLE]).returncode == 0
 
 
 def ensure_firewall(settings: dict, log=print) -> bool:
@@ -197,20 +204,37 @@ def ensure_firewall(settings: dict, log=print) -> bool:
     Returns whether it had to be loaded. Runs one nft command when the table is there."""
     if not (os.path.exists(paths.FIREWALL_SERVICE) and firewall_wanted(settings)):
         return False
-    nft = shutil.which("nft")
-    if not nft or host.run([nft, "list", "table", "inet", NFT_TABLE]).returncode == 0:
+    if not shutil.which("nft") or table_loaded():
         return False
     log("Firewall: the table was gone (flushed by another program); loading it again")
     load_firewall(settings, log)
     return True
 
 
+def _remove_killswitch_unit(log) -> None:
+    """Take away the firewall's unit and rules files as exitwarden 0.4.0 and earlier named them
+    (exitwarden-killswitch.service, killswitch.nft, killswitch-paused.nft): left in place, that
+    unit would load its own rules at boot next to exitwarden-firewall, and after an uninstall
+    without it. The unit is disabled and removed without being stopped: its ExecStop deletes the
+    table `inet exitwarden`, the one that exitwarden-firewall loads."""
+    for name in ("killswitch.nft", "killswitch-paused.nft"):
+        if os.path.exists(_state_file(name)):
+            os.remove(_state_file(name))
+    if not os.path.exists(paths.KILLSWITCH_SERVICE):
+        return
+    host.service_action("exitwarden-killswitch", "disable", log)
+    os.remove(paths.KILLSWITCH_SERVICE)
+    host.run(["systemctl", "daemon-reload"])
+    log("Firewall: removed exitwarden-killswitch.service; exitwarden-firewall.service loads the table now")
+
+
 def remove_firewall(log=print) -> None:
     """Remove the firewall table, its rules files and the unit that loads it. Does nothing, and
     runs no command, when the firewall layer was never set up."""
     files = [f for f in (rules_file(), paused_rules_file()) if os.path.exists(f)]
-    if not (os.path.exists(paths.FIREWALL_SERVICE) or files):
+    if not (os.path.exists(paths.FIREWALL_SERVICE) or os.path.exists(paths.KILLSWITCH_SERVICE) or files):
         return
+    _remove_killswitch_unit(log)
     if os.path.exists(paths.FIREWALL_SERVICE):
         host.service_action("exitwarden-firewall", "disable", log)
         host.service_action("exitwarden-firewall", "stop", log)
@@ -281,7 +305,9 @@ def status(settings: dict) -> dict:
             "gate": {guard.OPEN: "open", guard.BLOCKED: "blocked"}.get(guard.gate(settings), "unknown"),
             "watchdog": host.service_status("exitwarden-guard")["active"] or "unknown"}
     if "kill_switch" in firewall_parts(settings):
-        info["firewall"] = host.run(["systemctl", "is-active", "exitwarden-firewall"]).stdout.strip() or "unknown"
+        state = host.run(["systemctl", "is-active", "exitwarden-firewall"]).stdout.strip() or "unknown"
+        # A flush of the whole ruleset removes the table and leaves the oneshot unit active.
+        info["firewall"] = "table missing" if state == "active" and not table_loaded() else state
     until = paused_until()
     if until:
         info["paused_until"] = until

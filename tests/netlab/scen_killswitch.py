@@ -7,7 +7,7 @@ import json
 import time
 
 import lab as L
-from common import deployed, disturb, exercise, settle, summary
+from common import deployed, disturb, exercise, settle, start_mihomo, stop_mihomo, summary
 from scenarios import scenario
 
 
@@ -86,6 +86,44 @@ def kill_switch_firewall(ctx):
     ctx.check("after mihomo is started again, traffic flows through the node", True)
     ctx.check("and the watchdog runs again, started along with mihomo",
               lab.kill_switch().get("watchdog") == "active", lab.kill_switch())
+
+
+@scenario(order=105)
+def firewall_table_flushed_by_another_program(ctx):
+    """A flush of the whole ruleset removes the firewall table; the status says so, and the watchdog loads it again."""
+    lab = deployed(ctx)
+    lab.configure(kill_switch=True, kill_switch_interval=5)
+    lab.wait(lambda: lab.gate() == "open", "the gate to open", timeout=60)
+
+    def table() -> str:
+        listed = lab.pi.run(["nft", "list", "table", "inet", "exitwarden"])
+        return listed.stdout if listed.returncode == 0 else ""
+
+    # The watchdog is stopped for the first flush, so that it cannot load the table again before
+    # the status has been read.
+    lab.pi.run(["systemctl", "stop", "exitwarden-guard"])
+    flushed = lab.pi.run(["nft", "flush", "ruleset"])
+    ctx.check("another program flushes the whole ruleset", flushed.returncode == 0 and not table(), flushed.stderr)
+    ctx.check("the status reports the firewall's table as missing while its unit is still active",
+              lab.kill_switch().get("firewall") == "table missing", lab.kill_switch())
+    lab.pi.run(["systemctl", "start", "exitwarden-guard"])
+    lab.wait(lambda: table(), "the table to be loaded again", lambda: lab.unit_log("exitwarden-guard"), timeout=30)
+    ctx.check("the watchdog loads the table again, with the kill switch's chain", "chain kill_switch" in table(),
+              table())
+    ctx.check("and its log says why", "the table was gone" in lab.unit_log("exitwarden-guard"),
+              lab.unit_log("exitwarden-guard"))
+    ctx.check("the status reports the firewall active again", lab.kill_switch().get("firewall") == "active",
+              lab.kill_switch())
+    lab.pi.run(["nft", "flush", "ruleset"])
+    began = time.monotonic()
+    lab.wait(lambda: table(), "the table to be loaded again", lambda: lab.unit_log("exitwarden-guard"), timeout=30)
+    ctx.check("flushed while the watchdog runs, the table is back within the watchdog's interval of 5 seconds",
+              time.monotonic() - began < 8, f"{time.monotonic() - began:.1f} s")
+    stop_mihomo(lab)
+    seen = lab.pi.probe("http", f"http://{L.SITE}/", "--timeout", 3)
+    ctx.check("with mihomo stopped, the table that came back blocks a site", seen.get("ok") is False, seen)
+    start_mihomo(lab)
+    lab.wait(lambda: lab.through(L.NODE_A), "traffic through node-a again", lambda: lab.unit_log("mihomo"), timeout=60)
 
 
 @scenario(order=110)

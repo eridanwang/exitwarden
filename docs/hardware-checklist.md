@@ -48,7 +48,7 @@ Do:
 
 ```bash
 sha256sum -c SHA256SUMS
-tar xzf exitwarden-<version>.tar.gz
+tar -xzf exitwarden-<version>.tar.gz
 cd exitwarden-<version>
 bash install.sh
 ```
@@ -159,6 +159,17 @@ Pass: each service is `active` again (each one is started again 5 seconds after 
 and the panel after a failure, the watchdog whenever it ends); mihomo's restart count is at least
 1; the watch loop shows a gap of a few seconds and never a home address; `exitwarden status` shows
 the kill switch's gate open, the watchdog active and the firewall active.
+
+A firewall table that another program removed. Do, with the kill switch on:
+
+```bash
+nft delete table inet exitwarden; sleep 40
+nft list table inet exitwarden | grep -c chain
+journalctl -u exitwarden-guard --since "-2 min" -o cat | grep 'table was gone'
+```
+
+Pass: the table is back with its chains (the count is not 0), and the watchdog's log says that it
+loaded it again.
 
 ## 4. A real ISP with IPv6 (5 minutes)
 
@@ -285,7 +296,7 @@ boots, keep reloading https://api.ipify.org on a device that uses the Pi as its 
 use gateway mode. As soon as SSH answers:
 
 ```bash
-for u in exitwarden-firewall.service network-pre.target NetworkManager.service mihomo.service exitwarden-guard.service exitwarden-web.service; do printf '%-32s %s\n' "$u" "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$u")"; done
+for u in nftables.service exitwarden-firewall.service network-pre.target NetworkManager.service mihomo.service exitwarden-guard.service exitwarden-web.service; do printf '%-32s %s\n' "$u" "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$u")"; done
 nft list table inet exitwarden | grep chain
 timedatectl show -p NTPSynchronized --value
 exitwarden status
@@ -304,7 +315,8 @@ Pass:
 
 - The firewall unit's time is lower than those of `network-pre.target`, the network service and
   mihomo, and mihomo's is lower than those of the watchdog and the panel: the firewall is in place
-  before the network comes up.
+  before the network comes up. When `nftables.service` is enabled, its time is lower than the
+  firewall unit's (it prints 0 when the service is not enabled).
 - The table `inet exitwarden` is loaded with its chains.
 - The clock is synchronized (`yes`) within a few minutes: NTP gets through while mihomo is not
   running yet.

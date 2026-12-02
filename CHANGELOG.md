@@ -3,6 +3,60 @@
 The releases of exitwarden, newest first. Each entry lists what changed for someone who
 uses or deploys it.
 
+## 0.5.0
+
+This version is ready for a first deployment from GitHub on a Raspberry Pi with Raspberry Pi OS:
+install.sh installs nftables when it is missing, and the README's quick start shows how to get the
+code. The firewall table survives a flush of the ruleset by another program, and the UDP fallback
+`front` keeps UDP on the selected exit.
+
+**Before you update**
+
+- **How to update.** Run the `install.sh` of this version: in its unpacked release archive, or in
+  your clone after `git pull`. On a deployed host the wizard puts this version into effect first;
+  0 leaves its menu.
+- **The firewall's unit is `exitwarden-firewall.service`**, and its rules files are
+  `/etc/exitwarden/firewall.nft` and `firewall-paused.nft`. Putting this version into effect
+  disables and removes `exitwarden-killswitch.service` and the files `killswitch.nft` and
+  `killswitch-paused.nft`; commands or scripts of your own that name the unit need the new name.
+- **A state of a newer format** makes the commands exit with status 78 instead of 1.
+
+**Changed**
+
+- **install.sh installs nftables** with apt when the `nft` command is missing, and goes on with a
+  warning when that fails: without nft the firewall layer, the IPv6 guard included, is missing.
+- **UDP fallback `front`.** UDP leaves through the selected exit whenever that exit can carry it,
+  like TCP. A rule whose exit cannot carry UDP sends its UDP to a node that can, and for a chained
+  exit to its own front node, so that it never falls to a DIRECT rule further down.
+- **The firewall loads after `nftables.service`** at boot: that service's `flush ruleset` would
+  otherwise remove the table where the system's own nftables rules are enabled.
+- **A missing table is reported.** With the kill switch on, `exitwarden status`, the panel and the
+  self-test say "firewall table missing" when the firewall's unit is active but its table is not
+  loaded; the leak self-test names the missing parts with the kill switch off too.
+- **The README's quick start** shows both ways to get the code, a release archive checked with
+  `sha256sum -c` or a git clone, and the update by `git pull`.
+- **The panel's pause control** for the kill switch is laid out on one line.
+
+**New**
+
+- **The kill switch's watchdog loads the firewall table again** at its next check when another
+  program removed it, for example `systemctl restart nftables`, and logs that it did.
+
+**Fixed**
+
+- **UDP fallback `front`** sent UDP through a chained exit's front node also while another node,
+  one that carries UDP, was selected; and the UDP of a rule whose exit cannot carry it fell to a
+  later DIRECT rule and left with the host's own address. The lab showed both.
+- **A state written by a newer exitwarden** made systemd restart the panel and the watchdog every
+  5 seconds without end. Their units list the new exit status in `RestartPreventExitStatus=`.
+
+**Development**
+
+- The network lab deploys from a release archive made with `git archive` and from a git clone on a
+  machine that never had exitwarden, mihomo downloaded and verified in the first case, and checks
+  the clean machine after `uninstall --purge`. It also covers the update of a host that 0.4.0
+  deployed, the UDP fallback `front` with a chained exit, and a flush of the whole ruleset.
+
 ## 0.4.0
 
 This version closes the ways traffic could still leave outside the proxy, applies a changed config

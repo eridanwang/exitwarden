@@ -190,6 +190,22 @@ class EnsureFirewallTest(support.TestCase):
                    not killswitch.ensure_firewall({"kill_switch": False, "ipv6_guard": False}, log=lambda m: None)
                    and self.ran == [], self.ran)
 
+    def test_status_tells_a_missing_table(self):
+        from exitwarden import guard
+        self.patch(guard, "gate", lambda settings: guard.OPEN)
+        inner = host.run
+
+        def run(cmd, check=False, timeout=60):
+            if cmd[:2] == ["systemctl", "is-active"]:
+                return subprocess.CompletedProcess(cmd, 0, "active\n", "")
+            return inner(cmd, check, timeout)
+        self.patch(host, "run", run)
+        settings = {"kill_switch": True}
+        self.check("a loaded table: the firewall is active", killswitch.status(settings)["firewall"] == "active")
+        self.table_there = False
+        self.check("a table that a flush removed is reported, although its oneshot unit is still active",
+                   killswitch.status(settings)["firewall"] == "table missing")
+
     def test_boot_order_after_the_system_firewall(self):
         killswitch.load_firewall({"kill_switch": True}, log=lambda m: None)
         with open(paths.FIREWALL_SERVICE) as f:
@@ -197,3 +213,47 @@ class EnsureFirewallTest(support.TestCase):
         self.check("the unit loads the table after nftables.service, whose ruleset flush would remove it",
                    "After=local-fs.target nftables.service\n" in unit
                    and "Before=network-pre.target mihomo.service\n" in unit, unit)
+
+
+class KillswitchUnitTest(support.TestCase):
+    """A host that exitwarden 0.4.0 or earlier deployed has the firewall's unit under the kill
+    switch's name, exitwarden-killswitch.service, with the rules files killswitch.nft and
+    killswitch-paused.nft."""
+
+    def setUp(self):
+        super().setUp()
+        self.ran = []
+        self.patch(shutil, "which", lambda name, *a, **k: "/usr/sbin/nft" if name == "nft" else None)
+
+        def run(cmd, check=False, timeout=60):
+            self.ran.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        self.patch(host, "run", run)
+        os.makedirs(os.path.dirname(paths.KILLSWITCH_SERVICE), exist_ok=True)
+        with open(paths.KILLSWITCH_SERVICE, "w") as f:
+            f.write("[Service]\nExecStop=/usr/sbin/nft delete table inet exitwarden\n")
+        self.files = [os.path.join(os.path.dirname(killswitch.rules_file()), name)
+                      for name in ("killswitch.nft", "killswitch-paused.nft")]
+        for path in self.files:
+            with open(path, "w") as f:
+                f.write("table inet exitwarden {}\n")
+
+    def gone(self) -> bool:
+        return not any(os.path.exists(p) for p in [paths.KILLSWITCH_SERVICE] + self.files)
+
+    def test_loading_the_firewall_takes_it_away_without_stopping_it(self):
+        said = []
+        killswitch.load_firewall({"kill_switch": True}, log=said.append)
+        self.check("the unit and its rules files are gone", self.gone(),
+                   os.listdir(os.path.dirname(paths.KILLSWITCH_SERVICE)))
+        self.check("it is disabled, never stopped: its ExecStop would delete the table that was just loaded",
+                   ["systemctl", "disable", "exitwarden-killswitch"] in self.ran
+                   and not any(cmd[:2] == ["systemctl", "stop"] for cmd in self.ran), self.ran)
+        self.check("exitwarden-firewall loads the table in its place, and the log says so",
+                   os.path.exists(paths.FIREWALL_SERVICE) and any("exitwarden-killswitch" in m for m in said), said)
+
+    def test_removing_the_firewall_takes_it_away_with_the_table(self):
+        killswitch.remove_firewall(log=lambda m: None)
+        self.check("an uninstall leaves neither the unit nor its rules files", self.gone())
+        self.check("and deletes the table that the unit loaded",
+                   ["/usr/sbin/nft", "delete", "table", "inet", killswitch.NFT_TABLE] in self.ran, self.ran)

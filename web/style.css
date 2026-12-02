@@ -509,6 +509,12 @@ input[type="checkbox"]:focus-visible { outline: none; box-shadow: var(--focus); 
 #sub-url { flex: 1; min-width: 180px; }
 #sub-name { width: 130px; }
 #sub-interval { width: 90px; }
+
+/* The pause control reads as one line: label, minutes, then its buttons, with the state after them. */
+.bar.pause-bar { align-items: center; justify-content: flex-start; }
+.pause-bar label { margin-bottom: 0; }
+#ks-pause-minutes { width: 90px; }
+#ks-pause-state { margin-left: auto; }
 .sub-error { color: var(--err-text); }
 
 .list {

@@ -37,6 +37,9 @@ SUB_SERVICE = "/etc/systemd/system/exitwarden-sub-update.service"
 SUB_TIMER = "/etc/systemd/system/exitwarden-sub-update.timer"
 GUARD_SERVICE = "/etc/systemd/system/exitwarden-guard.service"
 FIREWALL_SERVICE = "/etc/systemd/system/exitwarden-firewall.service"
+# The firewall's unit as exitwarden 0.4.0 and earlier named it, after the kill switch. A host that
+# such a version deployed has it; loading or removing the firewall takes it away.
+KILLSWITCH_SERVICE = "/etc/systemd/system/exitwarden-killswitch.service"
 
 # pi-hy2 is the tool exitwarden is derived from. Its state file has the layout that
 # migrate_state reads, so an installation can be carried over. Both tools manage the one mihomo

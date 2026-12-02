@@ -91,6 +91,7 @@ paths.SUB_SERVICE = os.path.join(ROOT, "systemd", "exitwarden-sub-update.service
 paths.SUB_TIMER = os.path.join(ROOT, "systemd", "exitwarden-sub-update.timer")
 paths.GUARD_SERVICE = os.path.join(ROOT, "systemd", "exitwarden-guard.service")
 paths.FIREWALL_SERVICE = os.path.join(ROOT, "systemd", "exitwarden-firewall.service")
+paths.KILLSWITCH_SERVICE = os.path.join(ROOT, "systemd", "exitwarden-killswitch.service")
 paths.INSTALL_DIR = os.path.join(ROOT, "opt", "exitwarden")
 paths.CLI_WRAPPER = os.path.join(ROOT, "misc", "exitwarden")
 paths.TUN_MODULE_CONF = os.path.join(ROOT, "misc", "exitwarden-tun.conf")
